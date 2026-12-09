@@ -1,0 +1,33 @@
+#include <umber-shell/host.h>
+
+#include <cassert>
+#include <cstdio>
+
+int main() {
+    assert(ush_snap_font_px(13.0f, 1.5f) == 20.0f);
+
+    ush_host_config cfg = ush_host_config_default();
+    cfg.width = 64;
+    cfg.height = 64;
+    cfg.backend = USH_BACKEND_CPU;
+    cfg.offscreen = true;
+
+    ush_host *h = nullptr;
+    assert(ush_host_open(&cfg, &h) == USH_OK);
+    umber_frame frame = {};
+    frame.clear = ush_rgba_pack(40U, 50U, 60U, 255U);
+    assert(ush_host_submit_frame(h, &frame) == USH_OK);
+
+    ush_host_stats st = {};
+    ush_host_stats_get(h, &st);
+    assert(st.submitted_frames == 1U && st.presented_frames == 1U);
+    ush_host_close(h);
+
+    ush_see_through *see = nullptr;
+    assert(ush_see_through_open(false, &see) == USH_OK);
+    assert(ush_see_through_state_get(see) == USH_SEE_THROUGH_OFF);
+    ush_see_through_close(see);
+
+    std::printf("OK: test_install_host_cpp26 passed\n");
+    return 0;
+}

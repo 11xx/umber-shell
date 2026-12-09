@@ -1,0 +1,32 @@
+#include <umber-shell/host.h>
+
+#include <assert.h>
+#include <stdio.h>
+
+int main(void) {
+    assert(ush_snap_font_px(13.0f, 1.25f) == 16.0f);
+
+    ush_host_config cfg = ush_host_config_default();
+    cfg.width = 64;
+    cfg.height = 64;
+    cfg.backend = USH_BACKEND_CPU;
+    cfg.offscreen = true;
+
+    ush_host *h = NULL;
+    assert(ush_host_open(&cfg, &h) == USH_OK);
+    umber_frame frame = {.clear = ush_rgba_pack(10U, 20U, 30U, 255U)};
+    assert(ush_host_submit_frame(h, &frame) == USH_OK);
+
+    ush_host_stats st = {0};
+    ush_host_stats_get(h, &st);
+    assert(st.submitted_frames == 1U && st.presented_frames == 1U);
+    ush_host_close(h);
+
+    ush_see_through *see = NULL;
+    assert(ush_see_through_open(false, &see) == USH_OK);
+    assert(ush_see_through_state_get(see) == USH_SEE_THROUGH_OFF);
+    ush_see_through_close(see);
+
+    printf("OK: test_install_host_c11 passed\n");
+    return 0;
+}

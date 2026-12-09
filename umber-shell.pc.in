@@ -1,0 +1,12 @@
+prefix=@PREFIX@
+exec_prefix=${prefix}
+libdir=@LIBDIR@
+includedir=@INCLUDEDIR@
+
+Name: umber-shell
+Description: Shared C11 desktop shell and toolkit libraries for umber and gishur
+Version: @VERSION@
+Requires.private: umber gishur fontconfig libpng libjpeg @PC_OPT_REQUIRES@
+Libs: -L${libdir} -lush_controls -lush_plat -lush_media -lush_dsl
+Libs.private: -lm -pthread -ldl
+Cflags: -I${includedir}

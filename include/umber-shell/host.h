@@ -1,0 +1,171 @@
+#ifndef UMBER_SHELL_HOST_H
+#define UMBER_SHELL_HOST_H
+
+/*
+ * umber-shell windowing, render-thread, event, and Wayland blur host (`libush_host.a`).
+ *
+ * Standing defaults (in addition to `common.h`):
+ * - Zero mutable globals: all host, render-thread, event-queue, and Wayland blur
+ *   state lives inside explicit opaque handles (`ush_host`, `ush_see_through`)
+ *   or caller-owned structs (`ush_event_queue`).
+ * - Ownership: `ush_host_open` / `ush_host_close` own the backend, targets,
+ *   optional SDL3 window, and optional render thread. `ush_host_capture_rgba`
+ *   allocates straight RGBA8 pixels that the caller frees with `free()`.
+ * - Threading: callers drive `ush_host` from the window/event owner thread.
+ *   When `use_render_thread` is true, `ush_host_submit_frame`, `ush_host_set_image`,
+ *   `ush_host_drop_image`, `ush_host_set_text_optics`, and `ush_host_stats_get`
+ *   synchronize internally with the worker thread; call `ush_host_wait_idle`
+ *   before touching `ush_host_vk_core` directly.
+ * - HiDPI & units: `ush_host_config.width/height` are logical pixels; rendered
+ *   targets and captured RGBA buffers use physical device pixels.
+ */
+
+#include <umber-shell/common.h>
+
+#include <SDL3/SDL.h>
+#include <math.h>
+#include <umber.h>
+#include <umber/cpu.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct ush_host ush_host;
+typedef struct ush_see_through ush_see_through;
+
+typedef enum ush_backend_kind {
+    USH_BACKEND_AUTO = 0,
+    USH_BACKEND_VULKAN,
+    USH_BACKEND_CPU,
+} ush_backend_kind;
+
+enum {
+    USH_BACKEND_KIND_COUNT = USH_BACKEND_CPU + 1,
+};
+
+typedef enum ush_present_mode {
+    USH_PRESENT_FIFO = 0,
+    USH_PRESENT_MAILBOX,
+} ush_present_mode;
+
+enum {
+    USH_PRESENT_MODE_COUNT = USH_PRESENT_MAILBOX + 1,
+};
+
+typedef struct ush_host_config {
+    const char *title;
+    int width;
+    int height;
+    ush_backend_kind backend;
+    ush_present_mode present_mode;
+    bool offscreen;
+    bool resizable;
+    bool use_render_thread;
+    bool enable_governor;
+    uint64_t frame_budget_ns;
+    const umber_face *faces;
+    size_t face_count;
+    umber_text_optics text_optics;
+} ush_host_config;
+
+typedef struct ush_host_stats {
+    uint64_t submitted_frames;
+    uint64_t presented_frames;
+    uint64_t busy_skips;
+    uint64_t budget_overruns;
+    uint64_t last_cpu_ns;
+    uint64_t last_gpu_ns;
+    uint64_t last_wall_ns;
+    int active_glass_mode;
+    bool vulkan_active;
+    bool wsi_direct;
+    bool last_presented;
+    bool last_busy;
+} ush_host_stats;
+
+/* Snaps a logical font pixel size to whole device pixels (>= 1.0f). */
+static inline float ush_snap_font_px(float logical_px, float density) {
+    if (!(logical_px > 0.0f) || (logical_px - logical_px) != 0.0f) {
+        return 1.0f;
+    }
+    float scale = (density > 0.0f && (density - density) == 0.0f) ? density : 1.0f;
+    float scaled = logical_px * scale;
+    if ((scaled - scaled) != 0.0f || scaled < 1.0f) {
+        return 1.0f;
+    }
+    float rounded = roundf(scaled);
+    return rounded < 1.0f ? 1.0f : rounded;
+}
+
+/* Host lifecycle, HiDPI metrics, visibility state, submission, and readback. */
+ush_host_config ush_host_config_default(void);
+ush_status ush_host_open(const ush_host_config *cfg, ush_host **out);
+void ush_host_close(ush_host *h);
+
+void ush_host_size(const ush_host *h, int *out_logical_w, int *out_logical_h, int *out_pixel_w, int *out_pixel_h);
+void ush_host_scale(const ush_host *h, float *out_scale_x, float *out_scale_y);
+double ush_host_refresh_hz(const ush_host *h);
+ush_status ush_host_resize(ush_host *h, int width, int height);
+
+bool ush_host_observe_window_event(ush_host *h, const SDL_Event *ev, bool *out_needs_redraw);
+bool ush_host_is_drawable(const ush_host *h);
+bool ush_host_has_pending_retry(const ush_host *h);
+
+ush_status ush_host_submit_frame(ush_host *h, const umber_frame *frame);
+ush_status ush_host_wait_idle(ush_host *h);
+ush_status ush_host_set_image(ush_host *h, uint32_t slot, int width, int height, const uint8_t *rgba);
+void ush_host_drop_image(ush_host *h, uint32_t slot);
+void ush_host_set_text_optics(ush_host *h, umber_text_optics optics);
+
+ush_status ush_host_capture_rgba(ush_host *h, const umber_frame *frame, uint8_t **out_rgba, int *out_w, int *out_h);
+ush_status ush_host_save_png(ush_host *h, const uint8_t *rgba, int width, int height, const char *path);
+
+umber *ush_host_measure_core(ush_host *h);
+umber *ush_host_vk_core(ush_host *h);
+umber_cpu *ush_host_cpu(ush_host *h);
+SDL_Window *ush_host_window(ush_host *h);
+void ush_host_stats_get(const ush_host *h, ush_host_stats *out);
+
+/* Coalesced SDL3 event poller preserving relative order of non-burst events. */
+typedef struct ush_event_queue {
+    SDL_Event pending;
+    bool has_pending;
+} ush_event_queue;
+
+bool ush_event_poll_coalesced(ush_event_queue *q, SDL_Event *out);
+
+/* Optional Wayland ext_background_effect_v1 background blur handle. */
+typedef enum ush_see_through_state {
+    USH_SEE_THROUGH_OFF = 0,
+    USH_SEE_THROUGH_NOT_WAYLAND,
+    USH_SEE_THROUGH_NO_PROTOCOL,
+    USH_SEE_THROUGH_NO_BLUR,
+    USH_SEE_THROUGH_ON,
+} ush_see_through_state;
+
+enum {
+    USH_SEE_THROUGH_STATE_COUNT = USH_SEE_THROUGH_ON + 1,
+};
+
+typedef struct ush_blur_rect {
+    int32_t x;
+    int32_t y;
+    int32_t width;
+    int32_t height;
+} ush_blur_rect;
+
+ush_status ush_see_through_open(bool enabled, ush_see_through **out);
+void ush_see_through_close(ush_see_through *st);
+ush_see_through_state ush_see_through_state_get(const ush_see_through *st);
+bool ush_see_through_is_transparent(const ush_see_through *st);
+bool ush_see_through_is_opaque(const ush_see_through *st);
+bool ush_see_through_attach(ush_see_through *st, SDL_Window *window);
+bool ush_see_through_update(ush_see_through *st, const ush_blur_rect *regions, uint32_t count, int width, int height);
+uint32_t ush_see_through_shown(const ush_see_through *st, ush_blur_rect *out_regions, uint32_t capacity);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif

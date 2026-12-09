@@ -1,0 +1,75 @@
+#include <umber-shell/common.h>
+#include <umber-shell/controls.h>
+#include <umber-shell/dsl.h>
+#include <umber-shell/host.h>
+#include <umber-shell/media.h>
+#include <umber-shell/plat.h>
+
+#include <cassert>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+
+int main() {
+    assert(std::strcmp(ush_status_name(USH_OK), "ok") == 0);
+    assert(std::strcmp(ush_status_name(USH_ERR_DENIED), "denied") == 0);
+
+    ush_text_input *ti = nullptr;
+    assert(ush_text_input_open(&ti) == USH_OK);
+    bool changed = false;
+    assert(ush_text_input_insert_utf8(ti, "hello", 5U, 10ULL, 200.0f, nullptr, &changed) == USH_OK && changed);
+    assert(ush_text_input_text(ti).len == 5U);
+    ush_text_input_close(ti);
+
+    ush_selection *sel = nullptr;
+    assert(ush_selection_open(&sel) == USH_OK);
+    assert(ush_selection_click(sel, 2U, 10U, USH_MOD_NONE) == USH_OK);
+    assert(ush_selection_click(sel, 5U, 10U, USH_MOD_SHIFT | USH_MOD_CTRL) == USH_OK);
+    assert(ush_selection_count(sel) == 4U);
+    ush_selection_close(sel);
+
+    ush_portal_config pcfg = {};
+    pcfg.disable_dbus = true;
+    ush_portal *portal = nullptr;
+    assert(ush_portal_open_with_config(&pcfg, &portal) == USH_OK);
+    assert(!ush_portal_is_available(portal));
+    ush_portal_close(portal);
+
+    ush_cover_cache_config ccfg = ush_cover_cache_config_default();
+    ccfg.sync_decode = true;
+    ush_cover_cache *cache = nullptr;
+    assert(ush_cover_cache_open(&ccfg, &cache) == USH_OK);
+    assert(ush_cover_cache_bytes_used(cache) == 0U);
+    ush_cover_cache_close(cache);
+
+    const char *src = "[glass bar]\nblur 2\n";
+    ush_dsl_parse_opts opts = ush_dsl_opts_skin();
+    ush_dsl_doc *doc = nullptr;
+    assert(ush_dsl_parse(src, std::strlen(src), &opts, &doc, nullptr) == USH_OK);
+    assert(ush_dsl_section_count(doc) == 1U);
+    ush_dsl_doc_close(doc);
+
+    assert(ush_snap_font_px(13.0f, 1.5f) == 20.0f);
+    ush_host_config hcfg = ush_host_config_default();
+    hcfg.width = 64;
+    hcfg.height = 64;
+    hcfg.backend = USH_BACKEND_CPU;
+    hcfg.offscreen = true;
+    ush_host *host = nullptr;
+    assert(ush_host_open(&hcfg, &host) == USH_OK);
+    umber_frame frame = {};
+    frame.clear = ush_rgba_pack(12U, 34U, 56U, 255U);
+    assert(ush_host_submit_frame(host, &frame) == USH_OK);
+    ush_host_stats stats = {};
+    ush_host_stats_get(host, &stats);
+    assert(stats.submitted_frames == 1U && stats.presented_frames == 1U);
+    ush_host_close(host);
+
+    ush_see_through *st = nullptr;
+    assert(ush_see_through_open(false, &st) == USH_OK);
+    assert(ush_see_through_state_get(st) == USH_SEE_THROUGH_OFF);
+    ush_see_through_close(st);
+
+    std::printf("OK: test_cpp26 passed\n");
+    return 0;
+}

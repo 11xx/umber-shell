@@ -1,0 +1,102 @@
+#ifndef USH_HOST_INTERNAL_H
+#define USH_HOST_INTERNAL_H
+
+#include <umber-shell/host.h>
+
+#include <pthread.h>
+#include <umber/gate.h>
+
+enum {
+    USH_HOST_DEFAULT_WIDTH = 1280,
+    USH_HOST_DEFAULT_HEIGHT = 800,
+    USH_HOST_FRAMES_IN_FLIGHT = 2,
+    USH_HOST_RETRY_BACKOFF_NS = 4000000,
+};
+
+#define USH_HOST_DEFAULT_BUDGET_NS UINT64_C(1000000)
+
+typedef struct ush_render_thread ush_render_thread;
+
+typedef struct ush_draw_outcome {
+    bool ok;
+    bool presented;
+    bool busy;
+    uint64_t cpu_ns;
+    uint64_t gpu_ns;
+    uint64_t wall_ns;
+    int glass_mode;
+    bool budget_overrun;
+} ush_draw_outcome;
+
+struct ush_host {
+    ush_backend_kind requested_backend;
+    ush_present_mode present_mode;
+    bool offscreen;
+    bool resizable;
+    bool use_render_thread;
+    bool enable_governor;
+    uint64_t frame_budget_ns;
+
+    bool sdl_video_inited;
+    bool sdl_vulkan_loaded;
+    SDL_Window *window;
+
+    int logical_w;
+    int logical_h;
+    int pixel_w;
+    int pixel_h;
+    int draw_pixel_w;
+    int draw_pixel_h;
+    float scale_x;
+    float scale_y;
+    bool drawable;
+
+    umber *measure_core;
+    umber_backend *vk_backend;
+    umber *vk_core;
+    umber_target *vk_target;
+    umber_cpu *cpu;
+    uint8_t *cpu_rgba;
+    size_t cpu_rgba_cap;
+
+    bool vulkan_active;
+    bool wsi_direct;
+    umber_text_optics text_optics;
+
+    umber_record records[USH_HOST_FRAMES_IN_FLIGHT];
+    bool record_pending[USH_HOST_FRAMES_IN_FLIGHT];
+    uint32_t record_lenses[USH_HOST_FRAMES_IN_FLIGHT];
+    int record_next;
+
+    umber_gate_governor governor;
+    umber_glass active_glass_mode;
+
+    ush_host_stats stats;
+    bool sync_last_busy;
+    ush_render_thread *rt;
+};
+
+uint64_t ush_host_now_ns(void);
+umber_text_optics ush_host_resolve_text_optics(umber_text_optics optics);
+bool ush_host_ensure_cpu_buf(ush_host *h, int width, int height);
+void ush_host_apply_resize_exec(ush_host *h, int pixel_w, int pixel_h);
+void ush_host_apply_optics_exec(ush_host *h, umber_text_optics optics);
+bool ush_host_set_image_exec(ush_host *h, uint32_t slot, int width, int height, const uint8_t *rgba);
+void ush_host_drop_image_exec(ush_host *h, uint32_t slot);
+void ush_host_finish_pending_records(ush_host *h);
+void ush_host_draw_frame_exec(ush_host *h, const umber_frame *frame, ush_draw_outcome *out);
+void ush_host_record_stats_outcome(ush_host_stats *stats, const ush_draw_outcome *out);
+
+ush_status ush_rt_open(ush_host *h, ush_render_thread **out);
+void ush_rt_close(ush_render_thread *rt);
+ush_status ush_rt_submit_frame(ush_render_thread *rt, const umber_frame *frame);
+ush_status ush_rt_wait_idle(ush_render_thread *rt);
+ush_status ush_rt_set_image(ush_render_thread *rt, uint32_t slot, int width, int height, const uint8_t *rgba);
+void ush_rt_drop_image(ush_render_thread *rt, uint32_t slot);
+void ush_rt_set_text_optics(ush_render_thread *rt, umber_text_optics optics);
+void ush_rt_resize(ush_render_thread *rt, int pixel_w, int pixel_h);
+void ush_rt_set_drawable(ush_render_thread *rt, bool drawable);
+bool ush_rt_has_pending_retry(const ush_render_thread *rt);
+void ush_rt_stats_get(const ush_render_thread *rt, ush_host_stats *out);
+
+#endif

@@ -1,0 +1,13 @@
+prefix=@PREFIX@
+exec_prefix=${prefix}
+libdir=@LIBDIR@
+includedir=@INCLUDEDIR@
+
+Name: umber-shell-host
+Description: SDL3/Vulkan/CPU host, render thread, event coalescer, and Wayland blur for umber-shell
+Version: @VERSION@
+Requires: umber-shell
+Requires.private: sdl3 umber libpng
+Libs: -L${libdir} -lush_host -lumber_cpu -lumber_gate -lumber_material_ref
+Libs.private: -lm -pthread -ldl
+Cflags: -I${includedir}

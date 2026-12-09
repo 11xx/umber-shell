@@ -1,0 +1,411 @@
+#ifndef UMBER_SHELL_CONTROLS_H
+#define UMBER_SHELL_CONTROLS_H
+
+/*
+ * umber-shell desktop controls C11/C++26 interface (`libush_controls.a`).
+ *
+ * Standing defaults (in addition to `common.h`):
+ * - UAX #29 grapheme and word segmentation delegate directly to `<umber.h>`.
+ * - Responsive table column layout and neighbor resize delegate directly to
+ *   `gishur_tracks_solve_responsive` and `gishur_tracks_resize_pair`.
+ * - Dynamic collections (`ush_text_input`, `ush_scroll`, `ush_selection`,
+ *   `ush_table_columns`) grow with overflow-checked `realloc` and have no
+ *   arbitrary fixed element caps.
+ * - `ush_password` holds no plaintext in snapshots, refuses clipboard export
+ *   with `USH_ERR_DENIED`, and wipes backing storage with `ush_secure_zero`.
+ * - Pointer ops (`ush_text_measure_ops`, `ush_clipboard_ops`) may be NULL where
+ *   noted; when `ush_text_measure_ops` is NULL, single-line fallback geometry
+ *   uses fixed grapheme advance.
+ */
+
+#include <gishur.h>
+#include <umber-shell/common.h>
+#include <umber.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define USH_MOD_NONE UINT32_C(0)
+#define USH_MOD_SHIFT (UINT32_C(1) << 0)
+#define USH_MOD_CTRL (UINT32_C(1) << 1)
+#define USH_MOD_ALT (UINT32_C(1) << 2)
+#define USH_MOD_SUPER (UINT32_C(1) << 3)
+
+#define USH_SCROLL_WHEEL_STEP_PX 192.0
+#define USH_SCROLL_FRICTION_PER_SEC 10.0
+#define USH_SCROLL_STOP_SEC 0.30
+#define USH_SCROLL_INITIAL_NUDGE 0.008
+#define USH_SCROLL_MIN_STEP_PX 0.25
+
+#define USH_OVERLAY_SB_GHOST_ZONE 16.0f
+#define USH_OVERLAY_SB_HANDLE_W 10.0f
+#define USH_OVERLAY_SB_IDLE_W 2.0f
+#define USH_OVERLAY_SB_HANDLE_RAD 4.0f
+#define USH_OVERLAY_SB_MIN_LEN 28.0f
+
+#define USH_WL_CONTENT_HINT_HIDDEN_TEXT UINT32_C(0x40)
+#define USH_WL_CONTENT_HINT_SENSITIVE_DATA UINT32_C(0x80)
+#define USH_WL_CONTENT_PURPOSE_PASSWORD UINT32_C(8)
+
+enum {
+    USH_NUMERIC_TEXT_CAP = 64,
+    USH_NUMERIC_NOTE_CAP = 192,
+};
+
+typedef enum ush_key {
+    USH_KEY_NONE = 0,
+    USH_KEY_BACKSPACE,
+    USH_KEY_DELETE,
+    USH_KEY_LEFT,
+    USH_KEY_RIGHT,
+    USH_KEY_UP,
+    USH_KEY_DOWN,
+    USH_KEY_HOME,
+    USH_KEY_END,
+    USH_KEY_ENTER,
+    USH_KEY_SPACE,
+    USH_KEY_ESCAPE,
+    USH_KEY_TAB,
+    USH_KEY_A,
+    USH_KEY_C,
+    USH_KEY_V,
+    USH_KEY_X,
+    USH_KEY_Y,
+    USH_KEY_Z,
+    USH_KEY_PLUS,
+    USH_KEY_MINUS,
+} ush_key;
+
+enum {
+    USH_KEY_COUNT = USH_KEY_MINUS + 1,
+};
+
+typedef struct ush_key_event {
+    ush_key key;
+    uint32_t mods;
+} ush_key_event;
+
+typedef struct ush_text_input ush_text_input;
+typedef struct ush_scroll ush_scroll;
+typedef struct ush_selection ush_selection;
+typedef struct ush_table_columns ush_table_columns;
+
+typedef struct ush_text_measure_ops {
+    bool (*hit)(void *userdata, const char *text, uint32_t length, float x, umber_text_hit_result *out);
+    bool (*caret)(void *userdata, const char *text, uint32_t length, uint32_t byte_offset, umber_text_caret_rect *out);
+    uint32_t (*selection_rects)(void *userdata, const char *text, uint32_t length, uint32_t start_byte,
+                                uint32_t end_byte, umber_text_sel_rect *out_rects, uint32_t capacity);
+    void *userdata;
+} ush_text_measure_ops;
+
+typedef struct ush_text_measure_umber_ctx {
+    umber *core;
+    float size;
+    int weight;
+    uint32_t family;
+} ush_text_measure_umber_ctx;
+
+typedef struct ush_clipboard_ops {
+    ush_status (*get_text)(void *userdata, char **out_utf8, size_t *out_len);
+    ush_status (*set_text)(void *userdata, const char *utf8, size_t len);
+    void (*free_text)(void *userdata, char *utf8);
+    void *userdata;
+} ush_clipboard_ops;
+
+/* Non-elidable memory wipe safe to call on NULL when len == 0. */
+void ush_secure_zero(void *ptr, size_t len);
+
+/* Builds measure ops forwarding directly to umber_text_hit/caret/selection_rects. */
+ush_text_measure_ops ush_text_measure_ops_from_umber(ush_text_measure_umber_ctx *ctx);
+
+/* Text input lifecycle and queries. */
+ush_status ush_text_input_open(ush_text_input **out);
+void ush_text_input_close(ush_text_input *ti);
+
+ush_text_view ush_text_input_text(const ush_text_input *ti);
+size_t ush_text_input_caret(const ush_text_input *ti);
+size_t ush_text_input_anchor(const ush_text_input *ti);
+float ush_text_input_scroll_x(const ush_text_input *ti);
+bool ush_text_input_is_focused(const ush_text_input *ti);
+bool ush_text_input_has_selection(const ush_text_input *ti);
+void ush_text_input_selection_range(const ush_text_input *ti, size_t *out_start, size_t *out_end);
+uint64_t ush_text_input_caret_reset_ms(const ush_text_input *ti);
+
+/* Text input editing, scrolling, IME preedit, undo/redo, clipboard, and events. */
+ush_status ush_text_input_set_text(ush_text_input *ti, const char *utf8, size_t len);
+ush_status ush_text_input_clear(ush_text_input *ti, bool *out_changed);
+void ush_text_input_select_all(ush_text_input *ti);
+void ush_text_input_set_focused(ush_text_input *ti, bool focused, uint64_t now_ms);
+void ush_text_input_ensure_caret_visible(ush_text_input *ti, float viewport_w, const ush_text_measure_ops *ops);
+
+ush_status ush_text_input_insert_utf8(ush_text_input *ti, const char *utf8, size_t len, uint64_t now_ms,
+                                      float viewport_w, const ush_text_measure_ops *ops, bool *out_changed);
+ush_status ush_text_input_set_preedit(ush_text_input *ti, const char *preedit, size_t preedit_len, int32_t cursor_cp,
+                                      int32_t sel_len_cp, float viewport_w, const ush_text_measure_ops *ops,
+                                      bool *out_changed);
+void ush_text_input_clear_preedit(ush_text_input *ti);
+ush_text_view ush_text_input_preedit(const ush_text_input *ti);
+size_t ush_text_input_preedit_cursor_byte(const ush_text_input *ti);
+
+/* Allocates composed text (text with preedit spliced at caret); caller frees *out_utf8. */
+ush_status ush_text_input_compose_alloc(const ush_text_input *ti, char **out_utf8, size_t *out_len,
+                                        size_t *out_preedit_start, size_t *out_preedit_end, size_t *out_caret_byte);
+
+/* Deletes up to before_bytes before and after_bytes after the caret (Wayland IME hook). */
+ush_status ush_text_input_delete_around(ush_text_input *ti, size_t before_bytes, size_t after_bytes, uint64_t now_ms,
+                                        float viewport_w, const ush_text_measure_ops *ops, bool *out_changed);
+
+ush_status ush_text_input_undo(ush_text_input *ti, uint64_t now_ms, float viewport_w, const ush_text_measure_ops *ops,
+                               bool *out_changed);
+ush_status ush_text_input_redo(ush_text_input *ti, uint64_t now_ms, float viewport_w, const ush_text_measure_ops *ops,
+                               bool *out_changed);
+ush_status ush_text_input_copy(const ush_text_input *ti, const ush_clipboard_ops *clip);
+ush_status ush_text_input_cut(ush_text_input *ti, const ush_clipboard_ops *clip, uint64_t now_ms, float viewport_w,
+                              const ush_text_measure_ops *ops, bool *out_changed);
+ush_status ush_text_input_paste(ush_text_input *ti, const ush_clipboard_ops *clip, uint64_t now_ms, float viewport_w,
+                                const ush_text_measure_ops *ops, bool *out_changed);
+
+bool ush_text_input_handle_key(ush_text_input *ti, ush_key_event event, const ush_clipboard_ops *clip, uint64_t now_ms,
+                               float viewport_w, const ush_text_measure_ops *ops, bool *out_text_changed);
+bool ush_text_input_mouse_down(ush_text_input *ti, float local_x, float viewport_w, bool shift, uint64_t now_ms,
+                               const ush_text_measure_ops *ops);
+bool ush_text_input_mouse_move(ush_text_input *ti, float local_x, float viewport_w, const ush_text_measure_ops *ops);
+bool ush_text_input_mouse_up(ush_text_input *ti);
+
+/* Password control with caller-owned secret backing buffer and SDL3/Wayland metadata. */
+typedef struct ush_password_input_hints {
+    const char *sdl_type_prop;
+    int64_t sdl_type_value;
+    const char *sdl_autocorrect_prop;
+    bool sdl_autocorrect_value;
+    const char *sdl_capitalization_prop;
+    int64_t sdl_capitalization_value;
+    const char *sdl_multiline_prop;
+    bool sdl_multiline_value;
+    uint32_t wayland_content_hint;
+    uint32_t wayland_content_purpose;
+} ush_password_input_hints;
+
+typedef struct ush_password {
+    char *backing_buf;
+    size_t backing_cap;
+    size_t byte_len;
+    size_t caret_byte;
+    size_t anchor_byte;
+    bool focused;
+    bool reveal;
+} ush_password;
+
+typedef struct ush_password_snapshot {
+    bool is_protected;
+    bool focused;
+    bool revealed;
+    uint32_t masked_length;
+    uint32_t caret_index;
+    uint32_t sel_start;
+    uint32_t sel_end;
+} ush_password_snapshot;
+
+ush_password_input_hints ush_password_input_hints_default(void);
+ush_status ush_password_init(ush_password *pw, char *backing_buf, size_t backing_cap);
+void ush_password_clear(ush_password *pw);
+void ush_password_deinit(ush_password *pw);
+void ush_password_set_focused(ush_password *pw, bool focused);
+void ush_password_set_reveal(ush_password *pw, bool reveal);
+
+ush_status ush_password_insert_utf8(ush_password *pw, const char *utf8, size_t len);
+ush_status ush_password_backspace(ush_password *pw);
+ush_status ush_password_delete(ush_password *pw);
+ush_status ush_password_move_left(ush_password *pw, bool extend_selection);
+ush_status ush_password_move_right(ush_password *pw, bool extend_selection);
+ush_status ush_password_move_home(ush_password *pw, bool extend_selection);
+ush_status ush_password_move_end(ush_password *pw, bool extend_selection);
+ush_status ush_password_select_all(ush_password *pw);
+
+/* Copy and cut refuse plaintext export (USH_ERR_DENIED); cut deletes selection first. */
+ush_status ush_password_copy(const ush_password *pw);
+ush_status ush_password_cut(ush_password *pw);
+ush_status ush_password_handle_key(ush_password *pw, ush_key_event event);
+
+uint32_t ush_password_grapheme_count(const ush_password *pw);
+ush_status ush_password_format_masked(const ush_password *pw, char *out_buf, size_t cap, size_t *out_len);
+ush_status ush_password_snapshot_read(const ush_password *pw, ush_password_snapshot *out_snap);
+
+/* Smooth wheel glide physics and overlay scrollbar. */
+typedef struct ush_overlay_scrollbar {
+    bool hovered;
+    bool dragging;
+    float drag_start_y;
+    double drag_start_val;
+    float drag_track;
+    ush_rect last_viewport;
+    double last_max_scroll;
+    double last_page_h;
+} ush_overlay_scrollbar;
+
+double ush_scroll_step_progress(double friction_per_sec, double stop_sec, double elapsed_sec);
+ush_status ush_scroll_open(ush_scroll **out);
+void ush_scroll_close(ush_scroll *sc);
+void ush_scroll_set_physics(ush_scroll *sc, double friction_per_sec, double stop_sec);
+void ush_scroll_cancel(ush_scroll *sc);
+bool ush_scroll_is_active(const ush_scroll *sc);
+double ush_scroll_position(const ush_scroll *sc);
+double ush_scroll_pending_distance(const ush_scroll *sc);
+
+bool ush_scroll_apply_wheel(ush_scroll *sc, double *io_pos, double delta_px, bool immediate, double max_scroll,
+                            double now_ms);
+bool ush_scroll_advance(ush_scroll *sc, double *io_pos, double dt_sec, double max_scroll);
+bool ush_scroll_tick(ush_scroll *sc, double *io_pos, double max_scroll, double now_ms);
+
+void ush_overlay_scrollbar_init(ush_overlay_scrollbar *sb);
+void ush_overlay_scrollbar_set_layout(ush_overlay_scrollbar *sb, ush_rect viewport, double max_scroll, double page_h);
+bool ush_overlay_scrollbar_handle_rect(ush_rect viewport, double scroll_y, double max_scroll, double page_h,
+                                       ush_rect *out_handle);
+bool ush_overlay_scrollbar_in_ghost_zone(ush_rect viewport, double max_scroll, float mx, float my);
+bool ush_overlay_scrollbar_mouse_down(ush_overlay_scrollbar *sb, ush_scroll *sc, double *io_pos, float mx, float my);
+bool ush_overlay_scrollbar_mouse_move(ush_overlay_scrollbar *sb, ush_scroll *sc, double *io_pos, float mx, float my,
+                                      bool left_held, bool *out_redraw);
+bool ush_overlay_scrollbar_mouse_up(ush_overlay_scrollbar *sb);
+
+/* Uncapped multi-selection set with Shift range, Ctrl toggle, and anchor tracking. */
+ush_status ush_selection_open(ush_selection **out);
+void ush_selection_close(ush_selection *sel);
+ush_status ush_selection_click(ush_selection *sel, size_t index, size_t item_count, uint32_t mods);
+ush_status ush_selection_select_all(ush_selection *sel, size_t item_count);
+void ush_selection_clear(ush_selection *sel);
+bool ush_selection_contains(const ush_selection *sel, size_t index);
+size_t ush_selection_count(const ush_selection *sel);
+const size_t *ush_selection_indices(const ush_selection *sel, size_t *out_count);
+bool ush_selection_anchor(const ush_selection *sel, size_t *out_anchor);
+bool ush_selection_focus(const ush_selection *sel, size_t *out_focus);
+
+/* Responsive table column solver backed directly by gishur_tracks_*. */
+typedef struct ush_table_col_spec {
+    const char *key;
+    const char *label;
+    float preferred_width;
+    float min_width;
+    gishur_track_priority priority;
+    uint32_t drop_rank;
+    bool absorber;
+    bool visible;
+    bool right_align;
+} ush_table_col_spec;
+
+typedef struct ush_table_col_layout {
+    size_t col_index;
+    float x;
+    float width;
+} ush_table_col_layout;
+
+ush_status ush_table_columns_open(ush_table_columns **out);
+void ush_table_columns_close(ush_table_columns *tc);
+ush_status ush_table_columns_add(ush_table_columns *tc, const ush_table_col_spec *spec);
+size_t ush_table_columns_count(const ush_table_columns *tc);
+bool ush_table_columns_get(const ush_table_columns *tc, size_t index, ush_table_col_spec *out_spec);
+bool ush_table_columns_find_key(const ush_table_columns *tc, const char *key, size_t *out_index);
+ush_status ush_table_columns_set_visible(ush_table_columns *tc, size_t index, bool visible);
+ush_status ush_table_columns_swap(ush_table_columns *tc, size_t idx_a, size_t idx_b);
+ush_status ush_table_columns_move(ush_table_columns *tc, size_t from_idx, size_t to_idx);
+ush_status ush_table_columns_solve(ush_table_columns *tc, float available_width, float gap, bool *out_needs_hscroll);
+const ush_table_col_layout *ush_table_columns_solved(const ush_table_columns *tc, size_t *out_count);
+bool ush_table_columns_hit_grip(const ush_table_columns *tc, float grip_half_px, float mx, size_t *out_vis_pos);
+ush_status ush_table_columns_resize_pair(ush_table_columns *tc, size_t vis_pos, float delta_px, bool *out_changed);
+
+/* Form controls: toggle, collision-aware select dropdown, clamped numeric stepper. */
+typedef struct ush_toggle {
+    uint64_t id;
+    ush_text_view label;
+    bool checked;
+    bool focused;
+} ush_toggle;
+
+typedef struct ush_select {
+    uint64_t id;
+    ush_text_view label;
+    const ush_text_view *options;
+    size_t option_count;
+    size_t selected_index;
+    size_t highlighted_index;
+    bool expanded;
+    bool focused;
+    bool popover_flipped;
+} ush_select;
+
+typedef enum ush_step_mode {
+    USH_STEP_NORMAL = 0,
+    USH_STEP_FINE,
+    USH_STEP_COARSE,
+} ush_step_mode;
+
+typedef struct ush_numeric_config {
+    uint64_t id;
+    ush_text_view label;
+    double initial_value;
+    double min_value;
+    double max_value;
+    double step;
+    double fine_step;
+    double coarse_step;
+    uint32_t precision;
+    bool is_integer;
+} ush_numeric_config;
+
+typedef struct ush_numeric {
+    uint64_t id;
+    ush_text_view label;
+    double value;
+    double min_value;
+    double max_value;
+    double step;
+    double fine_step;
+    double coarse_step;
+    uint32_t precision;
+    bool is_integer;
+    bool focused;
+    bool editing;
+    bool clamped;
+    bool parse_error;
+    uint32_t text_len;
+    char text[USH_NUMERIC_TEXT_CAP];
+    uint32_t clamp_note_len;
+    char clamp_note[USH_NUMERIC_NOTE_CAP];
+} ush_numeric;
+
+ush_status ush_toggle_init(ush_toggle *toggle, uint64_t id, ush_text_view label, bool initial_checked);
+void ush_toggle_set_focused(ush_toggle *toggle, bool focused);
+void ush_toggle_set_checked(ush_toggle *toggle, bool checked);
+bool ush_toggle_activate(ush_toggle *toggle);
+bool ush_toggle_handle_key(ush_toggle *toggle, ush_key_event event);
+bool ush_toggle_handle_pointer(ush_toggle *toggle, ush_rect hit_rect, float px, float py, bool pressed);
+
+ush_status ush_select_init(ush_select *select, uint64_t id, ush_text_view label, const ush_text_view *options,
+                           size_t option_count, size_t initial_index);
+void ush_select_set_focused(ush_select *select, bool focused);
+void ush_select_set_expanded(ush_select *select, bool expanded);
+ush_status ush_select_place_popover(ush_select *select, ush_rect trigger, ush_rect viewport, float item_height,
+                                    float padding_y, float gap, ush_rect *out_popover);
+bool ush_select_handle_key(ush_select *select, ush_key_event event);
+bool ush_select_handle_pointer(ush_select *select, ush_rect trigger_rect, ush_rect popover_rect,
+                               const ush_rect *option_rects, size_t option_rect_count, float px, float py,
+                               bool pressed);
+
+ush_status ush_numeric_init(ush_numeric *numeric, const ush_numeric_config *config);
+void ush_numeric_set_focused(ush_numeric *numeric, bool focused);
+ush_status ush_numeric_set_value(ush_numeric *numeric, double requested);
+ush_status ush_numeric_step(ush_numeric *numeric, int delta_steps, ush_step_mode mode);
+ush_status ush_numeric_set_text(ush_numeric *numeric, const char *utf8, size_t len);
+ush_status ush_numeric_insert_utf8(ush_numeric *numeric, const char *utf8, size_t len);
+ush_status ush_numeric_backspace(ush_numeric *numeric);
+ush_status ush_numeric_commit(ush_numeric *numeric);
+void ush_numeric_cancel_edit(ush_numeric *numeric);
+ush_status ush_numeric_handle_key(ush_numeric *numeric, ush_key_event event);
+bool ush_numeric_handle_pointer(ush_numeric *numeric, ush_rect field_rect, ush_rect dec_rect, ush_rect inc_rect,
+                                float px, float py, bool pressed);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif

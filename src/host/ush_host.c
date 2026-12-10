@@ -36,7 +36,33 @@ bool ush_host_window_is_hidden(SDL_Window *window) {
     return (SDL_GetWindowFlags(window) & mask) != 0;
 }
 
-static void refresh_window_metrics(ush_host *h) {
+float ush_snap_text_scale(float raw_density, float max_logical_extent, float previous_scale) {
+    return umber_snap_text_scale(raw_density, max_logical_extent, previous_scale);
+}
+
+static void update_text_scale_and_viewport(ush_host *h, float fallback_density, bool reset_previous) {
+    float raw_density = fallback_density;
+    float max_logical = 0.0f;
+    if (h->logical_w > 0 && h->logical_h > 0 && h->pixel_w > 0 && h->pixel_h > 0) {
+        if (h->logical_w >= h->logical_h) {
+            max_logical = (float)h->logical_w;
+            raw_density = (float)h->pixel_w / (float)h->logical_w;
+        } else {
+            max_logical = (float)h->logical_h;
+            raw_density = (float)h->pixel_h / (float)h->logical_h;
+        }
+    }
+    float prev_scale = (reset_previous && raw_density > 0.0f && isfinite(raw_density)) ? 0.0f : h->text_scale;
+    float ts = umber_snap_text_scale(raw_density, max_logical, prev_scale);
+    if (!(ts > 0.0f) || !isfinite(ts)) {
+        ts = 1.0f;
+    }
+    h->text_scale = ts;
+    h->viewport_w = h->pixel_w > 0 ? (float)h->pixel_w / ts : 0.0f;
+    h->viewport_h = h->pixel_h > 0 ? (float)h->pixel_h / ts : 0.0f;
+}
+
+static void refresh_window_metrics_opts(ush_host *h, bool reset_text_scale) {
     if (h->window == NULL) {
         if (h->logical_w <= 0) {
             h->logical_w = USH_HOST_DEFAULT_WIDTH;
@@ -52,6 +78,7 @@ static void refresh_window_metrics(ush_host *h) {
         }
         h->scale_x = (float)h->pixel_w / (float)h->logical_w;
         h->scale_y = (float)h->pixel_h / (float)h->logical_h;
+        update_text_scale_and_viewport(h, 1.0f, reset_text_scale);
         return;
     }
 
@@ -82,6 +109,11 @@ static void refresh_window_metrics(ush_host *h) {
         h->scale_x = density;
         h->scale_y = density;
     }
+    update_text_scale_and_viewport(h, density, reset_text_scale);
+}
+
+static void refresh_window_metrics(ush_host *h) {
+    refresh_window_metrics_opts(h, false);
 }
 
 bool ush_host_ensure_cpu_buf(ush_host *h, int w, int h_px) {
@@ -478,6 +510,7 @@ ush_geometry_snapshot ush_host_geometry(const ush_host *h) {
     if (h == NULL) {
         return (ush_geometry_snapshot){0};
     }
+    float ts = (h->text_scale > 0.0f && isfinite(h->text_scale)) ? h->text_scale : 1.0f;
     return (ush_geometry_snapshot){
         .logical_w = h->logical_w,
         .logical_h = h->logical_h,
@@ -486,13 +519,17 @@ ush_geometry_snapshot ush_host_geometry(const ush_host *h) {
         .scale_x = h->scale_x > 0.0f ? h->scale_x : 1.0f,
         .scale_y = h->scale_y > 0.0f ? h->scale_y : 1.0f,
         .geometry_gen = atomic_load_explicit(&h->geometry_gen, memory_order_acquire),
+        .text_scale = ts,
+        .viewport_w = h->viewport_w > 0.0f ? h->viewport_w : (h->pixel_w > 0 ? (float)h->pixel_w / ts : 0.0f),
+        .viewport_h = h->viewport_h > 0.0f ? h->viewport_h : (h->pixel_h > 0 ? (float)h->pixel_h / ts : 0.0f),
     };
 }
 
-static bool publish_geometry_if_changed(ush_host *h, int prev_lw, int prev_lh, int prev_pw, int prev_ph, float prev_sx,
-                                        float prev_sy, bool force_bump) {
-    bool changed = force_bump || h->logical_w != prev_lw || h->logical_h != prev_lh || h->pixel_w != prev_pw ||
-                   h->pixel_h != prev_ph || h->scale_x != prev_sx || h->scale_y != prev_sy;
+static bool publish_geometry_if_changed(ush_host *h, const ush_geometry_snapshot *prev, bool force_bump) {
+    bool changed = force_bump || h->logical_w != prev->logical_w || h->logical_h != prev->logical_h ||
+                   h->pixel_w != prev->pixel_w || h->pixel_h != prev->pixel_h || h->scale_x != prev->scale_x ||
+                   h->scale_y != prev->scale_y || h->text_scale != prev->text_scale ||
+                   h->viewport_w != prev->viewport_w || h->viewport_h != prev->viewport_h;
     if (!changed) {
         return false;
     }
@@ -508,12 +545,7 @@ bool ush_host_note_geometry_change(ush_host *h, int logical_w, int logical_h, in
     if (h == NULL) {
         return false;
     }
-    int prev_lw = h->logical_w;
-    int prev_lh = h->logical_h;
-    int prev_pw = h->pixel_w;
-    int prev_ph = h->pixel_h;
-    float prev_sx = h->scale_x;
-    float prev_sy = h->scale_y;
+    ush_geometry_snapshot prev = ush_host_geometry(h);
     if (logical_w > 0 && logical_h > 0 && pixel_w > 0 && pixel_h > 0) {
         h->logical_w = logical_w;
         h->logical_h = logical_h;
@@ -521,12 +553,13 @@ bool ush_host_note_geometry_change(ush_host *h, int logical_w, int logical_h, in
         h->pixel_h = pixel_h;
         h->scale_x = (float)pixel_w / (float)logical_w;
         h->scale_y = (float)pixel_h / (float)logical_h;
+        update_text_scale_and_viewport(h, h->scale_x, false);
     } else if (logical_w == 0 && logical_h == 0 && pixel_w == 0 && pixel_h == 0 && h->window != NULL) {
         refresh_window_metrics(h);
     } else {
         return false;
     }
-    return publish_geometry_if_changed(h, prev_lw, prev_lh, prev_pw, prev_ph, prev_sx, prev_sy, false);
+    return publish_geometry_if_changed(h, &prev, false);
 }
 
 void ush_host_set_wake_callback(ush_host *h, ush_host_wake_fn fn, void *user_data) {
@@ -537,6 +570,18 @@ void ush_host_set_wake_callback(ush_host *h, ush_host_wake_fn fn, void *user_dat
     h->wake_user_data = user_data;
     if (h->rt != NULL) {
         ush_rt_set_wake_callback(h->rt, fn, user_data);
+    }
+}
+
+void ush_host_set_present_wait_hook(ush_host *h, ush_present_wait_fn fn, void *user_data, uint64_t timeout_ns) {
+    if (h == NULL) {
+        return;
+    }
+    h->present_wait_fn = fn;
+    h->present_wait_user_data = user_data;
+    h->present_wait_timeout_ns = timeout_ns;
+    if (h->rt != NULL) {
+        ush_rt_set_present_wait_hook(h->rt, fn, user_data, timeout_ns);
     }
 }
 
@@ -579,12 +624,7 @@ ush_status ush_host_resize(ush_host *h, int width, int height) {
     if (h == NULL || width <= 0 || height <= 0) {
         return USH_ERR_INVALID_ARG;
     }
-    int prev_lw = h->logical_w;
-    int prev_lh = h->logical_h;
-    int prev_pw = h->pixel_w;
-    int prev_ph = h->pixel_h;
-    float prev_sx = h->scale_x;
-    float prev_sy = h->scale_y;
+    ush_geometry_snapshot prev = ush_host_geometry(h);
     h->logical_w = width;
     h->logical_h = height;
     if (h->window != NULL) {
@@ -595,8 +635,9 @@ ush_status ush_host_resize(ush_host *h, int width, int height) {
         h->pixel_h = height;
         h->scale_x = 1.0f;
         h->scale_y = 1.0f;
+        update_text_scale_and_viewport(h, 1.0f, false);
     }
-    (void)publish_geometry_if_changed(h, prev_lw, prev_lh, prev_pw, prev_ph, prev_sx, prev_sy, false);
+    (void)publish_geometry_if_changed(h, &prev, false);
     return USH_OK;
 }
 
@@ -639,14 +680,10 @@ bool ush_host_observe_window_event(ush_host *h, const SDL_Event *ev, bool *out_n
     case SDL_EVENT_WINDOW_RESIZED:
     case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
     case SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED: {
-        int prev_lw = h->logical_w;
-        int prev_lh = h->logical_h;
-        int prev_pw = h->pixel_w;
-        int prev_ph = h->pixel_h;
-        float prev_sx = h->scale_x;
-        float prev_sy = h->scale_y;
+        ush_geometry_snapshot prev = ush_host_geometry(h);
+        bool scale_event = ev->type == SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED;
         if (h->window != NULL) {
-            refresh_window_metrics(h);
+            refresh_window_metrics_opts(h, scale_event);
         } else if ((ev->type == SDL_EVENT_WINDOW_RESIZED || ev->type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED) &&
                    ev->window.data1 > 0 && ev->window.data2 > 0) {
             if (ev->type == SDL_EVENT_WINDOW_RESIZED) {
@@ -658,11 +695,12 @@ bool ush_host_observe_window_event(ush_host *h, const SDL_Event *ev, bool *out_n
                 h->pixel_w = ev->window.data1;
                 h->pixel_h = ev->window.data2;
             }
-            refresh_window_metrics(h);
+            refresh_window_metrics_opts(h, false);
+        } else if (scale_event) {
+            refresh_window_metrics_opts(h, true);
         }
 
-        bool force_geom = ev->type == SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED;
-        (void)publish_geometry_if_changed(h, prev_lw, prev_lh, prev_pw, prev_ph, prev_sx, prev_sy, force_geom);
+        (void)publish_geometry_if_changed(h, &prev, scale_event);
 
         bool hidden = ush_host_window_is_hidden(h->window);
         set_host_drawable(h, !hidden);

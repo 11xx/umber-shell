@@ -70,7 +70,29 @@ static bool ensure_studio_cpu_buf(ush_studio_window *win, int w, int h_px) {
     return true;
 }
 
-static void compute_offscreen_scales(ush_window_metrics *m) {
+static void update_studio_text_scale_and_viewport(ush_window_metrics *m, float fallback_density, bool reset_previous) {
+    float raw_density = fallback_density;
+    float max_logical = 0.0f;
+    if (m->logical_w > 0 && m->logical_h > 0 && m->pixel_w > 0 && m->pixel_h > 0) {
+        if (m->logical_w >= m->logical_h) {
+            max_logical = (float)m->logical_w;
+            raw_density = (float)m->pixel_w / (float)m->logical_w;
+        } else {
+            max_logical = (float)m->logical_h;
+            raw_density = (float)m->pixel_h / (float)m->logical_h;
+        }
+    }
+    float prev_scale = (reset_previous && raw_density > 0.0f && isfinite(raw_density)) ? 0.0f : m->text_scale;
+    float ts = umber_snap_text_scale(raw_density, max_logical, prev_scale);
+    if (!(ts > 0.0f) || !isfinite(ts)) {
+        ts = 1.0f;
+    }
+    m->text_scale = ts;
+    m->viewport_w = m->pixel_w > 0 ? (float)m->pixel_w / ts : 0.0f;
+    m->viewport_h = m->pixel_h > 0 ? (float)m->pixel_h / ts : 0.0f;
+}
+
+static void compute_offscreen_scales(ush_window_metrics *m, bool reset_previous) {
     if (m->logical_w > 0 && m->logical_h > 0 && m->pixel_w > 0 && m->pixel_h > 0) {
         m->scale_x = (float)m->pixel_w / (float)m->logical_w;
         m->scale_y = (float)m->pixel_h / (float)m->logical_h;
@@ -81,11 +103,12 @@ static void compute_offscreen_scales(ush_window_metrics *m) {
         m->scale_y = d;
         m->density = d;
     }
+    update_studio_text_scale_and_viewport(m, m->density, reset_previous);
 }
 
-static void refresh_studio_metrics(ush_studio_window *win) {
+static void refresh_studio_metrics_opts(ush_studio_window *win, bool reset_previous) {
     if (win->window == NULL) {
-        compute_offscreen_scales(&win->metrics);
+        compute_offscreen_scales(&win->metrics, reset_previous);
         return;
     }
     int lw = 0;
@@ -116,6 +139,11 @@ static void refresh_studio_metrics(ush_studio_window *win) {
         win->metrics.scale_x = density;
         win->metrics.scale_y = density;
     }
+    update_studio_text_scale_and_viewport(&win->metrics, density, reset_previous);
+}
+
+static void refresh_studio_metrics(ush_studio_window *win) {
+    refresh_studio_metrics_opts(win, false);
 }
 
 static void apply_studio_resize(ush_studio_window *win, int pixel_w, int pixel_h) {
@@ -432,7 +460,7 @@ static void apply_offscreen_geometry_event(ush_studio_window *win, const SDL_Eve
         win->metrics.pixel_w = ev->window.data1 > 0 ? ev->window.data1 : 0;
         win->metrics.pixel_h = ev->window.data2 > 0 ? ev->window.data2 : 0;
     }
-    compute_offscreen_scales(&win->metrics);
+    compute_offscreen_scales(&win->metrics, ev->type == SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED);
 }
 
 bool ush_studio_window_handle_event(ush_studio_window *win, const SDL_Event *ev, bool *out_close_requested,
@@ -485,13 +513,15 @@ bool ush_studio_window_handle_event(ush_studio_window *win, const SDL_Event *ev,
         int prev_ph = win->metrics.pixel_h;
         float prev_sx = win->metrics.scale_x;
         float prev_sy = win->metrics.scale_y;
+        float prev_ts = win->metrics.text_scale;
         if (win->window != NULL) {
-            refresh_studio_metrics(win);
+            refresh_studio_metrics_opts(win, ev->type == SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED);
         } else {
             apply_offscreen_geometry_event(win, ev);
         }
         bool size_changed = win->metrics.pixel_w != prev_pw || win->metrics.pixel_h != prev_ph;
-        bool scale_changed = win->metrics.scale_x != prev_sx || win->metrics.scale_y != prev_sy;
+        bool scale_changed =
+            win->metrics.scale_x != prev_sx || win->metrics.scale_y != prev_sy || win->metrics.text_scale != prev_ts;
         if (size_changed) {
             apply_studio_resize(win, win->metrics.pixel_w, win->metrics.pixel_h);
         }

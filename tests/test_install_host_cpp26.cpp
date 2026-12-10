@@ -5,6 +5,7 @@
 
 int main() {
     assert(ush_snap_font_px(13.0f, 1.5f) == 20.0f);
+    assert(ush_snap_text_scale(1001.0f / 801.0f, 801.0f, 1.0f) == 1.25f);
 
     ush_host_config cfg = ush_host_config_default();
     cfg.width = 64;

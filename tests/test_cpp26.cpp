@@ -50,6 +50,8 @@ int main() {
     ush_dsl_doc_close(doc);
 
     assert(ush_snap_font_px(13.0f, 1.5f) == 20.0f);
+    assert(ush_snap_text_scale(1001.0f / 801.0f, 801.0f, 1.0f) == 1.25f);
+    assert(ush_snap_text_scale(1402.0f / 801.0f, 801.0f, 1.25f) == 1.75f);
     ush_host_config hcfg = ush_host_config_default();
     assert(!hcfg.enable_governor);
     hcfg.width = 64;
@@ -66,10 +68,12 @@ int main() {
     ush_host_set_governor_enabled(host, false);
     ush_geometry_snapshot geom = ush_host_geometry(host);
     assert(geom.logical_w == 64 && geom.logical_h == 64 && geom.geometry_gen == 1U);
+    assert(geom.text_scale == 1.0f && geom.viewport_w == 64.0f && geom.viewport_h == 64.0f);
     assert(ush_host_geometry_gen(host) == 1U);
-    assert(ush_host_note_geometry_change(host, 80, 64, 80, 64));
+    assert(ush_host_note_geometry_change(host, 801, 600, 1001, 750));
     geom = ush_host_geometry(host);
-    assert(geom.geometry_gen == 2U);
+    assert(geom.geometry_gen == 2U && geom.text_scale == 1.25f);
+    assert(geom.viewport_w > 800.7f && geom.viewport_w < 800.9f && geom.viewport_h == 600.0f);
     ush_host_set_wake_callback(host, nullptr, nullptr);
     umber_frame frame = {};
     frame.clear = ush_rgba_pack(12U, 34U, 56U, 255U);
@@ -78,6 +82,7 @@ int main() {
     ush_host_stats_get(host, &stats);
     assert(stats.submitted_frames == 1U && stats.presented_frames == 1U);
     assert(stats.geometry_gen == 2U && stats.present_gen == 1U);
+    assert(stats.present_wait_calls == 0U && stats.present_wait_timeouts == 0U);
     ush_host_close(host);
 
     ush_see_through *st = nullptr;
@@ -95,6 +100,7 @@ int main() {
     ush_window_metrics sm = {};
     ush_studio_window_metrics(sw, &sm);
     assert(sm.logical_w == 128 && sm.logical_h == 96 && sm.scale_x == 1.0f && sm.scale_y == 1.0f);
+    assert(sm.text_scale == 1.0f && sm.viewport_w == 128.0f && sm.viewport_h == 96.0f);
     bool sclose = false;
     bool sresized = false;
     SDL_Event sev = {};

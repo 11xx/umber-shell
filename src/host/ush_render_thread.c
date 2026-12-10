@@ -68,6 +68,7 @@ struct ush_render_thread {
     bool drawable;
     bool inflight;
     bool wake_running;
+    bool present_wait_running;
     bool pending_is_retry;
     uint64_t next_order;
     uint64_t present_gen;
@@ -83,6 +84,9 @@ struct ush_render_thread {
 
     ush_host_wake_fn wake_fn;
     void *wake_user_data;
+    ush_present_wait_fn present_wait_fn;
+    void *present_wait_user_data;
+    uint64_t present_wait_timeout_ns;
 
     ush_host_stats stats;
 };
@@ -440,8 +444,51 @@ static void worker_run_frame_locked(ush_render_thread *rt) {
     }
 }
 
+static bool worker_should_pace_frame_locked(const ush_render_thread *rt) {
+    if (rt->pending_frame == NULL || !rt->drawable) {
+        return false;
+    }
+    if (rt->present_wait_fn == NULL && (!rt->host->wsi_direct || rt->host->vk_target == NULL)) {
+        return false;
+    }
+    if (rt->pending_frame->present_gen != rt->present_gen) {
+        return false;
+    }
+    return rt->pending_frame->geometry_gen == load_latest_geometry_gen(rt);
+}
+
+static void worker_wait_presents_locked(ush_render_thread *rt) {
+    ush_present_wait_fn fn = rt->present_wait_fn;
+    void *ud = rt->present_wait_user_data;
+    uint64_t timeout_ns =
+        rt->present_wait_timeout_ns > 0U ? rt->present_wait_timeout_ns : USH_HOST_PRESENT_WAIT_TIMEOUT_NS;
+    rt->inflight = true;
+    rt->present_wait_running = true;
+    pthread_mutex_unlock(&rt->mu);
+
+    int wait_rc = 1;
+    if (fn != NULL) {
+        wait_rc = fn(ud, rt->host->vk_target, 1U, timeout_ns);
+    } else if (rt->host->wsi_direct && rt->host->vk_target != NULL) {
+        wait_rc = umber_target_wait_presents(rt->host->vk_target, 1U, timeout_ns);
+    }
+
+    pthread_mutex_lock(&rt->mu);
+    rt->stats.present_wait_calls++;
+    if (wait_rc == 0) {
+        rt->stats.present_wait_timeouts++;
+    }
+    rt->present_wait_running = false;
+    pthread_cond_broadcast(&rt->wake_cv);
+    rt->inflight = false;
+    if (rt_is_idle_locked(rt)) {
+        pthread_cond_broadcast(&rt->idle_cv);
+    }
+}
+
 static void *worker_main(void *arg) {
     ush_render_thread *rt = arg;
+    bool present_paced = false;
     pthread_mutex_lock(&rt->mu);
     for (;;) {
         if (rt->stop) {
@@ -462,9 +509,16 @@ static void *worker_main(void *arg) {
             continue;
         }
         if (frm_ord != UINT64_MAX) {
+            if (!present_paced && worker_should_pace_frame_locked(rt)) {
+                worker_wait_presents_locked(rt);
+                present_paced = true;
+                continue;
+            }
+            present_paced = false;
             worker_run_frame_locked(rt);
             continue;
         }
+        present_paced = false;
         pthread_cond_wait(&rt->cv, &rt->mu);
     }
 
@@ -527,6 +581,9 @@ ush_status ush_rt_open(ush_host *h, ush_render_thread **out) {
     rt->present_gen = h->present_gen;
     rt->wake_fn = h->wake_fn;
     rt->wake_user_data = h->wake_user_data;
+    rt->present_wait_fn = h->present_wait_fn;
+    rt->present_wait_user_data = h->present_wait_user_data;
+    rt->present_wait_timeout_ns = h->present_wait_timeout_ns;
     rt->stats = h->stats;
     if (!init_rt_sync(rt)) {
         free(rt);
@@ -774,6 +831,20 @@ void ush_rt_set_wake_callback(ush_render_thread *rt, ush_host_wake_fn fn, void *
     rt->wake_user_data = user_data;
     if (!on_worker) {
         while (rt->wake_running) {
+            pthread_cond_wait(&rt->wake_cv, &rt->mu);
+        }
+    }
+    pthread_mutex_unlock(&rt->mu);
+}
+
+void ush_rt_set_present_wait_hook(ush_render_thread *rt, ush_present_wait_fn fn, void *user_data, uint64_t timeout_ns) {
+    bool on_worker = ush_rt_is_worker_thread(rt);
+    pthread_mutex_lock(&rt->mu);
+    rt->present_wait_fn = fn;
+    rt->present_wait_user_data = user_data;
+    rt->present_wait_timeout_ns = timeout_ns;
+    if (!on_worker) {
+        while (rt->present_wait_running) {
             pthread_cond_wait(&rt->wake_cv, &rt->mu);
         }
     }

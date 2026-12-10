@@ -87,6 +87,8 @@ typedef struct ush_host_stats {
     uint64_t stale_frame_drops;
     uint64_t geometry_gen;
     uint64_t present_gen;
+    uint64_t present_wait_calls;
+    uint64_t present_wait_timeouts;
 } ush_host_stats;
 
 /* Immutable window geometry snapshot paired with a monotonic generation. */
@@ -98,6 +100,9 @@ typedef struct ush_geometry_snapshot {
     float scale_x;
     float scale_y;
     uint64_t geometry_gen;
+    float text_scale;
+    float viewport_w;
+    float viewport_h;
 } ush_geometry_snapshot;
 
 /* Stale-frame wake callback (runs synchronously on dropping thread; must stay non-blocking).
@@ -118,6 +123,10 @@ static inline float ush_snap_font_px(float logical_px, float density) {
     float rounded = roundf(scaled);
     return rounded < 1.0f ? 1.0f : rounded;
 }
+
+/* Snaps a pixel-density ratio to the nearest 1/120 fractional-scale lattice point when within
+ * integer-buffer rounding error at MAX_LOGICAL_EXTENT > 120; preserves off-lattice scales. */
+float ush_snap_text_scale(float raw_density, float max_logical_extent, float previous_scale);
 
 /* Host lifecycle, HiDPI metrics, visibility state, submission, and readback. */
 ush_host_config ush_host_config_default(void);
@@ -204,6 +213,9 @@ typedef struct ush_window_metrics {
     float scale_x;
     float scale_y;
     float density;
+    float text_scale;
+    float viewport_w;
+    float viewport_h;
 } ush_window_metrics;
 
 typedef struct ush_studio_window_config {

@@ -1,5 +1,7 @@
 #define _GNU_SOURCE
 
+#include "../src/host/ush_host_internal.h"
+
 #include <umber-shell/host.h>
 #include <umber-shell/media.h>
 #include <umber-shell/plat.h>
@@ -1104,6 +1106,64 @@ static void test_governor_default_off_and_precedence(const ush_font_set *fonts) 
     if (vk_has_lenses) {
         assert(st.active_glass_mode == (int)UMBER_GLASS_REDUCED);
     }
+
+    /* Pending in-flight Vulkan record from an older policy epoch must not seed reset governor hysteresis. */
+    ush_host_set_governor_enabled(h, false);
+    ush_host_set_governor_enabled(h, true);
+    umber_lens ep_lens = {
+        .deviation = 0.08f,
+        .reach = 10.0f,
+        .band = 6.0f,
+        .scatter = 2.0f,
+        .vivid = 1.0f,
+        .opacity = 1.0f,
+        .tint = {0.9f, 0.92f, 0.98f, 0.25f},
+        .backdrop = UMBER_BACKDROP_SCREEN,
+    };
+    umber_command ep_cmds[2] = {
+        {
+            .kind = UMBER_FILL,
+            .x = 0.0f,
+            .y = 0.0f,
+            .w = 160.0f,
+            .h = 96.0f,
+            .colour = ush_rgba_pack(40U, 80U, 140U, 255U),
+        },
+        {
+            .kind = UMBER_LENS,
+            .x = 16.0f,
+            .y = 16.0f,
+            .w = 128.0f,
+            .h = 64.0f,
+            .ref = 0U,
+        },
+    };
+    umber_frame ep_frame = {
+        .commands = ep_cmds,
+        .count = 2U,
+        .lenses = &ep_lens,
+        .lens_count = 1U,
+        .clear = ush_rgba_pack(20U, 24U, 32U, 255U),
+    };
+    memset(&h->records[0], 0, sizeof h->records[0]);
+    assert(umber_draw(h->vk_core, h->vk_target, &ep_frame, &h->records[0]));
+    h->record_pending[0] = true;
+    h->record_lenses[0] = 1U;
+    h->record_policy_epoch[0] = h->policy_epoch;
+    uint64_t old_epoch = h->policy_epoch;
+    ush_host_set_governor_enabled(h, false);
+    ush_host_set_governor_enabled(h, true);
+    assert(h->policy_epoch > old_epoch);
+    ush_host_finish_pending_records(h);
+    assert(!h->record_pending[0]);
+    submit_overrun_lens_frames(h, 2);
+    ush_host_stats_get(h, &st);
+    assert(st.active_glass_mode == (int)UMBER_GLASS_FULL);
+    submit_overrun_lens_frames(h, 1);
+    ush_host_stats_get(h, &st);
+    if (vk_has_lenses) {
+        assert(st.active_glass_mode == (int)UMBER_GLASS_REDUCED);
+    }
     ush_host_close(h);
 
     /* Verify governor promotion hysteresis directly with deterministic timings. */
@@ -1476,6 +1536,356 @@ static void test_worker_wake_retirement_and_reentry(const ush_font_set *fonts) {
     ush_host_close(h);
 }
 
+static void test_text_scale_and_isotropic_viewport(void) {
+    /* Pure 1/120 lattice recovery across 800..824 x 600 at 1.25x and 1.75x. */
+    const float scales[2] = {1.25f, 1.75f};
+    for (size_t s = 0U; s < 2U; s++) {
+        float target = scales[s];
+        float prev = 0.0f;
+        int changes = 0;
+        for (int w = 800; w <= 824; w++) {
+            int pw = (int)lround((double)w * (double)target);
+            float ts = ush_snap_text_scale((float)pw / (float)w, (float)w, prev);
+            assert(ts == target);
+            if (prev > 0.0f && ts != prev) {
+                changes++;
+            }
+            prev = ts;
+        }
+        assert(changes == 0);
+    }
+
+    /* Sub-120 hold, off-lattice preservation, and zero/non-finite guards. */
+    assert(ush_snap_text_scale(1.26f, 100.0f, 1.25f) == 1.25f);
+    assert(fabsf(ush_snap_text_scale(1.26f, 100.0f, 0.0f) - 1.26f) < 1e-6f);
+    assert(fabsf(ush_snap_text_scale(1.37f, 800.0f, 1.25f) - 1.37f) < 1e-6f);
+    assert(ush_snap_text_scale(0.0f, 800.0f, 1.25f) == 1.25f);
+    assert(ush_snap_text_scale(0.0f, 0.0f, 0.0f) == 1.0f);
+    assert(ush_snap_text_scale(-2.0f, 800.0f, 1.5f) == 1.5f);
+    assert(ush_snap_text_scale(NAN, 800.0f, 1.25f) == 1.25f);
+    assert(ush_snap_text_scale(INFINITY, 800.0f, 1.75f) == 1.75f);
+    assert(ush_snap_text_scale(1.25f, 0.0f, 1.5f) == 1.5f);
+
+    ush_geometry_snapshot null_snap = ush_host_geometry(NULL);
+    assert(null_snap.text_scale == 0.0f && null_snap.viewport_w == 0.0f && null_snap.viewport_h == 0.0f);
+
+    /* Host geometry snapshots track unified text_scale and isotropic viewport under fractional-DPI drag. */
+    ush_host_config cfg = ush_host_config_default();
+    cfg.width = 800;
+    cfg.height = 600;
+    cfg.backend = USH_BACKEND_CPU;
+    cfg.offscreen = true;
+    ush_host *h = NULL;
+    assert(ush_host_open(&cfg, &h) == USH_OK);
+
+    ush_geometry_snapshot init = ush_host_geometry(h);
+    assert(init.text_scale == 1.0f);
+    assert(fabsf(init.viewport_w - 800.0f) < 1e-4f && fabsf(init.viewport_h - 600.0f) < 1e-4f);
+
+    int flips_125 = 0;
+    float last_ts = 0.0f;
+    uint64_t prev_gen = init.geometry_gen;
+    for (int w = 800; w <= 824; w++) {
+        int pw = (int)lround((double)w * 1.25);
+        int ph = 750;
+        assert(ush_host_note_geometry_change(h, w, 600, pw, ph));
+        ush_geometry_snapshot g = ush_host_geometry(h);
+        assert(g.logical_w == w && g.logical_h == 600 && g.pixel_w == pw && g.pixel_h == ph);
+        assert(g.geometry_gen == prev_gen + 1U);
+        assert(g.text_scale == 1.25f);
+        assert(fabsf(g.viewport_w - (float)pw / 1.25f) < 1e-4f);
+        assert(fabsf(g.viewport_h - 600.0f) < 1e-4f);
+        if (last_ts > 0.0f && g.text_scale != last_ts) {
+            flips_125++;
+        }
+        last_ts = g.text_scale;
+        prev_gen = g.geometry_gen;
+    }
+    assert(flips_125 == 0);
+
+    /* Portrait fractional-DPI drag uses the longer logical axis so text_scale stays pinned. */
+    for (int lh = 800; lh <= 824; lh++) {
+        int ph = (int)lround((double)lh * 1.25);
+        assert(ush_host_note_geometry_change(h, 600, lh, 750, ph));
+        ush_geometry_snapshot g = ush_host_geometry(h);
+        assert(g.text_scale == 1.25f);
+        assert(fabsf(g.viewport_w - 600.0f) < 1e-4f);
+        assert(fabsf(g.viewport_h - (float)ph / 1.25f) < 1e-4f);
+    }
+
+    int flips_175 = 0;
+    last_ts = 0.0f;
+    for (int w = 800; w <= 824; w++) {
+        int pw = (int)lround((double)w * 1.75);
+        int ph = 1050;
+        assert(ush_host_note_geometry_change(h, w, 600, pw, ph));
+        ush_geometry_snapshot g = ush_host_geometry(h);
+        assert(g.text_scale == 1.75f);
+        assert(fabsf(g.viewport_w - (float)pw / 1.75f) < 1e-4f);
+        assert(fabsf(g.viewport_h - 600.0f) < 1e-4f);
+        if (last_ts > 0.0f && g.text_scale != last_ts) {
+            flips_175++;
+        }
+        last_ts = g.text_scale;
+    }
+    assert(flips_175 == 0);
+
+    /* Sub-120 window extent holds previous text_scale; zero-dimension call is rejected cleanly. */
+    assert(ush_host_note_geometry_change(h, 100, 80, 176, 140));
+    ush_geometry_snapshot small_g = ush_host_geometry(h);
+    assert(small_g.text_scale == 1.75f);
+    assert(fabsf(small_g.viewport_w - 176.0f / 1.75f) < 1e-4f);
+    assert(fabsf(small_g.viewport_h - 140.0f / 1.75f) < 1e-4f);
+
+    assert(!ush_host_note_geometry_change(h, 0, 0, 0, 0));
+    assert(!ush_host_note_geometry_change(h, 800, 0, 1000, 750));
+    ush_geometry_snapshot after_zero = ush_host_geometry(h);
+    assert(after_zero.geometry_gen == small_g.geometry_gen);
+    assert(after_zero.text_scale == 1.75f);
+    ush_host_close(h);
+
+    /* Studio window metrics also expose snapped text_scale and isotropic viewport with zero-size guard. */
+    ush_studio_window_config scfg = ush_studio_window_config_default();
+    scfg.width = 801;
+    scfg.height = 600;
+    scfg.offscreen = true;
+    ush_studio_window *sw = NULL;
+    assert(ush_studio_window_open(&scfg, &sw) == USH_OK);
+    SDL_Event px_ev = {.window = {.type = SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED, .data1 = 1001, .data2 = 750}};
+    bool sresized = false;
+    assert(ush_studio_window_handle_event(sw, &px_ev, NULL, &sresized) && sresized);
+    ush_window_metrics sm = {0};
+    ush_studio_window_metrics(sw, &sm);
+    assert(sm.text_scale == 1.25f);
+    assert(fabsf(sm.viewport_w - 1001.0f / 1.25f) < 1e-4f);
+    assert(fabsf(sm.viewport_h - 600.0f) < 1e-4f);
+
+    SDL_Event zero_ev = {.window = {.type = SDL_EVENT_WINDOW_RESIZED, .data1 = 0, .data2 = 0}};
+    assert(ush_studio_window_handle_event(sw, &zero_ev, NULL, &sresized));
+    ush_studio_window_metrics(sw, &sm);
+    assert(sm.text_scale == 1.25f && sm.viewport_w == 0.0f && sm.viewport_h == 0.0f);
+    ush_studio_window_close(sw);
+}
+
+typedef struct test_wait_gate {
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    bool block;
+    bool in_wait;
+    bool release;
+    int return_code;
+    uint32_t last_max_in_flight;
+    uint64_t last_timeout_ns;
+    uint64_t calls;
+} test_wait_gate;
+
+static void test_wait_gate_init(test_wait_gate *g, int rc, bool block) {
+    memset(g, 0, sizeof *g);
+    assert(pthread_mutex_init(&g->mu, NULL) == 0);
+    pthread_condattr_t attr;
+    assert(pthread_condattr_init(&attr) == 0);
+    (void)pthread_condattr_setclock(&attr, CLOCK_MONOTONIC);
+    assert(pthread_cond_init(&g->cv, &attr) == 0);
+    pthread_condattr_destroy(&attr);
+    g->block = block;
+    g->return_code = rc;
+}
+
+static void test_wait_gate_deinit(test_wait_gate *g) {
+    pthread_cond_destroy(&g->cv);
+    pthread_mutex_destroy(&g->mu);
+}
+
+static int on_test_present_wait(void *user_data, umber_target *target, uint32_t max_in_flight, uint64_t timeout_ns) {
+    (void)target;
+    test_wait_gate *g = user_data;
+    pthread_mutex_lock(&g->mu);
+    g->calls++;
+    g->last_max_in_flight = max_in_flight;
+    g->last_timeout_ns = timeout_ns;
+    g->in_wait = true;
+    pthread_cond_broadcast(&g->cv);
+    if (g->block) {
+        struct timespec dl = {0};
+        clock_gettime(CLOCK_MONOTONIC, &dl);
+        uint64_t add = timeout_ns > 0U ? timeout_ns : UINT64_C(20000000);
+        uint64_t total_ns = (uint64_t)dl.tv_nsec + add;
+        dl.tv_sec += (time_t)(total_ns / UINT64_C(1000000000));
+        dl.tv_nsec = (long)(total_ns % UINT64_C(1000000000));
+        while (!g->release) {
+            int wrc = pthread_cond_timedwait(&g->cv, &g->mu, &dl);
+            if (wrc != 0) {
+                break;
+            }
+        }
+    }
+    int rc = g->return_code;
+    g->in_wait = false;
+    g->release = false;
+    pthread_cond_broadcast(&g->cv);
+    pthread_mutex_unlock(&g->mu);
+    return rc;
+}
+
+static void wait_until_in_present_wait(test_wait_gate *g) {
+    pthread_mutex_lock(&g->mu);
+    while (!g->in_wait) {
+        pthread_cond_wait(&g->cv, &g->mu);
+    }
+    pthread_mutex_unlock(&g->mu);
+}
+
+static void release_present_wait(test_wait_gate *g, int next_rc) {
+    pthread_mutex_lock(&g->mu);
+    g->return_code = next_rc;
+    g->release = true;
+    pthread_cond_broadcast(&g->cv);
+    pthread_mutex_unlock(&g->mu);
+}
+
+static void test_render_thread_present_wait_pacing(const ush_font_set *fonts) {
+    /* Offscreen Vulkan render-thread target never stalls or invokes present wait. */
+    ush_host_config vk_cfg = ush_host_config_default();
+    vk_cfg.width = 128;
+    vk_cfg.height = 96;
+    vk_cfg.backend = USH_BACKEND_VULKAN;
+    vk_cfg.offscreen = true;
+    vk_cfg.use_render_thread = true;
+    vk_cfg.faces = fonts->faces;
+    vk_cfg.face_count = fonts->count;
+
+    ush_host *vh = NULL;
+    assert(ush_host_open(&vk_cfg, &vh) == USH_OK);
+    umber_frame plain = {.clear = ush_rgba_pack(12U, 24U, 36U, 255U)};
+    assert(ush_host_submit_frame(vh, &plain) == USH_OK);
+    assert(ush_host_wait_idle(vh) == USH_OK);
+    ush_host_stats vst = {0};
+    ush_host_stats_get(vh, &vst);
+    assert(vst.vulkan_active && !vst.wsi_direct);
+    assert(vst.present_wait_calls == 0U && vst.present_wait_timeouts == 0U);
+    assert(umber_target_wait_presents(vh->vk_target, 1U, UINT64_C(20000000)) == 1);
+    ush_host_close(vh);
+
+    /* Render-thread pacing: ops/policy never wait, pop-latest-after-wait coalesces and preserves op order. */
+    ush_host_config cfg = ush_host_config_default();
+    cfg.width = 96;
+    cfg.height = 64;
+    cfg.backend = USH_BACKEND_CPU;
+    cfg.offscreen = true;
+    cfg.use_render_thread = true;
+    cfg.faces = fonts->faces;
+    cfg.face_count = fonts->count;
+
+    ush_host *h = NULL;
+    assert(ush_host_open(&cfg, &h) == USH_OK);
+
+    test_wait_gate gate;
+    test_wait_gate_init(&gate, 1, true);
+    ush_host_set_present_wait_hook(h, on_test_present_wait, &gate, UINT64_C(500000000));
+
+    uint8_t green_tex[8U * 8U * 4U];
+    fill_solid_rgba(green_tex, 8, 8, 20U, 220U, 60U, 255U);
+
+    /* Ops and glass policy updates without a queued frame must never call present wait. */
+    assert(ush_host_set_image(h, 701U, 8, 8, green_tex) == USH_OK);
+    ush_host_drop_image(h, 701U);
+    ush_host_set_text_optics(h, (umber_text_optics){.gamma = 1.9f, .contrast = 0.3f});
+    ush_host_set_glass_mode(h, UMBER_GLASS_REDUCED);
+    ush_host_clear_glass_override(h);
+    assert(ush_host_wait_idle(h) == USH_OK);
+    ush_host_stats st = {0};
+    ush_host_stats_get(h, &st);
+    assert(st.present_wait_calls == 0U && st.present_wait_timeouts == 0U);
+
+    /* Submit frame 1; while worker blocks unlocked in wait, upload image + set policy + submit frames 2 & 3. */
+    umber_frame f1 = {.clear = ush_rgba_pack(220U, 20U, 20U, 255U)};
+    umber_frame f2 = {.clear = ush_rgba_pack(220U, 220U, 20U, 255U)};
+    umber_command f3_cmd = {
+        .kind = UMBER_IMAGE,
+        .x = 8.0f,
+        .y = 8.0f,
+        .w = 24.0f,
+        .h = 24.0f,
+        .colour = ush_rgba_pack(255U, 255U, 255U, 255U),
+        .ref = 700U,
+    };
+    umber_frame f3 = {
+        .commands = &f3_cmd,
+        .count = 1U,
+        .clear = ush_rgba_pack(20U, 40U, 210U, 255U),
+    };
+    assert(ush_host_submit_frame(h, &f1) == USH_OK);
+    wait_until_in_present_wait(&gate);
+
+    /* Mutex must not be held during present wait: stats, ops, policy, and frames all enqueue immediately. */
+    assert(ush_host_set_image(h, 700U, 8, 8, green_tex) == USH_OK);
+    ush_host_set_glass_mode(h, UMBER_GLASS_REDUCED);
+    assert(ush_host_submit_frame(h, &f2) == USH_OK);
+    assert(ush_host_submit_frame(h, &f3) == USH_OK);
+    release_present_wait(&gate, 1);
+    assert(ush_host_wait_idle(h) == USH_OK);
+
+    ush_host_stats_get(h, &st);
+    assert(gate.last_max_in_flight == 1U);
+    assert(st.present_wait_calls == 1U && st.present_wait_timeouts == 0U);
+    assert(st.submitted_frames == 3U && st.presented_frames == 1U);
+    assert(st.active_glass_mode == (int)UMBER_GLASS_REDUCED);
+    /* Verify frame 3 drew after slot 700 upload: pixel (16, 16) is green, pixel (4, 4) is blue clear. */
+    const uint8_t *px_img = h->cpu_rgba + ((size_t)16U * 96U + 16U) * 4U;
+    const uint8_t *px_bg = h->cpu_rgba + ((size_t)4U * 96U + 4U) * 4U;
+    assert(px_img[0] < 40U && px_img[1] > 200U && px_img[2] < 80U && px_img[3] == 255U);
+    assert(px_bg[0] < 40U && px_bg[1] < 60U && px_bg[2] > 190U && px_bg[3] == 255U);
+
+    /* Timeout (0) and error (-1) return codes proceed cleanly into draw without deadlocking wait_idle. */
+    gate.block = false;
+    gate.return_code = 0;
+    assert(ush_host_submit_frame(h, &f1) == USH_OK);
+    assert(ush_host_wait_idle(h) == USH_OK);
+    ush_host_stats_get(h, &st);
+    assert(st.present_wait_calls == 2U && st.present_wait_timeouts == 1U && st.presented_frames == 2U);
+
+    gate.return_code = -1;
+    assert(ush_host_submit_frame(h, &f1) == USH_OK);
+    assert(ush_host_wait_idle(h) == USH_OK);
+    ush_host_stats_get(h, &st);
+    assert(st.present_wait_calls == 3U && st.present_wait_timeouts == 1U && st.presented_frames == 3U);
+
+    /* set_drawable(false) while blocked in wait drops pending frame and never hangs wait_idle. */
+    gate.block = true;
+    assert(ush_host_submit_frame(h, &f1) == USH_OK);
+    wait_until_in_present_wait(&gate);
+    SDL_Event hide_ev = {.window = {.type = SDL_EVENT_WINDOW_OCCLUDED}};
+    assert(ush_host_observe_window_event(h, &hide_ev, NULL));
+    release_present_wait(&gate, 1);
+    assert(ush_host_wait_idle(h) == USH_OK);
+    ush_host_stats_get(h, &st);
+    assert(st.presented_frames == 3U);
+
+    SDL_Event show_ev = {.window = {.type = SDL_EVENT_WINDOW_EXPOSED}};
+    assert(ush_host_observe_window_event(h, &show_ev, NULL));
+
+    /* Geometry change while blocked in wait drops stale pending frame and invokes wake callback. */
+    test_wake_state ws = {0};
+    atomic_init(&ws.calls, UINT64_C(0));
+    atomic_init(&ws.last_gen, UINT64_C(0));
+    ush_host_set_wake_callback(h, on_test_wake, &ws);
+    assert(ush_host_submit_frame(h, &f1) == USH_OK);
+    wait_until_in_present_wait(&gate);
+    assert(ush_host_note_geometry_change(h, 128, 80, 128, 80));
+    assert(atomic_load_explicit(&ws.calls, memory_order_acquire) == 1U);
+    release_present_wait(&gate, 1);
+    assert(ush_host_wait_idle(h) == USH_OK);
+    ush_host_stats_get(h, &st);
+    assert(st.presented_frames == 3U && st.stale_frame_drops == 1U);
+
+    /* Closing host while blocked in bounded wait shuts down cleanly without drawing or hanging. */
+    ush_host_set_present_wait_hook(h, on_test_present_wait, &gate, UINT64_C(15000000));
+    assert(ush_host_submit_frame(h, &f1) == USH_OK);
+    wait_until_in_present_wait(&gate);
+    ush_host_close(h);
+    test_wait_gate_deinit(&gate);
+}
+
 int main(void) {
     const char *pin_icd = getenv("USH_PIN_VK_ICD");
     if (pin_icd != NULL && pin_icd[0] != '\0') {
@@ -1486,6 +1896,7 @@ int main(void) {
     }
 
     test_snap_font_px();
+    test_text_scale_and_isotropic_viewport();
 
     ush_font_set fonts = {0};
     assert(ush_fonts_discover(NULL, &fonts) == USH_OK);
@@ -1493,6 +1904,7 @@ int main(void) {
 
     test_backend_capture_optics_and_images(&fonts);
     test_render_thread_and_occlusion(&fonts);
+    test_render_thread_present_wait_pacing(&fonts);
     test_governor_default_off_and_precedence(&fonts);
     test_visibility_gen_and_geometry_sync(&fonts);
     test_worker_wake_retirement_and_reentry(&fonts);

@@ -15,8 +15,10 @@ enum {
 };
 
 #define USH_HOST_DEFAULT_BUDGET_NS UINT64_C(1000000)
+#define USH_HOST_PRESENT_WAIT_TIMEOUT_NS UINT64_C(20000000)
 
 typedef struct ush_render_thread ush_render_thread;
+typedef int (*ush_present_wait_fn)(void *user_data, umber_target *target, uint32_t max_in_flight, uint64_t timeout_ns);
 
 typedef struct ush_draw_outcome {
     bool ok;
@@ -52,12 +54,18 @@ struct ush_host {
     int draw_pixel_h;
     float scale_x;
     float scale_y;
+    float text_scale;
+    float viewport_w;
+    float viewport_h;
     _Atomic uint64_t geometry_gen;
     uint64_t present_gen;
     bool drawable;
 
     ush_host_wake_fn wake_fn;
     void *wake_user_data;
+    ush_present_wait_fn present_wait_fn;
+    void *present_wait_user_data;
+    uint64_t present_wait_timeout_ns;
 
     umber *measure_core;
     umber_backend *vk_backend;
@@ -107,6 +115,7 @@ void ush_host_finish_pending_records(ush_host *h);
 void ush_host_draw_frame_exec(ush_host *h, const umber_frame *frame, uint64_t expected_geometry_gen,
                               ush_draw_outcome *out);
 void ush_host_record_stats_outcome(ush_host_stats *stats, const ush_draw_outcome *out);
+void ush_host_set_present_wait_hook(ush_host *h, ush_present_wait_fn fn, void *user_data, uint64_t timeout_ns);
 
 ush_status ush_rt_open(ush_host *h, ush_render_thread **out);
 void ush_rt_close(ush_render_thread *rt);
@@ -122,6 +131,7 @@ void ush_rt_set_glass_policy(ush_render_thread *rt, bool enable_governor, bool m
 void ush_rt_on_geometry_change(ush_render_thread *rt, uint64_t geometry_gen);
 void ush_rt_note_stale_drop(ush_render_thread *rt, uint64_t geometry_gen);
 void ush_rt_set_wake_callback(ush_render_thread *rt, ush_host_wake_fn fn, void *user_data);
+void ush_rt_set_present_wait_hook(ush_render_thread *rt, ush_present_wait_fn fn, void *user_data, uint64_t timeout_ns);
 void ush_rt_set_drawable(ush_render_thread *rt, bool drawable);
 bool ush_rt_has_pending_retry(const ush_render_thread *rt);
 void ush_rt_stats_get(const ush_render_thread *rt, ush_host_stats *out);

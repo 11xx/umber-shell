@@ -166,10 +166,37 @@ static void test_layout_nesting_and_errors(void) {
     assert(err.line == 2U);
 }
 
+static void test_indented_sections_and_null_err(void) {
+    const char *indented = "[navigation]\n"
+                           "  profile default\n"
+                           "  bind open-queue 1\n"
+                           "[explorer]\n"
+                           "  profile dired_hjkl\n"
+                           "  bind move-down j n\n"
+                           "    child-prop yes\n";
+    ush_dsl_parse_opts opts = ush_dsl_opts_skin();
+    ush_dsl_doc *doc = NULL;
+    assert(ush_dsl_parse(indented, strlen(indented), &opts, &doc, NULL) == USH_OK);
+    assert(ush_dsl_section_count(doc) == 2U);
+    assert(ush_dsl_entry_count(doc) == 5U);
+    assert(ush_dsl_entry_at(doc, 0U)->parent == USH_DSL_NO_NODE);
+    assert(ush_dsl_entry_at(doc, 1U)->parent == USH_DSL_NO_NODE);
+    assert(ush_dsl_entry_at(doc, 2U)->parent == USH_DSL_NO_NODE);
+    assert(ush_dsl_entry_at(doc, 3U)->parent == USH_DSL_NO_NODE);
+    assert(ush_dsl_entry_at(doc, 4U)->parent == 3U);
+    ush_dsl_doc_close(doc);
+
+    ush_dsl_doc *bad = NULL;
+    const char *bad_eq = "[navigation]\n  profile = default\n";
+    assert(ush_dsl_parse(bad_eq, strlen(bad_eq), &opts, &bad, NULL) == USH_ERR_SYNTAX);
+    assert(bad == NULL);
+}
+
 int main(void) {
     test_colors_and_units();
     test_skin_parse_and_roundtrip();
     test_layout_nesting_and_errors();
+    test_indented_sections_and_null_err();
     printf("OK: test_dsl passed\n");
     return 0;
 }

@@ -198,6 +198,9 @@ static ush_status parse_section_header(parser_ctx *ctx, const char *s, size_t le
     }
 
     ctx->prev_depth = -1;
+    for (size_t d = 0U; d < ctx->depth_cap; d++) {
+        ctx->depth_stack[d] = USH_DSL_NO_NODE;
+    }
     return add_section(ctx->doc, kind, line, s + name_s, name_len, s + qual_s, qual_len, &ctx->cur_section);
 }
 
@@ -385,13 +388,21 @@ static ush_status append_entry(parser_ctx *ctx, uint32_t line, uint32_t depth, t
         if (ns == NULL) {
             return USH_ERR_NO_MEMORY;
         }
+        for (size_t d = ctx->depth_cap; d < ncap; d++) {
+            ns[d] = USH_DSL_NO_NODE;
+        }
         ctx->depth_stack = ns;
         ctx->depth_cap = ncap;
     }
 
     uint32_t idx = (uint32_t)doc->entry_count;
-    uint32_t parent =
-        (depth > 0U && ctx->prev_depth >= (int32_t)(depth - 1U)) ? ctx->depth_stack[depth - 1U] : USH_DSL_NO_NODE;
+    uint32_t parent = USH_DSL_NO_NODE;
+    if (depth > 0U && ctx->prev_depth >= (int32_t)(depth - 1U)) {
+        uint32_t cand = ctx->depth_stack[depth - 1U];
+        if (cand < idx) {
+            parent = cand;
+        }
+    }
     doc->entries[idx] = (dsl_owned_entry){
         .pub =
             {
@@ -429,6 +440,9 @@ static ush_status append_entry(parser_ctx *ctx, uint32_t line, uint32_t depth, t
         *link = idx;
     }
     ctx->depth_stack[depth] = idx;
+    for (size_t d = (size_t)depth + 1U; d < ctx->depth_cap; d++) {
+        ctx->depth_stack[d] = USH_DSL_NO_NODE;
+    }
     ctx->prev_depth = (int32_t)depth;
     return USH_OK;
 }

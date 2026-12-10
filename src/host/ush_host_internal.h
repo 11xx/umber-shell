@@ -55,6 +55,7 @@ struct ush_host {
     float scale_x;
     float scale_y;
     float text_scale;
+    bool text_scale_reset_pending;
     float viewport_w;
     float viewport_h;
     _Atomic uint64_t geometry_gen;

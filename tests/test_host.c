@@ -1664,6 +1664,20 @@ static void test_text_scale_and_isotropic_viewport(void) {
     assert(ush_studio_window_handle_event(sw, &zero_ev, NULL, &sresized));
     ush_studio_window_metrics(sw, &sm);
     assert(sm.text_scale == 1.25f && sm.viewport_w == 0.0f && sm.viewport_h == 0.0f);
+
+    /* DISPLAY_SCALE_CHANGED at zero extent must keep snapped scale until valid geometry arrives, then apply reset. */
+    SDL_Event scale_ev = {.window = {.type = SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED}};
+    assert(ush_studio_window_handle_event(sw, &scale_ev, NULL, &sresized));
+    ush_studio_window_metrics(sw, &sm);
+    assert(sm.text_scale == 1.25f && sm.viewport_w == 0.0f && sm.viewport_h == 0.0f);
+
+    SDL_Event restore_log = {.window = {.type = SDL_EVENT_WINDOW_RESIZED, .data1 = 100, .data2 = 80}};
+    assert(ush_studio_window_handle_event(sw, &restore_log, NULL, &sresized));
+    SDL_Event restore_px = {.window = {.type = SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED, .data1 = 150, .data2 = 120}};
+    assert(ush_studio_window_handle_event(sw, &restore_px, NULL, &sresized));
+    ush_studio_window_metrics(sw, &sm);
+    assert(fabsf(sm.text_scale - 1.5f) < 1e-4f);
+    assert(fabsf(sm.viewport_w - 100.0f) < 1e-4f && fabsf(sm.viewport_h - 80.0f) < 1e-4f);
     ush_studio_window_close(sw);
 }
 
@@ -1671,6 +1685,8 @@ typedef struct test_wait_gate {
     pthread_mutex_t mu;
     pthread_cond_t cv;
     bool block;
+    bool use_timeout;
+    bool start_timeout;
     bool in_wait;
     bool release;
     int return_code;
@@ -1696,6 +1712,15 @@ static void test_wait_gate_deinit(test_wait_gate *g) {
     pthread_mutex_destroy(&g->mu);
 }
 
+static struct timespec monotonic_deadline_ns(uint64_t add_ns) {
+    struct timespec dl = {0};
+    clock_gettime(CLOCK_MONOTONIC, &dl);
+    uint64_t total_ns = (uint64_t)dl.tv_nsec + add_ns;
+    dl.tv_sec += (time_t)(total_ns / UINT64_C(1000000000));
+    dl.tv_nsec = (long)(total_ns % UINT64_C(1000000000));
+    return dl;
+}
+
 static int on_test_present_wait(void *user_data, umber_target *target, uint32_t max_in_flight, uint64_t timeout_ns) {
     (void)target;
     test_wait_gate *g = user_data;
@@ -1706,31 +1731,50 @@ static int on_test_present_wait(void *user_data, umber_target *target, uint32_t 
     g->in_wait = true;
     pthread_cond_broadcast(&g->cv);
     if (g->block) {
-        struct timespec dl = {0};
-        clock_gettime(CLOCK_MONOTONIC, &dl);
-        uint64_t add = timeout_ns > 0U ? timeout_ns : UINT64_C(20000000);
-        uint64_t total_ns = (uint64_t)dl.tv_nsec + add;
-        dl.tv_sec += (time_t)(total_ns / UINT64_C(1000000000));
-        dl.tv_nsec = (long)(total_ns % UINT64_C(1000000000));
-        while (!g->release) {
-            int wrc = pthread_cond_timedwait(&g->cv, &g->mu, &dl);
-            if (wrc != 0) {
-                break;
+        if (g->use_timeout) {
+            struct timespec ack_dl = monotonic_deadline_ns(UINT64_C(5000000000));
+            while (!g->release && !g->start_timeout) {
+                if (pthread_cond_timedwait(&g->cv, &g->mu, &ack_dl) != 0) {
+                    break;
+                }
+            }
+            if (!g->release) {
+                uint64_t add = timeout_ns > 0U ? timeout_ns : UINT64_C(20000000);
+                struct timespec dl = monotonic_deadline_ns(add);
+                while (!g->release) {
+                    if (pthread_cond_timedwait(&g->cv, &g->mu, &dl) != 0) {
+                        break;
+                    }
+                }
+            }
+        } else {
+            struct timespec dl = monotonic_deadline_ns(UINT64_C(5000000000));
+            while (!g->release) {
+                if (pthread_cond_timedwait(&g->cv, &g->mu, &dl) != 0) {
+                    break;
+                }
             }
         }
     }
     int rc = g->return_code;
     g->in_wait = false;
     g->release = false;
+    g->start_timeout = false;
     pthread_cond_broadcast(&g->cv);
     pthread_mutex_unlock(&g->mu);
     return rc;
 }
 
-static void wait_until_in_present_wait(test_wait_gate *g) {
+static void wait_until_present_wait_call(test_wait_gate *g, uint64_t expected_call, bool begin_timeout) {
     pthread_mutex_lock(&g->mu);
-    while (!g->in_wait) {
-        pthread_cond_wait(&g->cv, &g->mu);
+    struct timespec dl = monotonic_deadline_ns(UINT64_C(5000000000));
+    while (g->calls < expected_call) {
+        int wrc = pthread_cond_timedwait(&g->cv, &g->mu, &dl);
+        assert(wrc == 0);
+    }
+    if (begin_timeout) {
+        g->start_timeout = true;
+        pthread_cond_broadcast(&g->cv);
     }
     pthread_mutex_unlock(&g->mu);
 }
@@ -1815,7 +1859,7 @@ static void test_render_thread_present_wait_pacing(const ush_font_set *fonts) {
         .clear = ush_rgba_pack(20U, 40U, 210U, 255U),
     };
     assert(ush_host_submit_frame(h, &f1) == USH_OK);
-    wait_until_in_present_wait(&gate);
+    wait_until_present_wait_call(&gate, 1U, false);
 
     /* Mutex must not be held during present wait: stats, ops, policy, and frames all enqueue immediately. */
     assert(ush_host_set_image(h, 700U, 8, 8, green_tex) == USH_OK);
@@ -1851,9 +1895,13 @@ static void test_render_thread_present_wait_pacing(const ush_font_set *fonts) {
     assert(st.present_wait_calls == 3U && st.present_wait_timeouts == 1U && st.presented_frames == 3U);
 
     /* set_drawable(false) while blocked in wait drops pending frame and never hangs wait_idle. */
+    pthread_mutex_lock(&gate.mu);
     gate.block = true;
+    gate.use_timeout = false;
+    uint64_t next_call = gate.calls + 1U;
+    pthread_mutex_unlock(&gate.mu);
     assert(ush_host_submit_frame(h, &f1) == USH_OK);
-    wait_until_in_present_wait(&gate);
+    wait_until_present_wait_call(&gate, next_call, false);
     SDL_Event hide_ev = {.window = {.type = SDL_EVENT_WINDOW_OCCLUDED}};
     assert(ush_host_observe_window_event(h, &hide_ev, NULL));
     release_present_wait(&gate, 1);
@@ -1869,8 +1917,11 @@ static void test_render_thread_present_wait_pacing(const ush_font_set *fonts) {
     atomic_init(&ws.calls, UINT64_C(0));
     atomic_init(&ws.last_gen, UINT64_C(0));
     ush_host_set_wake_callback(h, on_test_wake, &ws);
+    pthread_mutex_lock(&gate.mu);
+    next_call = gate.calls + 1U;
+    pthread_mutex_unlock(&gate.mu);
     assert(ush_host_submit_frame(h, &f1) == USH_OK);
-    wait_until_in_present_wait(&gate);
+    wait_until_present_wait_call(&gate, next_call, false);
     assert(ush_host_note_geometry_change(h, 128, 80, 128, 80));
     assert(atomic_load_explicit(&ws.calls, memory_order_acquire) == 1U);
     release_present_wait(&gate, 1);
@@ -1879,9 +1930,15 @@ static void test_render_thread_present_wait_pacing(const ush_font_set *fonts) {
     assert(st.presented_frames == 3U && st.stale_frame_drops == 1U);
 
     /* Closing host while blocked in bounded wait shuts down cleanly without drawing or hanging. */
+    pthread_mutex_lock(&gate.mu);
+    gate.block = true;
+    gate.use_timeout = true;
+    gate.start_timeout = false;
+    next_call = gate.calls + 1U;
+    pthread_mutex_unlock(&gate.mu);
     ush_host_set_present_wait_hook(h, on_test_present_wait, &gate, UINT64_C(15000000));
     assert(ush_host_submit_frame(h, &f1) == USH_OK);
-    wait_until_in_present_wait(&gate);
+    wait_until_present_wait_call(&gate, next_call, true);
     ush_host_close(h);
     test_wait_gate_deinit(&gate);
 }

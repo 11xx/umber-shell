@@ -40,26 +40,40 @@ float ush_snap_text_scale(float raw_density, float max_logical_extent, float pre
     return umber_snap_text_scale(raw_density, max_logical_extent, previous_scale);
 }
 
-static void update_text_scale_and_viewport(ush_host *h, float fallback_density, bool reset_previous) {
-    float raw_density = fallback_density;
-    float max_logical = 0.0f;
-    if (h->logical_w > 0 && h->logical_h > 0 && h->pixel_w > 0 && h->pixel_h > 0) {
-        if (h->logical_w >= h->logical_h) {
-            max_logical = (float)h->logical_w;
-            raw_density = (float)h->pixel_w / (float)h->logical_w;
-        } else {
-            max_logical = (float)h->logical_h;
-            raw_density = (float)h->pixel_h / (float)h->logical_h;
+static void update_text_scale_and_viewport(ush_host *h, float fallback_density, bool reset_previous,
+                                           bool has_measured_axis) {
+    bool valid_axis = has_measured_axis && h->logical_w > 0 && h->logical_h > 0 && h->pixel_w > 0 && h->pixel_h > 0;
+    if (!valid_axis) {
+        if (reset_previous) {
+            h->text_scale_reset_pending = true;
         }
+        float ts = (h->text_scale > 0.0f && isfinite(h->text_scale))
+                       ? h->text_scale
+                       : ((fallback_density > 0.0f && isfinite(fallback_density)) ? fallback_density : 1.0f);
+        h->text_scale = ts;
+        h->viewport_w = h->pixel_w > 0 ? (float)h->pixel_w / ts : 0.0f;
+        h->viewport_h = h->pixel_h > 0 ? (float)h->pixel_h / ts : 0.0f;
+        return;
     }
-    float prev_scale = (reset_previous && raw_density > 0.0f && isfinite(raw_density)) ? 0.0f : h->text_scale;
+    float max_logical = 0.0f;
+    float raw_density = 1.0f;
+    if (h->logical_w >= h->logical_h) {
+        max_logical = (float)h->logical_w;
+        raw_density = (float)h->pixel_w / (float)h->logical_w;
+    } else {
+        max_logical = (float)h->logical_h;
+        raw_density = (float)h->pixel_h / (float)h->logical_h;
+    }
+    bool do_reset = reset_previous || h->text_scale_reset_pending;
+    h->text_scale_reset_pending = false;
+    float prev_scale = do_reset ? 0.0f : h->text_scale;
     float ts = umber_snap_text_scale(raw_density, max_logical, prev_scale);
     if (!(ts > 0.0f) || !isfinite(ts)) {
         ts = 1.0f;
     }
     h->text_scale = ts;
-    h->viewport_w = h->pixel_w > 0 ? (float)h->pixel_w / ts : 0.0f;
-    h->viewport_h = h->pixel_h > 0 ? (float)h->pixel_h / ts : 0.0f;
+    h->viewport_w = (float)h->pixel_w / ts;
+    h->viewport_h = (float)h->pixel_h / ts;
 }
 
 static void refresh_window_metrics_opts(ush_host *h, bool reset_text_scale) {
@@ -78,7 +92,7 @@ static void refresh_window_metrics_opts(ush_host *h, bool reset_text_scale) {
         }
         h->scale_x = (float)h->pixel_w / (float)h->logical_w;
         h->scale_y = (float)h->pixel_h / (float)h->logical_h;
-        update_text_scale_and_viewport(h, 1.0f, reset_text_scale);
+        update_text_scale_and_viewport(h, 1.0f, reset_text_scale, true);
         return;
     }
 
@@ -86,14 +100,16 @@ static void refresh_window_metrics_opts(ush_host *h, bool reset_text_scale) {
     int lh = 0;
     int pw = 0;
     int ph = 0;
-    if (SDL_GetWindowSize(h->window, &lw, &lh) && lw > 0 && lh > 0) {
+    bool have_logical = SDL_GetWindowSize(h->window, &lw, &lh) && lw > 0 && lh > 0;
+    if (have_logical) {
         h->logical_w = lw;
         h->logical_h = lh;
     }
-    if (SDL_GetWindowSizeInPixels(h->window, &pw, &ph) && pw > 0 && ph > 0) {
+    bool have_pixel = SDL_GetWindowSizeInPixels(h->window, &pw, &ph) && pw > 0 && ph > 0;
+    if (have_pixel) {
         h->pixel_w = pw;
         h->pixel_h = ph;
-    } else {
+    } else if (have_logical) {
         h->pixel_w = h->logical_w;
         h->pixel_h = h->logical_h;
     }
@@ -102,14 +118,14 @@ static void refresh_window_metrics_opts(ush_host *h, bool reset_text_scale) {
     if (!(density > 0.0f) || !isfinite(density)) {
         density = 1.0f;
     }
-    if (h->logical_w > 0 && h->logical_h > 0 && h->pixel_w > 0 && h->pixel_h > 0) {
+    if (have_logical && have_pixel) {
         h->scale_x = (float)h->pixel_w / (float)h->logical_w;
         h->scale_y = (float)h->pixel_h / (float)h->logical_h;
     } else {
         h->scale_x = density;
         h->scale_y = density;
     }
-    update_text_scale_and_viewport(h, density, reset_text_scale);
+    update_text_scale_and_viewport(h, density, reset_text_scale, have_logical && have_pixel);
 }
 
 static void refresh_window_metrics(ush_host *h) {
@@ -553,7 +569,7 @@ bool ush_host_note_geometry_change(ush_host *h, int logical_w, int logical_h, in
         h->pixel_h = pixel_h;
         h->scale_x = (float)pixel_w / (float)logical_w;
         h->scale_y = (float)pixel_h / (float)logical_h;
-        update_text_scale_and_viewport(h, h->scale_x, false);
+        update_text_scale_and_viewport(h, h->scale_x, false, true);
     } else if (logical_w == 0 && logical_h == 0 && pixel_w == 0 && pixel_h == 0 && h->window != NULL) {
         refresh_window_metrics(h);
     } else {
@@ -635,7 +651,7 @@ ush_status ush_host_resize(ush_host *h, int width, int height) {
         h->pixel_h = height;
         h->scale_x = 1.0f;
         h->scale_y = 1.0f;
-        update_text_scale_and_viewport(h, 1.0f, false);
+        update_text_scale_and_viewport(h, 1.0f, false, true);
     }
     (void)publish_geometry_if_changed(h, &prev, false);
     return USH_OK;

@@ -21,6 +21,7 @@ struct ush_studio_window {
     SDL_WindowID window_id;
 
     ush_window_metrics metrics;
+    bool text_scale_reset_pending;
     bool drawable;
     bool focused;
 
@@ -70,30 +71,47 @@ static bool ensure_studio_cpu_buf(ush_studio_window *win, int w, int h_px) {
     return true;
 }
 
-static void update_studio_text_scale_and_viewport(ush_window_metrics *m, float fallback_density, bool reset_previous) {
-    float raw_density = fallback_density;
-    float max_logical = 0.0f;
-    if (m->logical_w > 0 && m->logical_h > 0 && m->pixel_w > 0 && m->pixel_h > 0) {
-        if (m->logical_w >= m->logical_h) {
-            max_logical = (float)m->logical_w;
-            raw_density = (float)m->pixel_w / (float)m->logical_w;
-        } else {
-            max_logical = (float)m->logical_h;
-            raw_density = (float)m->pixel_h / (float)m->logical_h;
+static void update_studio_text_scale_and_viewport(ush_studio_window *win, float fallback_density, bool reset_previous,
+                                                  bool has_measured_axis) {
+    ush_window_metrics *m = &win->metrics;
+    bool valid_axis = has_measured_axis && m->logical_w > 0 && m->logical_h > 0 && m->pixel_w > 0 && m->pixel_h > 0;
+    if (!valid_axis) {
+        if (reset_previous) {
+            win->text_scale_reset_pending = true;
         }
+        float ts = (m->text_scale > 0.0f && isfinite(m->text_scale))
+                       ? m->text_scale
+                       : ((fallback_density > 0.0f && isfinite(fallback_density)) ? fallback_density : 1.0f);
+        m->text_scale = ts;
+        m->viewport_w = m->pixel_w > 0 ? (float)m->pixel_w / ts : 0.0f;
+        m->viewport_h = m->pixel_h > 0 ? (float)m->pixel_h / ts : 0.0f;
+        return;
     }
-    float prev_scale = (reset_previous && raw_density > 0.0f && isfinite(raw_density)) ? 0.0f : m->text_scale;
+    float max_logical = 0.0f;
+    float raw_density = 1.0f;
+    if (m->logical_w >= m->logical_h) {
+        max_logical = (float)m->logical_w;
+        raw_density = (float)m->pixel_w / (float)m->logical_w;
+    } else {
+        max_logical = (float)m->logical_h;
+        raw_density = (float)m->pixel_h / (float)m->logical_h;
+    }
+    bool do_reset = reset_previous || win->text_scale_reset_pending;
+    win->text_scale_reset_pending = false;
+    float prev_scale = do_reset ? 0.0f : m->text_scale;
     float ts = umber_snap_text_scale(raw_density, max_logical, prev_scale);
     if (!(ts > 0.0f) || !isfinite(ts)) {
         ts = 1.0f;
     }
     m->text_scale = ts;
-    m->viewport_w = m->pixel_w > 0 ? (float)m->pixel_w / ts : 0.0f;
-    m->viewport_h = m->pixel_h > 0 ? (float)m->pixel_h / ts : 0.0f;
+    m->viewport_w = (float)m->pixel_w / ts;
+    m->viewport_h = (float)m->pixel_h / ts;
 }
 
-static void compute_offscreen_scales(ush_window_metrics *m, bool reset_previous) {
-    if (m->logical_w > 0 && m->logical_h > 0 && m->pixel_w > 0 && m->pixel_h > 0) {
+static void compute_offscreen_scales(ush_studio_window *win, bool reset_previous) {
+    ush_window_metrics *m = &win->metrics;
+    bool valid_axis = m->logical_w > 0 && m->logical_h > 0 && m->pixel_w > 0 && m->pixel_h > 0;
+    if (valid_axis) {
         m->scale_x = (float)m->pixel_w / (float)m->logical_w;
         m->scale_y = (float)m->pixel_h / (float)m->logical_h;
         m->density = 0.5f * (m->scale_x + m->scale_y);
@@ -103,23 +121,27 @@ static void compute_offscreen_scales(ush_window_metrics *m, bool reset_previous)
         m->scale_y = d;
         m->density = d;
     }
-    update_studio_text_scale_and_viewport(m, m->density, reset_previous);
+    update_studio_text_scale_and_viewport(win, m->density, reset_previous, valid_axis);
 }
 
 static void refresh_studio_metrics_opts(ush_studio_window *win, bool reset_previous) {
     if (win->window == NULL) {
-        compute_offscreen_scales(&win->metrics, reset_previous);
+        compute_offscreen_scales(win, reset_previous);
         return;
     }
     int lw = 0;
     int lh = 0;
     int pw = 0;
     int ph = 0;
-    if (SDL_GetWindowSize(win->window, &lw, &lh)) {
+    bool got_logical = SDL_GetWindowSize(win->window, &lw, &lh);
+    bool have_logical = got_logical && lw > 0 && lh > 0;
+    if (got_logical) {
         win->metrics.logical_w = lw > 0 ? lw : 0;
         win->metrics.logical_h = lh > 0 ? lh : 0;
     }
-    if (SDL_GetWindowSizeInPixels(win->window, &pw, &ph)) {
+    bool got_pixel = SDL_GetWindowSizeInPixels(win->window, &pw, &ph);
+    bool have_pixel = got_pixel && pw > 0 && ph > 0;
+    if (got_pixel) {
         win->metrics.pixel_w = pw > 0 ? pw : 0;
         win->metrics.pixel_h = ph > 0 ? ph : 0;
     } else {
@@ -131,15 +153,14 @@ static void refresh_studio_metrics_opts(ush_studio_window *win, bool reset_previ
         density = 1.0f;
     }
     win->metrics.density = density;
-    if (win->metrics.logical_w > 0 && win->metrics.logical_h > 0 && win->metrics.pixel_w > 0 &&
-        win->metrics.pixel_h > 0) {
+    if (have_logical && have_pixel) {
         win->metrics.scale_x = (float)win->metrics.pixel_w / (float)win->metrics.logical_w;
         win->metrics.scale_y = (float)win->metrics.pixel_h / (float)win->metrics.logical_h;
     } else {
         win->metrics.scale_x = density;
         win->metrics.scale_y = density;
     }
-    update_studio_text_scale_and_viewport(&win->metrics, density, reset_previous);
+    update_studio_text_scale_and_viewport(win, density, reset_previous, have_logical && have_pixel);
 }
 
 static void refresh_studio_metrics(ush_studio_window *win) {
@@ -460,7 +481,7 @@ static void apply_offscreen_geometry_event(ush_studio_window *win, const SDL_Eve
         win->metrics.pixel_w = ev->window.data1 > 0 ? ev->window.data1 : 0;
         win->metrics.pixel_h = ev->window.data2 > 0 ? ev->window.data2 : 0;
     }
-    compute_offscreen_scales(&win->metrics, ev->type == SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED);
+    compute_offscreen_scales(win, ev->type == SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED);
 }
 
 bool ush_studio_window_handle_event(ush_studio_window *win, const SDL_Event *ev, bool *out_close_requested,

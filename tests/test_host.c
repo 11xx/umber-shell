@@ -472,6 +472,285 @@ static void test_windowed_hidden_focus_guard(void) {
     ush_host_close(h);
 }
 
+static void test_studio_window_offscreen_cpu(const ush_font_set *fonts) {
+    ush_studio_window *sw = NULL;
+    assert(ush_studio_window_open(NULL, &sw) == USH_ERR_INVALID_ARG);
+    ush_studio_window_config bad = ush_studio_window_config_default();
+    assert(ush_studio_window_open(&bad, NULL) == USH_ERR_INVALID_ARG);
+    bad.width = 0;
+    assert(ush_studio_window_open(&bad, &sw) == USH_ERR_INVALID_ARG);
+    assert(ush_studio_window_id(NULL) == 0U);
+    assert(!ush_studio_window_is_drawable(NULL));
+    assert(!ush_studio_window_is_vulkan(NULL));
+    assert(ush_studio_window_presented_frames(NULL) == 0U);
+    ush_studio_window_close(NULL);
+
+    ush_window_metrics m = {.logical_w = 9, .pixel_w = 9, .scale_x = 3.0f};
+    ush_studio_window_metrics(NULL, &m);
+    assert(m.logical_w == 0 && m.pixel_w == 0 && m.scale_x == 0.0f);
+
+    ush_studio_window_config cfg = ush_studio_window_config_default();
+    cfg.title = "Studio Offscreen";
+    cfg.width = 200;
+    cfg.height = 120;
+    cfg.faces = fonts->faces;
+    cfg.face_count = fonts->count;
+    cfg.offscreen = true;
+    assert(ush_studio_window_open(&cfg, &sw) == USH_OK);
+    assert(!ush_studio_window_is_vulkan(sw));
+    assert(ush_studio_window_is_drawable(sw));
+    assert(ush_studio_window_id(sw) == 0U);
+    assert(ush_studio_window_sdl(sw) == NULL);
+
+    ush_studio_window_metrics(sw, &m);
+    assert(m.logical_w == 200 && m.logical_h == 120 && m.pixel_w == 200 && m.pixel_h == 120);
+    assert(fabsf(m.scale_x - 1.0f) < 1e-4f && fabsf(m.scale_y - 1.0f) < 1e-4f);
+
+    umber_command cmds[2] = {
+        {
+            .kind = UMBER_FILL,
+            .x = 0.0f,
+            .y = 0.0f,
+            .w = 200.0f,
+            .h = 120.0f,
+            .colour = ush_rgba_pack(24U, 28U, 36U, 255U),
+        },
+        {
+            .kind = UMBER_TEXT,
+            .x = 12.0f,
+            .y = 16.0f,
+            .w = 160.0f,
+            .h = 32.0f,
+            .colour = ush_rgba_pack(235U, 238U, 244U, 255U),
+            .p = {16.0f, 400.0f, 0.0f, 0.0f},
+            .ref = USH_FONT_FAMILY_SANS,
+            .length = 6U,
+            .text = "Studio",
+        },
+    };
+    umber_frame frame = {
+        .commands = cmds,
+        .count = 2U,
+        .clear = ush_rgba_pack(20U, 23U, 29U, 255U),
+    };
+    assert(ush_studio_window_present(sw, NULL) == USH_ERR_INVALID_ARG);
+    assert(ush_studio_window_present(sw, &frame) == USH_OK);
+    assert(ush_studio_window_presented_frames(sw) == 1U);
+
+    bool close_req = true;
+    bool resized = true;
+    SDL_Event other_win = {0};
+    other_win.type = SDL_EVENT_WINDOW_CLOSE_REQUESTED;
+    other_win.window.windowID = 77U;
+    assert(!ush_studio_window_handle_event(sw, &other_win, &close_req, &resized));
+    assert(!close_req && !resized);
+
+    SDL_Event key_ev = {.key = {.type = SDL_EVENT_KEY_DOWN}};
+    assert(!ush_studio_window_handle_event(sw, &key_ev, &close_req, &resized));
+    SDL_Event leave_ev = {.window = {.type = SDL_EVENT_WINDOW_MOUSE_LEAVE}};
+    assert(!ush_studio_window_handle_event(sw, &leave_ev, &close_req, &resized));
+
+    SDL_Event ev = {.window = {.type = SDL_EVENT_WINDOW_RESIZED, .windowID = 0U, .data1 = 300, .data2 = 200}};
+    assert(ush_studio_window_handle_event(sw, &ev, &close_req, &resized));
+    assert(!close_req && resized);
+
+    ev.type = SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED;
+    ev.window.data1 = 450;
+    ev.window.data2 = 400;
+    assert(ush_studio_window_handle_event(sw, &ev, &close_req, &resized));
+    assert(!close_req && resized);
+    ush_studio_window_metrics(sw, &m);
+    assert(m.logical_w == 300 && m.logical_h == 200 && m.pixel_w == 450 && m.pixel_h == 400);
+    assert(fabsf(m.scale_x - 1.5f) < 1e-4f && fabsf(m.scale_y - 2.0f) < 1e-4f);
+
+    ev.type = SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED;
+    assert(ush_studio_window_handle_event(sw, &ev, &close_req, &resized));
+    assert(!close_req && resized);
+    assert(ush_studio_window_present(sw, &frame) == USH_OK);
+    assert(ush_studio_window_presented_frames(sw) == 2U);
+
+    /* Zero-sized and occluded windows skip present cleanly without failing. */
+    ev.type = SDL_EVENT_WINDOW_RESIZED;
+    ev.window.data1 = 0;
+    ev.window.data2 = 0;
+    assert(ush_studio_window_handle_event(sw, &ev, &close_req, &resized));
+    assert(ush_studio_window_present(sw, &frame) == USH_OK);
+    assert(ush_studio_window_presented_frames(sw) == 2U);
+
+    ev.window.data1 = 200;
+    ev.window.data2 = 120;
+    assert(ush_studio_window_handle_event(sw, &ev, &close_req, &resized));
+    ev.type = SDL_EVENT_WINDOW_OCCLUDED;
+    assert(ush_studio_window_handle_event(sw, &ev, &close_req, &resized));
+    assert(!ush_studio_window_is_drawable(sw));
+    assert(ush_studio_window_present(sw, &frame) == USH_OK);
+    assert(ush_studio_window_presented_frames(sw) == 2U);
+
+    ev.type = SDL_EVENT_WINDOW_EXPOSED;
+    assert(ush_studio_window_handle_event(sw, &ev, &close_req, &resized));
+    assert(ush_studio_window_is_drawable(sw));
+    assert(ush_studio_window_present(sw, &frame) == USH_OK);
+    assert(ush_studio_window_presented_frames(sw) == 3U);
+
+    ev.type = SDL_EVENT_WINDOW_CLOSE_REQUESTED;
+    assert(ush_studio_window_handle_event(sw, &ev, &close_req, &resized));
+    assert(close_req && !resized);
+    ush_studio_window_close(sw);
+}
+
+static void test_studio_window_shared_vulkan_and_dummy_sdl(const ush_font_set *fonts) {
+    /* Shared Vulkan backend + render-thread host offscreen pop-out target. */
+    ush_host_config vk_cfg = ush_host_config_default();
+    vk_cfg.width = 160;
+    vk_cfg.height = 96;
+    vk_cfg.backend = USH_BACKEND_VULKAN;
+    vk_cfg.offscreen = true;
+    vk_cfg.use_render_thread = true;
+    vk_cfg.faces = fonts->faces;
+    vk_cfg.face_count = fonts->count;
+
+    ush_host *vk_host = NULL;
+    assert(ush_host_open(&vk_cfg, &vk_host) == USH_OK);
+    assert(ush_host_vk_backend(vk_host) != NULL);
+    assert(ush_host_vk_core(vk_host) != NULL);
+
+    ush_studio_window_config bad_vk = ush_studio_window_config_default();
+    bad_vk.vk_core = ush_host_vk_core(vk_host);
+    bad_vk.offscreen = true;
+    ush_studio_window *sw = NULL;
+    assert(ush_studio_window_open(&bad_vk, &sw) == USH_ERR_INVALID_ARG);
+
+    ush_studio_window_config scfg = ush_studio_window_config_default();
+    scfg.width = 180;
+    scfg.height = 120;
+    scfg.host = vk_host;
+    scfg.offscreen = true;
+    assert(ush_studio_window_open(&scfg, &sw) == USH_OK);
+    assert(ush_studio_window_is_vulkan(sw));
+
+    umber_frame frame = {.clear = ush_rgba_pack(28U, 34U, 46U, 255U)};
+    assert(ush_host_submit_frame(vk_host, &frame) == USH_OK);
+    assert(ush_studio_window_present(sw, &frame) == USH_OK);
+    assert(ush_studio_window_presented_frames(sw) == 1U);
+
+    SDL_Event rev = {.window = {.type = SDL_EVENT_WINDOW_RESIZED, .windowID = 0U, .data1 = 240, .data2 = 160}};
+    bool resized = false;
+    assert(ush_studio_window_handle_event(sw, &rev, NULL, &resized) && resized);
+    assert(ush_studio_window_present(sw, &frame) == USH_OK);
+    assert(ush_studio_window_presented_frames(sw) == 2U);
+    ush_studio_window_close(sw);
+
+    /* Explicit vk_backend + vk_core sharing without host pointer. */
+    assert(ush_host_wait_idle(vk_host) == USH_OK);
+    ush_studio_window_config direct_vk = ush_studio_window_config_default();
+    direct_vk.width = 128;
+    direct_vk.height = 96;
+    direct_vk.vk_backend = ush_host_vk_backend(vk_host);
+    direct_vk.vk_core = ush_host_vk_core(vk_host);
+    direct_vk.offscreen = true;
+    assert(ush_studio_window_open(&direct_vk, &sw) == USH_OK);
+    assert(ush_studio_window_is_vulkan(sw));
+    assert(ush_studio_window_present(sw, &frame) == USH_OK);
+    assert(ush_studio_window_presented_frames(sw) == 1U);
+    ush_studio_window_close(sw);
+
+    assert(ush_host_submit_frame(vk_host, &frame) == USH_OK);
+    assert(ush_host_wait_idle(vk_host) == USH_OK);
+    ush_host_close(vk_host);
+
+    /* Windowed pop-out under dummy SDL driver with main-window event isolation and CPU surface fallback. */
+    assert(SDL_SetHintWithPriority(SDL_HINT_VIDEO_DRIVER, "dummy", SDL_HINT_OVERRIDE));
+    ush_host_config main_cfg = ush_host_config_default();
+    main_cfg.title = "ush-main-dummy";
+    main_cfg.width = 320;
+    main_cfg.height = 200;
+    main_cfg.backend = USH_BACKEND_CPU;
+    main_cfg.offscreen = false;
+    main_cfg.faces = fonts->faces;
+    main_cfg.face_count = fonts->count;
+
+    ush_host *main_host = NULL;
+    assert(ush_host_open(&main_cfg, &main_host) == USH_OK);
+    SDL_Window *main_sdl = ush_host_window(main_host);
+    assert(main_sdl != NULL);
+    SDL_WindowID main_id = SDL_GetWindowID(main_sdl);
+    assert(main_id != 0U);
+
+    ush_studio_window_config pop_cfg = ush_studio_window_config_default();
+    pop_cfg.title = "ush-studio-dummy";
+    pop_cfg.width = 240;
+    pop_cfg.height = 320;
+    pop_cfg.host = main_host;
+    pop_cfg.offscreen = false;
+    assert(ush_studio_window_open(&pop_cfg, &sw) == USH_OK);
+    assert(!ush_studio_window_is_vulkan(sw));
+
+    SDL_Window *pop_sdl = ush_studio_window_sdl(sw);
+    assert(pop_sdl != NULL);
+    SDL_WindowID pop_id = ush_studio_window_id(sw);
+    assert(pop_id != 0U && pop_id != main_id);
+    SDL_WindowFlags flags = SDL_GetWindowFlags(pop_sdl);
+    assert((flags & SDL_WINDOW_HIGH_PIXEL_DENSITY) != 0);
+    assert((flags & SDL_WINDOW_RESIZABLE) != 0);
+
+    ush_window_metrics pm = {0};
+    ush_studio_window_metrics(sw, &pm);
+    assert(pm.logical_w == 240 && pm.logical_h == 320 && pm.pixel_w > 0 && pm.pixel_h > 0);
+    assert(pm.scale_x > 0.0f && pm.scale_y > 0.0f && pm.density > 0.0f);
+
+    /* Main-window events never get consumed by Studio pop-out, and vice versa. */
+    SDL_Event main_close = {0};
+    main_close.type = SDL_EVENT_WINDOW_CLOSE_REQUESTED;
+    main_close.window.windowID = main_id;
+    bool close_req = true;
+    bool pop_resized = true;
+    assert(!ush_studio_window_handle_event(sw, &main_close, &close_req, &pop_resized));
+    assert(!close_req && !pop_resized);
+
+    SDL_Event pop_hide = {0};
+    pop_hide.type = SDL_EVENT_WINDOW_MINIMIZED;
+    pop_hide.window.windowID = pop_id;
+    bool main_redraw = true;
+    assert(!ush_host_observe_window_event(main_host, &pop_hide, &main_redraw));
+    assert(ush_host_is_drawable(main_host));
+    assert(ush_studio_window_handle_event(sw, &pop_hide, &close_req, &pop_resized));
+    assert(!ush_studio_window_is_drawable(sw));
+
+    SDL_Event pop_show = {0};
+    pop_show.type = SDL_EVENT_WINDOW_RESTORED;
+    pop_show.window.windowID = pop_id;
+    assert(ush_studio_window_handle_event(sw, &pop_show, &close_req, &pop_resized));
+    assert(ush_studio_window_is_drawable(sw));
+
+    umber_frame pop_frame = {.clear = ush_rgba_pack(40U, 80U, 120U, 255U)};
+    assert(ush_studio_window_present(sw, &pop_frame) == USH_OK);
+    assert(ush_studio_window_presented_frames(sw) == 1U);
+
+    assert(SDL_HideWindow(pop_sdl));
+    SDL_Event pop_focus = {0};
+    pop_focus.type = SDL_EVENT_WINDOW_FOCUS_GAINED;
+    pop_focus.window.windowID = pop_id;
+    assert(ush_studio_window_handle_event(sw, &pop_focus, &close_req, &pop_resized));
+    assert(!ush_studio_window_is_drawable(sw));
+    assert(ush_studio_window_present(sw, &pop_frame) == USH_OK);
+    assert(ush_studio_window_presented_frames(sw) == 1U);
+
+    assert(SDL_ShowWindow(pop_sdl));
+    assert(ush_studio_window_handle_event(sw, &pop_focus, &close_req, &pop_resized));
+    assert(ush_studio_window_is_drawable(sw));
+    assert(ush_studio_window_present(sw, &pop_frame) == USH_OK);
+    assert(ush_studio_window_presented_frames(sw) == 2U);
+
+    SDL_Event pop_close = {0};
+    pop_close.type = SDL_EVENT_WINDOW_CLOSE_REQUESTED;
+    pop_close.window.windowID = pop_id;
+    assert(ush_studio_window_handle_event(sw, &pop_close, &close_req, &pop_resized));
+    assert(close_req && !pop_resized);
+
+    ush_studio_window_close(sw);
+    ush_host_close(main_host);
+}
+
 static void test_event_coalescing_and_see_through(void) {
     assert(SDL_InitSubSystem(SDL_INIT_EVENTS));
     SDL_FlushEvents(SDL_EVENT_FIRST, SDL_EVENT_LAST);
@@ -603,6 +882,8 @@ int main(void) {
     test_backend_capture_optics_and_images(&fonts);
     test_render_thread_and_occlusion(&fonts);
     test_windowed_hidden_focus_guard();
+    test_studio_window_offscreen_cpu(&fonts);
+    test_studio_window_shared_vulkan_and_dummy_sdl(&fonts);
     test_event_coalescing_and_see_through();
 
     ush_font_set_deinit(&fonts);

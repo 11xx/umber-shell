@@ -5,9 +5,10 @@
  * umber-shell windowing, render-thread, event, and Wayland blur host (`libush_host.a`).
  *
  * Standing defaults (in addition to `common.h`):
- * - Zero mutable globals: all host, render-thread, event-queue, and Wayland blur
- *   state lives inside explicit opaque handles (`ush_host`, `ush_see_through`)
- *   or caller-owned structs (`ush_event_queue`).
+ * - Zero mutable globals: all host, render-thread, event-queue, Studio pop-out
+ *   window, and Wayland blur state lives inside explicit opaque handles
+ *   (`ush_host`, `ush_studio_window`, `ush_see_through`) or caller-owned structs
+ *   (`ush_event_queue`).
  * - Ownership: `ush_host_open` / `ush_host_close` own the backend, targets,
  *   optional SDL3 window, and optional render thread. `ush_host_capture_rgba`
  *   allocates straight RGBA8 pixels that the caller frees with `free()`.
@@ -33,6 +34,7 @@ extern "C" {
 
 typedef struct ush_host ush_host;
 typedef struct ush_see_through ush_see_through;
+typedef struct ush_studio_window ush_studio_window;
 
 typedef enum ush_backend_kind {
     USH_BACKEND_AUTO = 0,
@@ -122,6 +124,7 @@ ush_status ush_host_capture_rgba(ush_host *h, const umber_frame *frame, uint8_t 
 ush_status ush_host_save_png(ush_host *h, const uint8_t *rgba, int width, int height, const char *path);
 
 umber *ush_host_measure_core(ush_host *h);
+umber_backend *ush_host_vk_backend(ush_host *h);
 umber *ush_host_vk_core(ush_host *h);
 umber_cpu *ush_host_cpu(ush_host *h);
 SDL_Window *ush_host_window(ush_host *h);
@@ -163,6 +166,48 @@ bool ush_see_through_is_opaque(const ush_see_through *st);
 bool ush_see_through_attach(ush_see_through *st, SDL_Window *window);
 bool ush_see_through_update(ush_see_through *st, const ush_blur_rect *regions, uint32_t count, int width, int height);
 uint32_t ush_see_through_shown(const ush_see_through *st, ush_blur_rect *out_regions, uint32_t capacity);
+
+/* Dedicated HiDPI Studio pop-out OS window (Vulkan swapchain target or CPU surface fallback). */
+typedef struct ush_window_metrics {
+    int logical_w;
+    int logical_h;
+    int pixel_w;
+    int pixel_h;
+    float scale_x;
+    float scale_y;
+    float density;
+} ush_window_metrics;
+
+typedef struct ush_studio_window_config {
+    const char *title;
+    int width;
+    int height;
+    ush_host *host;
+    umber_backend *vk_backend;
+    umber *vk_core;
+    umber_cpu *cpu;
+    const umber_face *faces;
+    size_t face_count;
+    umber_text_optics text_optics;
+    bool vsync;
+    bool offscreen;
+} ush_studio_window_config;
+
+ush_studio_window_config ush_studio_window_config_default(void);
+/* Opens a Studio pop-out window; borrowed HOST/VK_BACKEND/VK_CORE/CPU must outlive WIN. */
+ush_status ush_studio_window_open(const ush_studio_window_config *cfg, ush_studio_window **out_win);
+void ush_studio_window_close(ush_studio_window *win);
+SDL_WindowID ush_studio_window_id(const ush_studio_window *win);
+void ush_studio_window_metrics(const ush_studio_window *win, ush_window_metrics *out);
+/* Handles window events for WIN without consuming other windows' events.
+ * OUT_CLOSE_REQUESTED and OUT_RESIZED are nullable; returns true if handled. */
+bool ush_studio_window_handle_event(ush_studio_window *win, const SDL_Event *ev, bool *out_close_requested,
+                                    bool *out_resized);
+ush_status ush_studio_window_present(ush_studio_window *win, const umber_frame *frame);
+bool ush_studio_window_is_drawable(const ush_studio_window *win);
+bool ush_studio_window_is_vulkan(const ush_studio_window *win);
+uint64_t ush_studio_window_presented_frames(const ush_studio_window *win);
+SDL_Window *ush_studio_window_sdl(ush_studio_window *win);
 
 #ifdef __cplusplus
 }

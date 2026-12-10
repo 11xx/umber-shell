@@ -88,7 +88,8 @@ MEDIA_SRCS := src/media/ush_image_decode.c src/media/ush_image_bmp_gif.c \
 	src/media/ush_image_resample.c src/media/ush_cover_cache.c
 DSL_SRCS := src/dsl/ush_dsl_color.c src/dsl/ush_dsl.c src/dsl/ush_dsl_format.c
 HOST_SRCS := src/host/ush_host.c src/host/ush_render_thread.c \
-	src/host/ush_events.c src/host/ush_see_through.c
+	src/host/ush_events.c src/host/ush_see_through.c \
+	src/host/ush_studio_window.c
 
 OBJ_DIR := $(BUILD_DIR)/obj
 CONTROLS_OBJS := $(patsubst %.c,$(OBJ_DIR)/%.o,$(CONTROLS_SRCS))

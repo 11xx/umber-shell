@@ -70,6 +70,27 @@ int main() {
     assert(ush_see_through_state_get(st) == USH_SEE_THROUGH_OFF);
     ush_see_through_close(st);
 
+    ush_studio_window_config scfg = ush_studio_window_config_default();
+    scfg.width = 128;
+    scfg.height = 96;
+    scfg.offscreen = true;
+    ush_studio_window *sw = nullptr;
+    assert(ush_studio_window_open(&scfg, &sw) == USH_OK);
+    assert(ush_studio_window_id(sw) == 0U);
+    ush_window_metrics sm = {};
+    ush_studio_window_metrics(sw, &sm);
+    assert(sm.logical_w == 128 && sm.logical_h == 96 && sm.scale_x == 1.0f && sm.scale_y == 1.0f);
+    bool sclose = false;
+    bool sresized = false;
+    SDL_Event sev = {};
+    sev.type = SDL_EVENT_WINDOW_RESIZED;
+    sev.window.data1 = 160;
+    sev.window.data2 = 120;
+    assert(ush_studio_window_handle_event(sw, &sev, &sclose, &sresized) && !sclose && sresized);
+    assert(ush_studio_window_present(sw, &frame) == USH_OK);
+    assert(ush_studio_window_presented_frames(sw) == 1U);
+    ush_studio_window_close(sw);
+
     std::printf("OK: test_cpp26 passed\n");
     return 0;
 }

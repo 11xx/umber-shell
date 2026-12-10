@@ -28,7 +28,7 @@ umber_text_optics ush_host_resolve_text_optics(umber_text_optics optics) {
     return optics;
 }
 
-static bool live_window_hidden(SDL_Window *window) {
+bool ush_host_window_is_hidden(SDL_Window *window) {
     if (window == NULL) {
         return false;
     }
@@ -138,7 +138,7 @@ static void close_vulkan_objects(ush_host *h) {
     h->wsi_direct = false;
 }
 
-static bool can_use_sdl_wsi(void) {
+bool ush_host_can_use_sdl_wsi(void) {
     const char *driver = SDL_GetCurrentVideoDriver();
     if (driver == NULL || driver[0] == '\0') {
         return false;
@@ -233,7 +233,7 @@ static bool open_vulkan_backend(ush_host *h, const ush_host_config *cfg, int fac
         .frames_in_flight = USH_HOST_FRAMES_IN_FLIGHT,
         .cpu_retry = true,
     };
-    bool try_wsi = !cfg->offscreen && can_use_sdl_wsi();
+    bool try_wsi = !cfg->offscreen && ush_host_can_use_sdl_wsi();
     if (try_wsi) {
         try_wsi = open_vulkan_wsi_window(h, cfg, &opts);
     }
@@ -374,7 +374,7 @@ ush_status ush_host_open(const ush_host_config *cfg, ush_host **out) {
     refresh_window_metrics(h);
     h->draw_pixel_w = h->pixel_w;
     h->draw_pixel_h = h->pixel_h;
-    h->drawable = !live_window_hidden(h->window);
+    h->drawable = !ush_host_window_is_hidden(h->window);
     h->stats.active_glass_mode = (int)h->active_glass_mode;
     h->stats.vulkan_active = h->vulkan_active;
     h->stats.wsi_direct = h->wsi_direct;
@@ -567,7 +567,7 @@ bool ush_host_observe_window_event(ush_host *h, const SDL_Event *ev, bool *out_n
             }
         }
 
-        bool hidden = live_window_hidden(h->window);
+        bool hidden = ush_host_window_is_hidden(h->window);
         h->drawable = !hidden;
         if (h->rt != NULL) {
             ush_rt_set_drawable(h->rt, h->drawable);
@@ -622,7 +622,7 @@ void ush_host_finish_pending_records(ush_host *h) {
     }
 }
 
-static void blit_rgba_to_window(SDL_Window *window, const uint8_t *rgba, int w, int h_px) {
+void ush_host_blit_rgba_to_window(SDL_Window *window, const uint8_t *rgba, int w, int h_px) {
     if (window == NULL || rgba == NULL || w <= 0 || h_px <= 0) {
         return;
     }
@@ -714,7 +714,7 @@ void ush_host_draw_frame_exec(ush_host *h, const umber_frame *frame, ush_draw_ou
         bool ok = umber_cpu_draw(h->cpu, frame, h->cpu_rgba, h->draw_pixel_w, h->draw_pixel_h);
         uint64_t wall = ush_host_now_ns() - t0;
         if (ok && h->window != NULL && !h->use_render_thread) {
-            blit_rgba_to_window(h->window, h->cpu_rgba, h->draw_pixel_w, h->draw_pixel_h);
+            ush_host_blit_rgba_to_window(h->window, h->cpu_rgba, h->draw_pixel_w, h->draw_pixel_h);
         }
         out->ok = ok;
         out->presented = ok;
@@ -1009,6 +1009,10 @@ ush_status ush_host_save_png(ush_host *h, const uint8_t *rgba, int w, int h_px, 
 
 umber *ush_host_measure_core(ush_host *h) {
     return h != NULL ? h->measure_core : NULL;
+}
+
+umber_backend *ush_host_vk_backend(ush_host *h) {
+    return h != NULL ? h->vk_backend : NULL;
 }
 
 umber *ush_host_vk_core(ush_host *h) {

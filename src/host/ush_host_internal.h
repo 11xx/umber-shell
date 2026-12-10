@@ -78,6 +78,9 @@ struct ush_host {
 
 uint64_t ush_host_now_ns(void);
 umber_text_optics ush_host_resolve_text_optics(umber_text_optics optics);
+bool ush_host_window_is_hidden(SDL_Window *window);
+bool ush_host_can_use_sdl_wsi(void);
+void ush_host_blit_rgba_to_window(SDL_Window *window, const uint8_t *rgba, int w, int h_px);
 bool ush_host_ensure_cpu_buf(ush_host *h, int width, int height);
 void ush_host_apply_resize_exec(ush_host *h, int pixel_w, int pixel_h);
 void ush_host_apply_optics_exec(ush_host *h, umber_text_optics optics);

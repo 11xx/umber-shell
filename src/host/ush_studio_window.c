@@ -1,0 +1,595 @@
+#include "ush_host_internal.h"
+
+#include <math.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include <SDL3/SDL_vulkan.h>
+#include <umber_vulkan.h>
+
+enum {
+    USH_STUDIO_DEFAULT_WIDTH = 440,
+    USH_STUDIO_DEFAULT_HEIGHT = 860,
+};
+
+struct ush_studio_window {
+    bool offscreen;
+    bool vsync;
+    bool sdl_video_inited;
+    bool sdl_vulkan_loaded;
+    SDL_Window *window;
+    SDL_WindowID window_id;
+
+    ush_window_metrics metrics;
+    bool drawable;
+    bool focused;
+
+    ush_host *host;
+    umber_backend *vk_backend;
+    umber *vk_core;
+    umber_target *vk_target;
+    bool owns_vk_core;
+    bool vulkan_active;
+    bool wsi_direct;
+
+    umber_cpu *cpu;
+    bool owns_cpu;
+    uint8_t *cpu_rgba;
+    size_t cpu_rgba_cap;
+
+    umber_record record;
+    bool record_pending;
+    uint64_t presented_frames;
+};
+
+static void sync_host_idle(ush_studio_window *win) {
+    if (win->host != NULL && win->host->rt != NULL) {
+        (void)ush_host_wait_idle(win->host);
+    }
+}
+
+static bool ensure_studio_cpu_buf(ush_studio_window *win, int w, int h_px) {
+    if (w <= 0 || h_px <= 0) {
+        return false;
+    }
+    size_t sw = (size_t)w;
+    size_t sh = (size_t)h_px;
+    if (sw > SIZE_MAX / 4U / sh) {
+        return false;
+    }
+    size_t need = sw * sh * 4U;
+    if (need <= win->cpu_rgba_cap && win->cpu_rgba != NULL) {
+        return true;
+    }
+    uint8_t *grown = realloc(win->cpu_rgba, need);
+    if (grown == NULL) {
+        return false;
+    }
+    win->cpu_rgba = grown;
+    win->cpu_rgba_cap = need;
+    return true;
+}
+
+static void compute_offscreen_scales(ush_window_metrics *m) {
+    if (m->logical_w > 0 && m->logical_h > 0 && m->pixel_w > 0 && m->pixel_h > 0) {
+        m->scale_x = (float)m->pixel_w / (float)m->logical_w;
+        m->scale_y = (float)m->pixel_h / (float)m->logical_h;
+        m->density = 0.5f * (m->scale_x + m->scale_y);
+    } else {
+        float d = (m->density > 0.0f && isfinite(m->density)) ? m->density : 1.0f;
+        m->scale_x = d;
+        m->scale_y = d;
+        m->density = d;
+    }
+}
+
+static void refresh_studio_metrics(ush_studio_window *win) {
+    if (win->window == NULL) {
+        compute_offscreen_scales(&win->metrics);
+        return;
+    }
+    int lw = 0;
+    int lh = 0;
+    int pw = 0;
+    int ph = 0;
+    if (SDL_GetWindowSize(win->window, &lw, &lh)) {
+        win->metrics.logical_w = lw > 0 ? lw : 0;
+        win->metrics.logical_h = lh > 0 ? lh : 0;
+    }
+    if (SDL_GetWindowSizeInPixels(win->window, &pw, &ph)) {
+        win->metrics.pixel_w = pw > 0 ? pw : 0;
+        win->metrics.pixel_h = ph > 0 ? ph : 0;
+    } else {
+        win->metrics.pixel_w = win->metrics.logical_w;
+        win->metrics.pixel_h = win->metrics.logical_h;
+    }
+    float density = SDL_GetWindowPixelDensity(win->window);
+    if (!(density > 0.0f) || !isfinite(density)) {
+        density = 1.0f;
+    }
+    win->metrics.density = density;
+    if (win->metrics.logical_w > 0 && win->metrics.logical_h > 0 && win->metrics.pixel_w > 0 &&
+        win->metrics.pixel_h > 0) {
+        win->metrics.scale_x = (float)win->metrics.pixel_w / (float)win->metrics.logical_w;
+        win->metrics.scale_y = (float)win->metrics.pixel_h / (float)win->metrics.logical_h;
+    } else {
+        win->metrics.scale_x = density;
+        win->metrics.scale_y = density;
+    }
+}
+
+static void apply_studio_resize(ush_studio_window *win, int pixel_w, int pixel_h) {
+    if (pixel_w <= 0 || pixel_h <= 0) {
+        return;
+    }
+    if (win->vk_target != NULL) {
+        sync_host_idle(win);
+        (void)umber_target_resize(win->vk_target, pixel_w, pixel_h);
+    }
+    if (win->cpu != NULL) {
+        (void)ensure_studio_cpu_buf(win, pixel_w, pixel_h);
+    }
+}
+
+static VkSurfaceKHR make_studio_sdl_surface(void *context, VkInstance instance) {
+    SDL_Window *window = context;
+    VkSurfaceKHR surface = VK_NULL_HANDLE;
+    if (!SDL_Vulkan_CreateSurface(window, instance, NULL, &surface)) {
+        return VK_NULL_HANDLE;
+    }
+    return surface;
+}
+
+static SDL_Window *create_studio_sdl_window(const ush_studio_window_config *cfg, bool vulkan_flag) {
+    const char *title = (cfg->title != NULL && cfg->title[0] != '\0') ? cfg->title : "Umber Studio";
+    SDL_WindowFlags flags = SDL_WINDOW_HIGH_PIXEL_DENSITY | SDL_WINDOW_RESIZABLE;
+    if (vulkan_flag) {
+        flags |= SDL_WINDOW_VULKAN;
+    }
+    return SDL_CreateWindow(title, cfg->width, cfg->height, flags);
+}
+
+static void drop_partial_vulkan(ush_studio_window *win) {
+    if (win->vk_target != NULL) {
+        umber_target_close(win->vk_target);
+        win->vk_target = NULL;
+    }
+    if (win->owns_vk_core && win->vk_core != NULL) {
+        umber_close(win->vk_core);
+    }
+    win->vk_core = NULL;
+    win->vk_backend = NULL;
+    win->owns_vk_core = false;
+    win->vulkan_active = false;
+    win->wsi_direct = false;
+    if (win->window != NULL) {
+        SDL_DestroyWindow(win->window);
+        win->window = NULL;
+    }
+    if (win->sdl_vulkan_loaded) {
+        SDL_Vulkan_UnloadLibrary();
+        win->sdl_vulkan_loaded = false;
+    }
+}
+
+static bool acquire_vk_core(ush_studio_window *win, umber_backend *vk_backend, umber *shared_core,
+                            const ush_studio_window_config *cfg) {
+    if (shared_core != NULL) {
+        win->vk_core = shared_core;
+        win->owns_vk_core = false;
+        return true;
+    }
+    char why[256] = "";
+    win->vk_core = umber_open(vk_backend, cfg->faces, (int)cfg->face_count, why, sizeof why);
+    if (win->vk_core == NULL) {
+        return false;
+    }
+    win->owns_vk_core = true;
+    umber_set_text_optics(win->vk_core, ush_host_resolve_text_optics(cfg->text_optics));
+    return true;
+}
+
+static bool open_studio_vulkan(ush_studio_window *win, const ush_studio_window_config *cfg, umber_backend *vk_backend,
+                               umber *shared_core) {
+    if (vk_backend == NULL) {
+        return false;
+    }
+    char why[256] = "";
+    sync_host_idle(win);
+
+    if (cfg->offscreen) {
+        if (!acquire_vk_core(win, vk_backend, shared_core, cfg)) {
+            return false;
+        }
+        win->vk_target =
+            umber_offscreen_target(vk_backend, win->metrics.pixel_w, win->metrics.pixel_h, why, sizeof why);
+        if (win->vk_target == NULL) {
+            drop_partial_vulkan(win);
+            return false;
+        }
+        win->vk_backend = vk_backend;
+        win->vulkan_active = true;
+        win->wsi_direct = false;
+        return true;
+    }
+
+    if (!ush_host_can_use_sdl_wsi() || !SDL_Vulkan_LoadLibrary(NULL)) {
+        return false;
+    }
+    win->sdl_vulkan_loaded = true;
+    win->window = create_studio_sdl_window(cfg, true);
+    if (win->window == NULL) {
+        drop_partial_vulkan(win);
+        return false;
+    }
+    if (!acquire_vk_core(win, vk_backend, shared_core, cfg)) {
+        drop_partial_vulkan(win);
+        return false;
+    }
+    VkInstance inst = umber_vulkan_instance(vk_backend);
+    VkSurfaceKHR surf = inst != VK_NULL_HANDLE ? make_studio_sdl_surface(win->window, inst) : VK_NULL_HANDLE;
+    if (surf == VK_NULL_HANDLE) {
+        drop_partial_vulkan(win);
+        return false;
+    }
+    refresh_studio_metrics(win);
+    umber_window_options wo = {
+        .width = win->metrics.pixel_w,
+        .height = win->metrics.pixel_h,
+        .transparent = false,
+        .vsync = cfg->vsync,
+        .format = VK_FORMAT_UNDEFINED,
+        .make_surface = make_studio_sdl_surface,
+        .surface_context = win->window,
+        .acquire_timeout_ns = 0U,
+    };
+    win->vk_target = umber_window_target(vk_backend, surf, &wo, why, sizeof why);
+    if (win->vk_target == NULL) {
+        drop_partial_vulkan(win);
+        return false;
+    }
+    win->vk_backend = vk_backend;
+    win->vulkan_active = true;
+    win->wsi_direct = true;
+    return true;
+}
+
+static bool open_studio_cpu(ush_studio_window *win, const ush_studio_window_config *cfg, umber_cpu *shared_cpu) {
+    if (!cfg->offscreen && win->window == NULL) {
+        win->window = create_studio_sdl_window(cfg, false);
+        if (win->window == NULL) {
+            return false;
+        }
+    }
+    refresh_studio_metrics(win);
+    if (win->metrics.pixel_w > 0 && win->metrics.pixel_h > 0 &&
+        !ensure_studio_cpu_buf(win, win->metrics.pixel_w, win->metrics.pixel_h)) {
+        return false;
+    }
+    if (shared_cpu != NULL) {
+        win->cpu = shared_cpu;
+        win->owns_cpu = false;
+        return true;
+    }
+    char why[256] = "";
+    win->cpu = umber_cpu_open(cfg->faces, (int)cfg->face_count, why, sizeof why);
+    if (win->cpu == NULL) {
+        return false;
+    }
+    win->owns_cpu = true;
+    umber_cpu_set_text_optics(win->cpu, ush_host_resolve_text_optics(cfg->text_optics));
+    return true;
+}
+
+ush_studio_window_config ush_studio_window_config_default(void) {
+    return (ush_studio_window_config){
+        .title = "Umber Studio",
+        .width = USH_STUDIO_DEFAULT_WIDTH,
+        .height = USH_STUDIO_DEFAULT_HEIGHT,
+        .host = NULL,
+        .vk_backend = NULL,
+        .vk_core = NULL,
+        .cpu = NULL,
+        .faces = NULL,
+        .face_count = 0U,
+        .text_optics = umber_text_optics_default(),
+        .vsync = false,
+        .offscreen = false,
+    };
+}
+
+ush_status ush_studio_window_open(const ush_studio_window_config *cfg, ush_studio_window **out_win) {
+    if (cfg == NULL || out_win == NULL || cfg->width <= 0 || cfg->height <= 0) {
+        return USH_ERR_INVALID_ARG;
+    }
+    if (cfg->face_count > (size_t)UMBER_MAX_FACES || (cfg->face_count > 0U && cfg->faces == NULL)) {
+        return USH_ERR_INVALID_ARG;
+    }
+    if (cfg->vk_backend == NULL && cfg->vk_core != NULL) {
+        return USH_ERR_INVALID_ARG;
+    }
+
+    ush_studio_window *win = calloc(1U, sizeof *win);
+    if (win == NULL) {
+        return USH_ERR_NO_MEMORY;
+    }
+    win->offscreen = cfg->offscreen;
+    win->vsync = cfg->vsync;
+    win->host = cfg->host;
+    win->metrics.logical_w = cfg->width;
+    win->metrics.logical_h = cfg->height;
+    win->metrics.pixel_w = cfg->width;
+    win->metrics.pixel_h = cfg->height;
+    win->metrics.scale_x = 1.0f;
+    win->metrics.scale_y = 1.0f;
+    win->metrics.density = 1.0f;
+
+    if (!cfg->offscreen) {
+        if (!SDL_InitSubSystem(SDL_INIT_VIDEO)) {
+            ush_studio_window_close(win);
+            return USH_ERR_UNAVAILABLE;
+        }
+        win->sdl_video_inited = true;
+    }
+
+    umber_backend *vk_backend = cfg->vk_backend;
+    umber *vk_core = cfg->vk_core;
+    umber_cpu *shared_cpu = cfg->cpu;
+    if (cfg->host != NULL) {
+        if (vk_backend == NULL && vk_core == NULL && cfg->host->vulkan_active) {
+            vk_backend = cfg->host->vk_backend;
+            vk_core = cfg->host->vk_core;
+        }
+        if (shared_cpu == NULL && cfg->host->cpu != NULL) {
+            shared_cpu = cfg->host->cpu;
+        }
+    }
+
+    bool ok = open_studio_vulkan(win, cfg, vk_backend, vk_core);
+    if (!ok) {
+        ok = open_studio_cpu(win, cfg, shared_cpu);
+    }
+    if (!ok) {
+        ush_studio_window_close(win);
+        return USH_ERR_UNAVAILABLE;
+    }
+
+    refresh_studio_metrics(win);
+    win->window_id = win->window != NULL ? SDL_GetWindowID(win->window) : 0U;
+    win->drawable = !ush_host_window_is_hidden(win->window);
+    *out_win = win;
+    return USH_OK;
+}
+
+void ush_studio_window_close(ush_studio_window *win) {
+    if (win == NULL) {
+        return;
+    }
+    if (win->vk_core != NULL || win->vk_target != NULL) {
+        sync_host_idle(win);
+    }
+    if (win->vk_core != NULL) {
+        if (win->record_pending) {
+            (void)umber_finish(win->vk_core, &win->record);
+            win->record_pending = false;
+        }
+        umber_forget_record(win->vk_core, &win->record);
+    }
+    if (win->vk_target != NULL) {
+        umber_target_close(win->vk_target);
+        win->vk_target = NULL;
+    }
+    if (win->owns_vk_core && win->vk_core != NULL) {
+        umber_close(win->vk_core);
+    }
+    win->vk_core = NULL;
+    win->vk_backend = NULL;
+    if (win->owns_cpu && win->cpu != NULL) {
+        umber_cpu_close(win->cpu);
+    }
+    win->cpu = NULL;
+    free(win->cpu_rgba);
+    win->cpu_rgba = NULL;
+    if (win->window != NULL) {
+        SDL_DestroyWindow(win->window);
+        win->window = NULL;
+    }
+    if (win->sdl_vulkan_loaded) {
+        SDL_Vulkan_UnloadLibrary();
+        win->sdl_vulkan_loaded = false;
+    }
+    if (win->sdl_video_inited) {
+        SDL_QuitSubSystem(SDL_INIT_VIDEO);
+        win->sdl_video_inited = false;
+    }
+    free(win);
+}
+
+SDL_WindowID ush_studio_window_id(const ush_studio_window *win) {
+    return win != NULL ? win->window_id : 0U;
+}
+
+void ush_studio_window_metrics(const ush_studio_window *win, ush_window_metrics *out) {
+    if (out == NULL) {
+        return;
+    }
+    if (win == NULL) {
+        *out = (ush_window_metrics){0};
+        return;
+    }
+    *out = win->metrics;
+}
+
+static void apply_offscreen_geometry_event(ush_studio_window *win, const SDL_Event *ev) {
+    if (ev->type == SDL_EVENT_WINDOW_RESIZED) {
+        int w = ev->window.data1 > 0 ? ev->window.data1 : 0;
+        int h = ev->window.data2 > 0 ? ev->window.data2 : 0;
+        win->metrics.logical_w = w;
+        win->metrics.logical_h = h;
+        win->metrics.pixel_w = w;
+        win->metrics.pixel_h = h;
+    } else if (ev->type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED) {
+        win->metrics.pixel_w = ev->window.data1 > 0 ? ev->window.data1 : 0;
+        win->metrics.pixel_h = ev->window.data2 > 0 ? ev->window.data2 : 0;
+    }
+    compute_offscreen_scales(&win->metrics);
+}
+
+bool ush_studio_window_handle_event(ush_studio_window *win, const SDL_Event *ev, bool *out_close_requested,
+                                    bool *out_resized) {
+    if (out_close_requested != NULL) {
+        *out_close_requested = false;
+    }
+    if (out_resized != NULL) {
+        *out_resized = false;
+    }
+    if (win == NULL || ev == NULL) {
+        return false;
+    }
+    if (ev->type < SDL_EVENT_WINDOW_FIRST || ev->type > SDL_EVENT_WINDOW_LAST) {
+        return false;
+    }
+    if (ev->window.windowID != win->window_id) {
+        return false;
+    }
+
+    switch (ev->type) {
+    case SDL_EVENT_WINDOW_CLOSE_REQUESTED:
+        if (out_close_requested != NULL) {
+            *out_close_requested = true;
+        }
+        return true;
+
+    case SDL_EVENT_WINDOW_OCCLUDED:
+    case SDL_EVENT_WINDOW_HIDDEN:
+    case SDL_EVENT_WINDOW_MINIMIZED:
+        win->drawable = false;
+        return true;
+
+    case SDL_EVENT_WINDOW_FOCUS_LOST:
+        win->focused = false;
+        return true;
+
+    case SDL_EVENT_WINDOW_FOCUS_GAINED:
+        win->focused = true;
+        win->drawable = !ush_host_window_is_hidden(win->window);
+        return true;
+
+    case SDL_EVENT_WINDOW_SHOWN:
+    case SDL_EVENT_WINDOW_RESTORED:
+    case SDL_EVENT_WINDOW_EXPOSED:
+    case SDL_EVENT_WINDOW_RESIZED:
+    case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
+    case SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED: {
+        int prev_pw = win->metrics.pixel_w;
+        int prev_ph = win->metrics.pixel_h;
+        float prev_sx = win->metrics.scale_x;
+        float prev_sy = win->metrics.scale_y;
+        if (win->window != NULL) {
+            refresh_studio_metrics(win);
+        } else {
+            apply_offscreen_geometry_event(win, ev);
+        }
+        bool size_changed = win->metrics.pixel_w != prev_pw || win->metrics.pixel_h != prev_ph;
+        bool scale_changed = win->metrics.scale_x != prev_sx || win->metrics.scale_y != prev_sy;
+        if (size_changed) {
+            apply_studio_resize(win, win->metrics.pixel_w, win->metrics.pixel_h);
+        }
+        win->drawable = !ush_host_window_is_hidden(win->window);
+        bool is_geom_event = ev->type == SDL_EVENT_WINDOW_RESIZED || ev->type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED ||
+                             ev->type == SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED;
+        if ((is_geom_event || size_changed || scale_changed) && out_resized != NULL) {
+            *out_resized = true;
+        }
+        return true;
+    }
+
+    default:
+        return false;
+    }
+}
+
+static ush_status present_studio_vulkan(ush_studio_window *win, const umber_frame *frame) {
+    if (win->wsi_direct && win->record_pending) {
+        (void)umber_finish(win->vk_core, &win->record);
+        win->record_pending = false;
+    }
+    memset(&win->record, 0, sizeof win->record);
+    if (!umber_draw(win->vk_core, win->vk_target, frame, &win->record)) {
+        return USH_ERR_UNAVAILABLE;
+    }
+    if (win->wsi_direct) {
+        bool presented = umber_vulkan_window_presented(win->vk_target) != 0;
+        bool busy = !presented && umber_vulkan_window_busy(win->vk_target) != 0;
+        if (busy) {
+            umber_forget_record(win->vk_core, &win->record);
+            return USH_OK;
+        }
+        if (presented) {
+            win->record_pending = true;
+            win->presented_frames++;
+        }
+        return USH_OK;
+    }
+    if (!umber_finish(win->vk_core, &win->record)) {
+        umber_forget_record(win->vk_core, &win->record);
+        return USH_ERR_UNAVAILABLE;
+    }
+    win->presented_frames++;
+    return USH_OK;
+}
+
+ush_status ush_studio_window_present(ush_studio_window *win, const umber_frame *frame) {
+    if (win == NULL || frame == NULL) {
+        return USH_ERR_INVALID_ARG;
+    }
+    if (!win->drawable || ush_host_window_is_hidden(win->window)) {
+        return USH_OK;
+    }
+    if (win->window != NULL) {
+        int prev_pw = win->metrics.pixel_w;
+        int prev_ph = win->metrics.pixel_h;
+        refresh_studio_metrics(win);
+        if (win->metrics.pixel_w != prev_pw || win->metrics.pixel_h != prev_ph) {
+            apply_studio_resize(win, win->metrics.pixel_w, win->metrics.pixel_h);
+        }
+    }
+    if (win->metrics.pixel_w <= 0 || win->metrics.pixel_h <= 0) {
+        return USH_OK;
+    }
+
+    sync_host_idle(win);
+    if (win->vulkan_active && win->vk_core != NULL && win->vk_target != NULL) {
+        return present_studio_vulkan(win, frame);
+    }
+    if (win->cpu != NULL) {
+        if (!ensure_studio_cpu_buf(win, win->metrics.pixel_w, win->metrics.pixel_h)) {
+            return USH_ERR_NO_MEMORY;
+        }
+        if (!umber_cpu_draw(win->cpu, frame, win->cpu_rgba, win->metrics.pixel_w, win->metrics.pixel_h)) {
+            return USH_ERR_UNAVAILABLE;
+        }
+        if (win->window != NULL) {
+            ush_host_blit_rgba_to_window(win->window, win->cpu_rgba, win->metrics.pixel_w, win->metrics.pixel_h);
+        }
+        win->presented_frames++;
+        return USH_OK;
+    }
+    return USH_ERR_UNAVAILABLE;
+}
+
+bool ush_studio_window_is_drawable(const ush_studio_window *win) {
+    return win != NULL && win->drawable;
+}
+
+bool ush_studio_window_is_vulkan(const ush_studio_window *win) {
+    return win != NULL && win->vulkan_active;
+}
+
+uint64_t ush_studio_window_presented_frames(const ush_studio_window *win) {
+    return win != NULL ? win->presented_frames : 0U;
+}
+
+SDL_Window *ush_studio_window_sdl(ush_studio_window *win) {
+    return win != NULL ? win->window : NULL;
+}

@@ -51,18 +51,33 @@ int main() {
 
     assert(ush_snap_font_px(13.0f, 1.5f) == 20.0f);
     ush_host_config hcfg = ush_host_config_default();
+    assert(!hcfg.enable_governor);
     hcfg.width = 64;
     hcfg.height = 64;
     hcfg.backend = USH_BACKEND_CPU;
     hcfg.offscreen = true;
     ush_host *host = nullptr;
     assert(ush_host_open(&hcfg, &host) == USH_OK);
+    assert(!ush_host_governor_enabled(host));
+    ush_host_set_governor_enabled(host, true);
+    assert(ush_host_governor_enabled(host));
+    ush_host_set_glass_mode(host, UMBER_GLASS_REDUCED);
+    ush_host_clear_glass_override(host);
+    ush_host_set_governor_enabled(host, false);
+    ush_geometry_snapshot geom = ush_host_geometry(host);
+    assert(geom.logical_w == 64 && geom.logical_h == 64 && geom.geometry_gen == 1U);
+    assert(ush_host_geometry_gen(host) == 1U);
+    assert(ush_host_note_geometry_change(host, 80, 64, 80, 64));
+    geom = ush_host_geometry(host);
+    assert(geom.geometry_gen == 2U);
+    ush_host_set_wake_callback(host, nullptr, nullptr);
     umber_frame frame = {};
     frame.clear = ush_rgba_pack(12U, 34U, 56U, 255U);
-    assert(ush_host_submit_frame(host, &frame) == USH_OK);
+    assert(ush_host_submit_frame_for_geometry(host, &frame, &geom) == USH_OK);
     ush_host_stats stats = {};
     ush_host_stats_get(host, &stats);
     assert(stats.submitted_frames == 1U && stats.presented_frames == 1U);
+    assert(stats.geometry_gen == 2U && stats.present_gen == 1U);
     ush_host_close(host);
 
     ush_see_through *st = nullptr;

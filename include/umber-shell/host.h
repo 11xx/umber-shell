@@ -84,7 +84,24 @@ typedef struct ush_host_stats {
     bool wsi_direct;
     bool last_presented;
     bool last_busy;
+    uint64_t stale_frame_drops;
+    uint64_t geometry_gen;
+    uint64_t present_gen;
 } ush_host_stats;
+
+/* Immutable window geometry snapshot paired with a monotonic generation. */
+typedef struct ush_geometry_snapshot {
+    int logical_w;
+    int logical_h;
+    int pixel_w;
+    int pixel_h;
+    float scale_x;
+    float scale_y;
+    uint64_t geometry_gen;
+} ush_geometry_snapshot;
+
+/* Invoked when a stale replaceable frame is dropped so the caller can relayout. */
+typedef void (*ush_host_wake_fn)(void *user_data, uint64_t geometry_gen);
 
 /* Snaps a logical font pixel size to whole device pixels (>= 1.0f). */
 static inline float ush_snap_font_px(float logical_px, float density) {
@@ -107,6 +124,10 @@ void ush_host_close(ush_host *h);
 
 void ush_host_size(const ush_host *h, int *out_logical_w, int *out_logical_h, int *out_pixel_w, int *out_pixel_h);
 void ush_host_scale(const ush_host *h, float *out_scale_x, float *out_scale_y);
+ush_geometry_snapshot ush_host_geometry(const ush_host *h);
+uint64_t ush_host_geometry_gen(const ush_host *h);
+bool ush_host_note_geometry_change(ush_host *h, int logical_w, int logical_h, int pixel_w, int pixel_h);
+void ush_host_set_wake_callback(ush_host *h, ush_host_wake_fn fn, void *user_data);
 double ush_host_refresh_hz(const ush_host *h);
 ush_status ush_host_resize(ush_host *h, int width, int height);
 
@@ -115,10 +136,15 @@ bool ush_host_is_drawable(const ush_host *h);
 bool ush_host_has_pending_retry(const ush_host *h);
 
 ush_status ush_host_submit_frame(ush_host *h, const umber_frame *frame);
+ush_status ush_host_submit_frame_for_geometry(ush_host *h, const umber_frame *frame, const ush_geometry_snapshot *geom);
 ush_status ush_host_wait_idle(ush_host *h);
 ush_status ush_host_set_image(ush_host *h, uint32_t slot, int width, int height, const uint8_t *rgba);
 void ush_host_drop_image(ush_host *h, uint32_t slot);
 void ush_host_set_text_optics(ush_host *h, umber_text_optics optics);
+void ush_host_set_governor_enabled(ush_host *h, bool enabled);
+bool ush_host_governor_enabled(const ush_host *h);
+void ush_host_set_glass_mode(ush_host *h, umber_glass mode);
+void ush_host_clear_glass_override(ush_host *h);
 
 ush_status ush_host_capture_rgba(ush_host *h, const umber_frame *frame, uint8_t **out_rgba, int *out_w, int *out_h);
 ush_status ush_host_save_png(ush_host *h, const uint8_t *rgba, int width, int height, const char *path);

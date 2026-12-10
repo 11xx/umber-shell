@@ -100,7 +100,9 @@ typedef struct ush_geometry_snapshot {
     uint64_t geometry_gen;
 } ush_geometry_snapshot;
 
-/* Invoked when a stale replaceable frame is dropped so the caller can relayout. */
+/* Stale-frame wake callback (runs synchronously on dropping thread; must stay non-blocking).
+ * Worker-thread wait/capture calls return USH_ERR_DENIED; ush_host_set_wake_callback()
+ * waits for any in-flight worker callback before returning so user_data can be retired. */
 typedef void (*ush_host_wake_fn)(void *user_data, uint64_t geometry_gen);
 
 /* Snaps a logical font pixel size to whole device pixels (>= 1.0f). */

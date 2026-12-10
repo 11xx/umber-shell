@@ -12,7 +12,6 @@ typedef enum rt_op_kind {
     RT_OP_SET_IMAGE,
     RT_OP_DROP_IMAGE,
     RT_OP_SET_TEXT_OPTICS,
-    RT_OP_SET_GLASS_POLICY,
 } rt_op_kind;
 
 typedef struct rt_op {
@@ -28,11 +27,6 @@ typedef struct rt_op {
         } image;
         uint32_t drop_slot;
         umber_text_optics optics;
-        struct {
-            bool enable_governor;
-            bool manual_override;
-            umber_glass manual_mode;
-        } glass_policy;
     } data;
 } rt_op;
 
@@ -56,6 +50,7 @@ struct ush_render_thread {
     pthread_mutex_t mu;
     pthread_cond_t cv;
     pthread_cond_t idle_cv;
+    pthread_cond_t wake_cv;
     bool sync_ready;
     pthread_t thread;
     bool thread_started;
@@ -63,12 +58,19 @@ struct ush_render_thread {
     bool stop;
     bool drawable;
     bool inflight;
+    bool wake_running;
     bool pending_is_retry;
     uint64_t next_order;
     uint64_t present_gen;
 
     rt_op *op_head;
     rt_op *op_tail;
+
+    bool policy_dirty;
+    uint64_t policy_order;
+    bool policy_enable_governor;
+    bool policy_manual_override;
+    umber_glass policy_manual_mode;
 
     owned_frame *pending_frame;
     uint64_t pending_order;
@@ -248,15 +250,15 @@ static void exec_op(ush_host *h, rt_op *op) {
     case RT_OP_SET_TEXT_OPTICS:
         ush_host_apply_optics_exec(h, op->data.optics);
         break;
-    case RT_OP_SET_GLASS_POLICY:
-        ush_host_apply_glass_policy_exec(h, op->data.glass_policy.enable_governor,
-                                         op->data.glass_policy.manual_override, op->data.glass_policy.manual_mode);
-        break;
     }
 }
 
 static uint64_t load_latest_geometry_gen(const ush_render_thread *rt) {
     return atomic_load_explicit(&rt->host->geometry_gen, memory_order_acquire);
+}
+
+static bool rt_is_idle_locked(const ush_render_thread *rt) {
+    return !rt->inflight && !rt->policy_dirty && rt->op_head == NULL && (rt->pending_frame == NULL || !rt->drawable);
 }
 
 static void invoke_wake_unlocked(ush_render_thread *rt, uint64_t geometry_gen) {
@@ -265,9 +267,12 @@ static void invoke_wake_unlocked(ush_render_thread *rt, uint64_t geometry_gen) {
     if (fn == NULL) {
         return;
     }
+    rt->wake_running = true;
     pthread_mutex_unlock(&rt->mu);
     fn(ud, geometry_gen);
     pthread_mutex_lock(&rt->mu);
+    rt->wake_running = false;
+    pthread_cond_broadcast(&rt->wake_cv);
 }
 
 static void add_ns_to_timespec(struct timespec *ts, uint64_t delta_ns) {
@@ -290,7 +295,7 @@ static void handle_busy_retry_locked(ush_render_thread *rt, owned_frame *frame, 
             }
         }
         rt->inflight = false;
-        if (rt->op_head == NULL && rt->pending_frame == NULL) {
+        if (rt_is_idle_locked(rt)) {
             pthread_cond_broadcast(&rt->idle_cv);
         }
         return;
@@ -309,23 +314,35 @@ static void handle_busy_retry_locked(ush_render_thread *rt, owned_frame *frame, 
     }
 }
 
+static void worker_run_policy_locked(ush_render_thread *rt) {
+    bool enable_gov = rt->policy_enable_governor;
+    bool manual_ov = rt->policy_manual_override;
+    umber_glass manual_mode = rt->policy_manual_mode;
+    rt->policy_dirty = false;
+    rt->inflight = true;
+    pthread_mutex_unlock(&rt->mu);
+    ush_host_apply_glass_policy_exec(rt->host, enable_gov, manual_ov, manual_mode);
+    pthread_mutex_lock(&rt->mu);
+    rt->stats.active_glass_mode = (int)rt->host->active_glass_mode;
+    rt->inflight = false;
+    if (rt_is_idle_locked(rt)) {
+        pthread_cond_broadcast(&rt->idle_cv);
+    }
+}
+
 static void worker_run_op_locked(ush_render_thread *rt) {
     rt_op *op = rt->op_head;
     rt->op_head = op->next;
     if (rt->op_head == NULL) {
         rt->op_tail = NULL;
     }
-    rt_op_kind kind = op->kind;
     rt->inflight = true;
     pthread_mutex_unlock(&rt->mu);
     exec_op(rt->host, op);
     rt_op_free(op);
     pthread_mutex_lock(&rt->mu);
-    if (kind == RT_OP_SET_GLASS_POLICY) {
-        rt->stats.active_glass_mode = (int)rt->host->active_glass_mode;
-    }
     rt->inflight = false;
-    if (rt->op_head == NULL && rt->pending_frame == NULL) {
+    if (rt_is_idle_locked(rt)) {
         pthread_cond_broadcast(&rt->idle_cv);
     }
 }
@@ -338,7 +355,7 @@ static void worker_finish_stale_drop_locked(ush_render_thread *rt, owned_frame *
         invoke_wake_unlocked(rt, latest_gen);
     }
     rt->inflight = false;
-    if (rt->op_head == NULL && rt->pending_frame == NULL) {
+    if (rt_is_idle_locked(rt)) {
         pthread_cond_broadcast(&rt->idle_cv);
     }
 }
@@ -349,7 +366,7 @@ static void worker_run_frame_locked(ush_render_thread *rt) {
     rt->pending_is_retry = false;
     if (!rt->drawable || frame->present_gen != rt->present_gen) {
         owned_frame_free(frame);
-        if (rt->op_head == NULL) {
+        if (rt_is_idle_locked(rt)) {
             pthread_cond_broadcast(&rt->idle_cv);
         }
         return;
@@ -368,8 +385,9 @@ static void worker_run_frame_locked(ush_render_thread *rt) {
         worker_finish_stale_drop_locked(rt, frame, latest_gen);
         return;
     }
+    bool resize_ok = true;
     if (frame->target_pixel_w != rt->host->draw_pixel_w || frame->target_pixel_h != rt->host->draw_pixel_h) {
-        ush_host_apply_resize_exec(rt->host, frame->target_pixel_w, frame->target_pixel_h);
+        resize_ok = ush_host_apply_resize_exec(rt->host, frame->target_pixel_w, frame->target_pixel_h);
         latest_gen = load_latest_geometry_gen(rt);
         if (frame->geometry_gen != latest_gen) {
             pthread_mutex_lock(&rt->mu);
@@ -378,10 +396,19 @@ static void worker_run_frame_locked(ush_render_thread *rt) {
         }
     }
 
-    ush_draw_outcome out = {0};
-    ush_host_draw_frame_exec(rt->host, &frame->view, &out);
+    ush_draw_outcome out = {
+        .glass_mode = (int)rt->host->active_glass_mode,
+    };
+    if (resize_ok) {
+        ush_host_draw_frame_exec(rt->host, &frame->view, frame->geometry_gen, &out);
+    }
 
     pthread_mutex_lock(&rt->mu);
+    if (out.stale_dropped) {
+        rt->stats.active_glass_mode = out.glass_mode;
+        worker_finish_stale_drop_locked(rt, frame, out.stale_latest_gen);
+        return;
+    }
     ush_host_record_stats_outcome(&rt->stats, &out);
     if (out.busy) {
         handle_busy_retry_locked(rt, frame, out.wall_ns);
@@ -389,7 +416,7 @@ static void worker_run_frame_locked(ush_render_thread *rt) {
     }
     owned_frame_free(frame);
     rt->inflight = false;
-    if (rt->op_head == NULL && rt->pending_frame == NULL) {
+    if (rt_is_idle_locked(rt)) {
         pthread_cond_broadcast(&rt->idle_cv);
     }
 }
@@ -401,12 +428,18 @@ static void *worker_main(void *arg) {
         if (rt->stop) {
             break;
         }
-        bool run_op = rt->op_head != NULL && (rt->pending_frame == NULL || rt->op_head->order < rt->pending_order);
-        if (run_op) {
+        uint64_t op_ord = rt->op_head != NULL ? rt->op_head->order : UINT64_MAX;
+        uint64_t pol_ord = rt->policy_dirty ? rt->policy_order : UINT64_MAX;
+        uint64_t frm_ord = rt->pending_frame != NULL ? rt->pending_order : UINT64_MAX;
+        if (pol_ord != UINT64_MAX && pol_ord <= op_ord && pol_ord <= frm_ord) {
+            worker_run_policy_locked(rt);
+            continue;
+        }
+        if (op_ord != UINT64_MAX && op_ord <= frm_ord) {
             worker_run_op_locked(rt);
             continue;
         }
-        if (rt->pending_frame != NULL) {
+        if (frm_ord != UINT64_MAX) {
             worker_run_frame_locked(rt);
             continue;
         }
@@ -419,6 +452,7 @@ static void *worker_main(void *arg) {
         rt_op_free(op);
     }
     rt->op_tail = NULL;
+    rt->policy_dirty = false;
     owned_frame_free(rt->pending_frame);
     rt->pending_frame = NULL;
     rt->pending_is_retry = false;
@@ -440,8 +474,12 @@ static bool init_rt_sync(ush_render_thread *rt) {
     (void)pthread_condattr_setclock(&cattr, CLOCK_MONOTONIC);
     bool cv_ok = pthread_cond_init(&rt->cv, &cattr) == 0;
     bool idle_ok = cv_ok && pthread_cond_init(&rt->idle_cv, &cattr) == 0;
+    bool wake_ok = idle_ok && pthread_cond_init(&rt->wake_cv, &cattr) == 0;
     pthread_condattr_destroy(&cattr);
-    if (!idle_ok) {
+    if (!wake_ok) {
+        if (idle_ok) {
+            pthread_cond_destroy(&rt->idle_cv);
+        }
         if (cv_ok) {
             pthread_cond_destroy(&rt->cv);
         }
@@ -450,6 +488,10 @@ static bool init_rt_sync(ush_render_thread *rt) {
     }
     rt->sync_ready = true;
     return true;
+}
+
+bool ush_rt_is_worker_thread(const ush_render_thread *rt) {
+    return rt != NULL && rt->thread_started && pthread_equal(pthread_self(), rt->thread) != 0;
 }
 
 ush_status ush_rt_open(ush_host *h, ush_render_thread **out) {
@@ -495,6 +537,7 @@ void ush_rt_close(ush_render_thread *rt) {
     }
     owned_frame_free(rt->pending_frame);
     if (rt->sync_ready) {
+        pthread_cond_destroy(&rt->wake_cv);
         pthread_cond_destroy(&rt->idle_cv);
         pthread_cond_destroy(&rt->cv);
         pthread_mutex_destroy(&rt->mu);
@@ -564,8 +607,11 @@ ush_status ush_rt_submit_frame(ush_render_thread *rt, const umber_frame *frame, 
 }
 
 ush_status ush_rt_wait_idle(ush_render_thread *rt) {
+    if (ush_rt_is_worker_thread(rt)) {
+        return USH_ERR_DENIED;
+    }
     pthread_mutex_lock(&rt->mu);
-    while (!rt->stop && (rt->inflight || rt->op_head != NULL || (rt->pending_frame != NULL && rt->drawable))) {
+    while (!rt->stop && !rt_is_idle_locked(rt)) {
         pthread_cond_wait(&rt->idle_cv, &rt->mu);
     }
     pthread_mutex_unlock(&rt->mu);
@@ -639,21 +685,17 @@ void ush_rt_set_text_optics(ush_render_thread *rt, umber_text_optics optics) {
 
 void ush_rt_set_glass_policy(ush_render_thread *rt, bool enable_governor, bool manual_override,
                              umber_glass manual_mode) {
-    rt_op *op = calloc(1U, sizeof *op);
-    if (op == NULL) {
-        return;
-    }
-    op->kind = RT_OP_SET_GLASS_POLICY;
-    op->data.glass_policy.enable_governor = enable_governor;
-    op->data.glass_policy.manual_override = manual_override;
-    op->data.glass_policy.manual_mode = manual_mode;
     pthread_mutex_lock(&rt->mu);
     if (rt->stop) {
         pthread_mutex_unlock(&rt->mu);
-        free(op);
         return;
     }
-    push_op_locked(rt, op);
+    rt->policy_enable_governor = enable_governor;
+    rt->policy_manual_override = manual_override;
+    rt->policy_manual_mode = manual_mode;
+    rt->policy_order = ++rt->next_order;
+    rt->policy_dirty = true;
+    pthread_cond_signal(&rt->cv);
     pthread_mutex_unlock(&rt->mu);
 }
 
@@ -670,7 +712,7 @@ void ush_rt_on_geometry_change(ush_render_thread *rt, uint64_t geometry_gen) {
         rt->stats.stale_frame_drops++;
         wake_fn = rt->wake_fn;
         wake_ud = rt->wake_user_data;
-        if (!rt->inflight && rt->op_head == NULL) {
+        if (rt_is_idle_locked(rt)) {
             pthread_cond_broadcast(&rt->idle_cv);
         }
     }
@@ -698,9 +740,15 @@ void ush_rt_note_stale_drop(ush_render_thread *rt, uint64_t geometry_gen) {
 }
 
 void ush_rt_set_wake_callback(ush_render_thread *rt, ush_host_wake_fn fn, void *user_data) {
+    bool on_worker = ush_rt_is_worker_thread(rt);
     pthread_mutex_lock(&rt->mu);
     rt->wake_fn = fn;
     rt->wake_user_data = user_data;
+    if (!on_worker) {
+        while (rt->wake_running) {
+            pthread_cond_wait(&rt->wake_cv, &rt->mu);
+        }
+    }
     pthread_mutex_unlock(&rt->mu);
 }
 

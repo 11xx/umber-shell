@@ -403,6 +403,9 @@ void ush_host_close(ush_host *h) {
     if (h == NULL) {
         return;
     }
+    if (h->rt != NULL && ush_rt_is_worker_thread(h->rt)) {
+        return;
+    }
     if (h->rt != NULL) {
         ush_rt_close(h->rt);
         h->rt = NULL;
@@ -557,18 +560,19 @@ double ush_host_refresh_hz(const ush_host *h) {
     return hz;
 }
 
-void ush_host_apply_resize_exec(ush_host *h, int pixel_w, int pixel_h) {
+bool ush_host_apply_resize_exec(ush_host *h, int pixel_w, int pixel_h) {
     if (pixel_w <= 0 || pixel_h <= 0) {
-        return;
+        return false;
+    }
+    if (h->vk_target != NULL && !umber_target_resize(h->vk_target, pixel_w, pixel_h)) {
+        return false;
+    }
+    if (h->cpu != NULL && !ush_host_ensure_cpu_buf(h, pixel_w, pixel_h)) {
+        return false;
     }
     h->draw_pixel_w = pixel_w;
     h->draw_pixel_h = pixel_h;
-    if (h->vk_target != NULL) {
-        (void)umber_target_resize(h->vk_target, pixel_w, pixel_h);
-    }
-    if (h->cpu != NULL) {
-        (void)ush_host_ensure_cpu_buf(h, pixel_w, pixel_h);
-    }
+    return true;
 }
 
 ush_status ush_host_resize(ush_host *h, int width, int height) {
@@ -703,10 +707,17 @@ void ush_host_apply_glass_policy_exec(ush_host *h, bool enable_governor, bool ma
                                       umber_glass manual_mode) {
     bool prev_enable = h->enable_governor;
     bool prev_manual = h->manual_glass_override;
+    umber_glass prev_manual_mode = h->manual_glass_mode;
+    umber_glass next_manual_mode =
+        manual_override ? (glass_mode_is_valid(manual_mode) ? manual_mode : UMBER_GLASS_FULL) : UMBER_GLASS_FULL;
+    if (prev_enable != enable_governor || prev_manual != manual_override ||
+        (manual_override && prev_manual_mode != next_manual_mode)) {
+        h->policy_epoch++;
+    }
     h->enable_governor = enable_governor;
     h->manual_glass_override = manual_override;
     if (manual_override) {
-        h->manual_glass_mode = glass_mode_is_valid(manual_mode) ? manual_mode : UMBER_GLASS_FULL;
+        h->manual_glass_mode = next_manual_mode;
         h->active_glass_mode = h->manual_glass_mode;
     } else if (prev_manual || !enable_governor || !prev_enable) {
         reset_host_governor(h);
@@ -736,7 +747,7 @@ void ush_host_finish_pending_records(ush_host *h) {
     }
     for (int i = 0; i < USH_HOST_FRAMES_IN_FLIGHT; i++) {
         if (h->record_pending[i]) {
-            if (umber_finish(h->vk_core, &h->records[i])) {
+            if (umber_finish(h->vk_core, &h->records[i]) && h->record_policy_epoch[i] == h->policy_epoch) {
                 observe_gpu_governor(h, h->records[i].gpu_ns, h->record_lenses[i]);
             }
             h->record_pending[i] = false;
@@ -770,15 +781,29 @@ static uint64_t record_cpu_ns(const umber_record *rec) {
     return total;
 }
 
-static void draw_vulkan_exec(ush_host *h, const umber_frame *frame, uint64_t t0, ush_draw_outcome *out) {
+static void draw_vulkan_exec(ush_host *h, const umber_frame *frame, uint64_t expected_geometry_gen, uint64_t t0,
+                             ush_draw_outcome *out) {
     int idx = h->record_next;
     uint64_t prev_gpu_ns = 0U;
     if (h->wsi_direct && h->record_pending[idx]) {
         if (umber_finish(h->vk_core, &h->records[idx])) {
             prev_gpu_ns = h->records[idx].gpu_ns;
-            observe_gpu_governor(h, prev_gpu_ns, h->record_lenses[idx]);
+            if (h->record_policy_epoch[idx] == h->policy_epoch) {
+                observe_gpu_governor(h, prev_gpu_ns, h->record_lenses[idx]);
+            }
         }
         h->record_pending[idx] = false;
+    }
+
+    if (expected_geometry_gen != UINT64_C(0)) {
+        uint64_t cur_gen = atomic_load_explicit(&h->geometry_gen, memory_order_acquire);
+        if (cur_gen != expected_geometry_gen) {
+            out->stale_dropped = true;
+            out->stale_latest_gen = cur_gen;
+            out->glass_mode = (int)h->active_glass_mode;
+            out->wall_ns = ush_host_now_ns() - t0;
+            return;
+        }
     }
 
     umber_record *rec = &h->records[idx];
@@ -803,6 +828,7 @@ static void draw_vulkan_exec(ush_host *h, const umber_frame *frame, uint64_t t0,
         if (presented) {
             h->record_pending[idx] = true;
             h->record_lenses[idx] = rec->lenses;
+            h->record_policy_epoch[idx] = h->policy_epoch;
             h->record_next = (idx + 1) % USH_HOST_FRAMES_IN_FLIGHT;
         }
         out->presented = presented;
@@ -823,14 +849,24 @@ static void draw_vulkan_exec(ush_host *h, const umber_frame *frame, uint64_t t0,
     out->glass_mode = (int)h->active_glass_mode;
 }
 
-void ush_host_draw_frame_exec(ush_host *h, const umber_frame *frame, ush_draw_outcome *out) {
+void ush_host_draw_frame_exec(ush_host *h, const umber_frame *frame, uint64_t expected_geometry_gen,
+                              ush_draw_outcome *out) {
     *out = (ush_draw_outcome){
         .glass_mode = (int)h->active_glass_mode,
     };
     uint64_t t0 = ush_host_now_ns();
     if (h->vulkan_active && h->vk_core != NULL && h->vk_target != NULL) {
-        draw_vulkan_exec(h, frame, t0, out);
+        draw_vulkan_exec(h, frame, expected_geometry_gen, t0, out);
         return;
+    }
+    if (expected_geometry_gen != UINT64_C(0)) {
+        uint64_t cur_gen = atomic_load_explicit(&h->geometry_gen, memory_order_acquire);
+        if (cur_gen != expected_geometry_gen) {
+            out->stale_dropped = true;
+            out->stale_latest_gen = cur_gen;
+            out->wall_ns = ush_host_now_ns() - t0;
+            return;
+        }
     }
     if (h->cpu != NULL && ush_host_ensure_cpu_buf(h, h->draw_pixel_w, h->draw_pixel_h)) {
         bool ok = umber_cpu_draw(h->cpu, frame, h->cpu_rgba, h->draw_pixel_w, h->draw_pixel_h);
@@ -894,11 +930,20 @@ ush_status ush_host_submit_frame_for_geometry(ush_host *h, const umber_frame *fr
     }
 
     if (h->draw_pixel_w != geom->pixel_w || h->draw_pixel_h != geom->pixel_h) {
-        ush_host_apply_resize_exec(h, geom->pixel_w, geom->pixel_h);
+        if (!ush_host_apply_resize_exec(h, geom->pixel_w, geom->pixel_h)) {
+            return USH_ERR_UNAVAILABLE;
+        }
     }
     h->stats.submitted_frames++;
     ush_draw_outcome out = {0};
-    ush_host_draw_frame_exec(h, frame, &out);
+    ush_host_draw_frame_exec(h, frame, geom->geometry_gen, &out);
+    if (out.stale_dropped) {
+        h->stats.stale_frame_drops++;
+        if (h->wake_fn != NULL) {
+            h->wake_fn(h->wake_user_data, out.stale_latest_gen);
+        }
+        return USH_OK;
+    }
     ush_host_record_stats_outcome(&h->stats, &out);
     h->sync_last_busy = out.busy;
     return out.ok ? USH_OK : USH_ERR_UNAVAILABLE;
@@ -1119,7 +1164,9 @@ ush_status ush_host_capture_rgba(ush_host *h, const umber_frame *frame, uint8_t 
         }
     }
     if (h->draw_pixel_w != h->pixel_w || h->draw_pixel_h != h->pixel_h) {
-        ush_host_apply_resize_exec(h, h->pixel_w, h->pixel_h);
+        if (!ush_host_apply_resize_exec(h, h->pixel_w, h->pixel_h)) {
+            return USH_ERR_UNAVAILABLE;
+        }
     }
 
     if (h->vulkan_active && h->vk_core != NULL && h->vk_target != NULL) {

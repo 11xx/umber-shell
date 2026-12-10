@@ -7,10 +7,12 @@
 #include <assert.h>
 #include <dlfcn.h>
 #include <math.h>
+#include <pthread.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <umber/gate.h>
 #include <umber_vulkan.h>
 #include <unistd.h>
@@ -909,6 +911,68 @@ static void submit_overrun_lens_frames(ush_host *h, int count) {
     }
 }
 
+static void submit_overrun_lens_frames_synced(ush_host *h, int count) {
+    for (int i = 0; i < count; i++) {
+        submit_overrun_lens_frames(h, 1);
+        assert(ush_host_wait_idle(h) == USH_OK);
+    }
+}
+
+static void test_render_thread_policy_precedence(const ush_host_config *opt_cfg, bool vk_has_lenses) {
+    ush_host_config rt_cfg = *opt_cfg;
+    rt_cfg.use_render_thread = true;
+    ush_host *h = NULL;
+    assert(ush_host_open(&rt_cfg, &h) == USH_OK);
+
+    /* Manual Reduced must apply on the worker even on LavaPipe (negative control for dropped policy ops). */
+    ush_host_set_glass_mode(h, UMBER_GLASS_REDUCED);
+    assert(ush_host_wait_idle(h) == USH_OK);
+    ush_host_stats st = {0};
+    ush_host_stats_get(h, &st);
+    assert(st.active_glass_mode == (int)UMBER_GLASS_REDUCED);
+
+    /* Clearing manual override restores Full; 3 individually observed overruns demote on lens-capable Vulkan. */
+    ush_host_clear_glass_override(h);
+    assert(ush_host_wait_idle(h) == USH_OK);
+    ush_host_stats_get(h, &st);
+    assert(st.active_glass_mode == (int)UMBER_GLASS_FULL);
+    uint64_t presented_base = st.presented_frames;
+    submit_overrun_lens_frames_synced(h, 3);
+    ush_host_stats_get(h, &st);
+    assert(st.presented_frames >= presented_base + 3U);
+    if (vk_has_lenses) {
+        assert(st.active_glass_mode == (int)UMBER_GLASS_REDUCED);
+    }
+
+    /* Manual Full overrides demoted state and holds across 4 individually observed overruns. */
+    ush_host_set_glass_mode(h, UMBER_GLASS_FULL);
+    assert(ush_host_wait_idle(h) == USH_OK);
+    ush_host_stats_get(h, &st);
+    assert(st.active_glass_mode == (int)UMBER_GLASS_FULL);
+    presented_base = st.presented_frames;
+    submit_overrun_lens_frames_synced(h, 4);
+    ush_host_stats_get(h, &st);
+    assert(st.presented_frames >= presented_base + 4U);
+    assert(st.active_glass_mode == (int)UMBER_GLASS_FULL);
+
+    /* Policy-epoch boundary: frames rendered with governor off never seed hysteresis after opt-in. */
+    ush_host_clear_glass_override(h);
+    ush_host_set_governor_enabled(h, false);
+    assert(ush_host_wait_idle(h) == USH_OK);
+    submit_overrun_lens_frames_synced(h, 2);
+    ush_host_set_governor_enabled(h, true);
+    assert(ush_host_wait_idle(h) == USH_OK);
+    submit_overrun_lens_frames_synced(h, 2);
+    ush_host_stats_get(h, &st);
+    assert(st.active_glass_mode == (int)UMBER_GLASS_FULL);
+    submit_overrun_lens_frames_synced(h, 1);
+    ush_host_stats_get(h, &st);
+    if (vk_has_lenses) {
+        assert(st.active_glass_mode == (int)UMBER_GLASS_REDUCED);
+    }
+    ush_host_close(h);
+}
+
 static void test_governor_default_off_and_precedence(const ush_font_set *fonts) {
     ush_host_config def_cfg = ush_host_config_default();
     assert(!def_cfg.enable_governor);
@@ -1017,17 +1081,7 @@ static void test_governor_default_off_and_precedence(const ush_font_set *fonts) 
     }
     assert(umber_gate_governor_observe(&gov, UINT64_C(300000), 1U) == UMBER_GLASS_FULL);
 
-    /* Render-thread policy ordering: manual override survives queued and subsequent overrun frames. */
-    ush_host_config rt_cfg = opt_cfg;
-    rt_cfg.use_render_thread = true;
-    assert(ush_host_open(&rt_cfg, &h) == USH_OK);
-    submit_overrun_lens_frames(h, 4);
-    ush_host_set_glass_mode(h, UMBER_GLASS_FULL);
-    submit_overrun_lens_frames(h, 6);
-    assert(ush_host_wait_idle(h) == USH_OK);
-    ush_host_stats_get(h, &st);
-    assert(st.active_glass_mode == (int)UMBER_GLASS_FULL);
-    ush_host_close(h);
+    test_render_thread_policy_precedence(&opt_cfg, vk_has_lenses);
 }
 
 typedef struct test_wake_state {
@@ -1202,6 +1256,9 @@ static void test_visibility_gen_and_geometry_sync(const ush_font_set *fonts) {
     }
 
     assert(ush_host_note_geometry_change(h, 320, 192, 320, 192));
+    assert(ush_host_wait_idle(h) == USH_OK);
+    ush_host_stats_get(h, &st);
+    uint64_t presented_before_settled = st.presented_frames;
     ush_geometry_snapshot settled = ush_host_geometry(h);
     umber_command settled_cmds[3] = {
         {
@@ -1238,6 +1295,8 @@ static void test_visibility_gen_and_geometry_sync(const ush_font_set *fonts) {
     };
     assert(ush_host_submit_frame_for_geometry(h, &settled_frame, &settled) == USH_OK);
     assert(ush_host_wait_idle(h) == USH_OK);
+    ush_host_stats_get(h, &st);
+    assert(st.presented_frames == presented_before_settled + 1U);
 
     /* Protected capture preserves exact settled geometry and uploaded images even right after a resize. */
     uint8_t *cap = NULL;
@@ -1283,6 +1342,103 @@ static void test_visibility_gen_and_geometry_sync(const ush_font_set *fonts) {
     ush_host_close(h);
 }
 
+typedef struct worker_wake_probe {
+    ush_host *host;
+    pthread_t owner_tid;
+    _Atomic bool entered_on_worker;
+    _Atomic bool freed_by_owner;
+    _Atomic bool saw_freed_in_cb;
+    _Atomic int wait_status;
+    _Atomic int cap_status;
+} worker_wake_probe;
+
+static void on_worker_wake_probe(void *user_data, uint64_t geometry_gen) {
+    (void)geometry_gen;
+    worker_wake_probe *p = user_data;
+    if (pthread_equal(pthread_self(), p->owner_tid) != 0) {
+        return;
+    }
+    if (atomic_exchange_explicit(&p->entered_on_worker, true, memory_order_acq_rel)) {
+        return;
+    }
+    atomic_store_explicit(&p->wait_status, (int)ush_host_wait_idle(p->host), memory_order_release);
+    umber_frame empty = {.clear = ush_rgba_pack(0U, 0U, 0U, 255U)};
+    uint8_t *rgba = NULL;
+    int cw = 0;
+    int ch = 0;
+    atomic_store_explicit(&p->cap_status, (int)ush_host_capture_rgba(p->host, &empty, &rgba, &cw, &ch),
+                          memory_order_release);
+    free(rgba);
+    ush_host_close(p->host);
+    struct timespec pause = {.tv_sec = 0, .tv_nsec = 15000000L};
+    nanosleep(&pause, NULL);
+    if (atomic_load_explicit(&p->freed_by_owner, memory_order_acquire)) {
+        atomic_store_explicit(&p->saw_freed_in_cb, true, memory_order_release);
+    }
+}
+
+static void test_worker_wake_retirement_and_reentry(const ush_font_set *fonts) {
+    ush_host_config cfg = ush_host_config_default();
+    cfg.width = 640;
+    cfg.height = 480;
+    cfg.backend = USH_BACKEND_VULKAN;
+    cfg.offscreen = true;
+    cfg.use_render_thread = true;
+    cfg.faces = fonts->faces;
+    cfg.face_count = fonts->count;
+
+    ush_host *h = NULL;
+    assert(ush_host_open(&cfg, &h) == USH_OK);
+
+    worker_wake_probe probe = {
+        .host = h,
+        .owner_tid = pthread_self(),
+    };
+    atomic_init(&probe.entered_on_worker, false);
+    atomic_init(&probe.freed_by_owner, false);
+    atomic_init(&probe.saw_freed_in_cb, false);
+    atomic_init(&probe.wait_status, -1);
+    atomic_init(&probe.cap_status, -1);
+    ush_host_set_wake_callback(h, on_worker_wake_probe, &probe);
+
+    umber_command fill = {
+        .kind = UMBER_FILL,
+        .x = 0.0f,
+        .y = 0.0f,
+        .w = 1280.0f,
+        .h = 960.0f,
+        .colour = ush_rgba_pack(40U, 80U, 120U, 255U),
+    };
+    umber_frame heavy = {
+        .commands = &fill,
+        .count = 1U,
+        .clear = ush_rgba_pack(10U, 10U, 10U, 255U),
+    };
+
+    for (int attempt = 0; attempt < 256 && !atomic_load_explicit(&probe.entered_on_worker, memory_order_acquire);
+         attempt++) {
+        int w = (attempt % 2 == 0) ? 1024 : 1280;
+        int h_px = (attempt % 2 == 0) ? 768 : 960;
+        (void)ush_host_note_geometry_change(h, w, h_px, w, h_px);
+        ush_geometry_snapshot snap = ush_host_geometry(h);
+        assert(ush_host_submit_frame_for_geometry(h, &heavy, &snap) == USH_OK);
+        struct timespec step = {.tv_sec = 0, .tv_nsec = (long)((attempt % 16) * 25000L)};
+        if (step.tv_nsec > 0) {
+            nanosleep(&step, NULL);
+        }
+        (void)ush_host_note_geometry_change(h, w + 16, h_px + 16, w + 16, h_px + 16);
+    }
+
+    assert(atomic_load_explicit(&probe.entered_on_worker, memory_order_acquire));
+    ush_host_set_wake_callback(h, NULL, NULL);
+    atomic_store_explicit(&probe.freed_by_owner, true, memory_order_release);
+    assert(atomic_load_explicit(&probe.wait_status, memory_order_acquire) == (int)USH_ERR_DENIED);
+    assert(atomic_load_explicit(&probe.cap_status, memory_order_acquire) == (int)USH_ERR_DENIED);
+    assert(!atomic_load_explicit(&probe.saw_freed_in_cb, memory_order_acquire));
+    assert(ush_host_wait_idle(h) == USH_OK);
+    ush_host_close(h);
+}
+
 int main(void) {
     const char *pin_icd = getenv("USH_PIN_VK_ICD");
     if (pin_icd != NULL && pin_icd[0] != '\0') {
@@ -1302,6 +1458,7 @@ int main(void) {
     test_render_thread_and_occlusion(&fonts);
     test_governor_default_off_and_precedence(&fonts);
     test_visibility_gen_and_geometry_sync(&fonts);
+    test_worker_wake_retirement_and_reentry(&fonts);
     test_windowed_hidden_focus_guard();
     test_studio_window_offscreen_cpu(&fonts);
     test_studio_window_shared_vulkan_and_dummy_sdl(&fonts);

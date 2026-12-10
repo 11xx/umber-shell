@@ -105,6 +105,7 @@ struct ush_portal {
     bool mu_ready;
     char *bus_override;
     bool disable_dbus;
+    bool disable_settings;
 
     pthread_t settings_thread;
     bool settings_started;
@@ -359,21 +360,30 @@ static bool read_portal_setting(ush_portal *p, const dbus_api *api, dbus_conn *b
     return ok;
 }
 
-static void read_initial_settings(ush_portal *p, const dbus_api *api, dbus_conn *bus) {
-    if (!read_portal_setting(p, api, bus, PORTAL_APPEARANCE, "color-scheme", "ReadOne")) {
-        (void)read_portal_setting(p, api, bus, PORTAL_APPEARANCE, "color-scheme", "Read");
-    }
-    if (!read_portal_setting(p, api, bus, PORTAL_APPEARANCE, "accent-color", "ReadOne")) {
-        (void)read_portal_setting(p, api, bus, PORTAL_APPEARANCE, "accent-color", "Read");
-    }
-    (void)read_portal_setting(p, api, bus, PORTAL_KDE, "WheelScrollLines", "ReadOne");
-}
-
 static bool portal_stop_requested(ush_portal *p) {
     pthread_mutex_lock(&p->mu);
     bool stop = p->stop_requested;
     pthread_mutex_unlock(&p->mu);
     return stop;
+}
+
+static void read_initial_settings(ush_portal *p, const dbus_api *api, dbus_conn *bus) {
+    if (portal_stop_requested(p)) {
+        return;
+    }
+    if (!read_portal_setting(p, api, bus, PORTAL_APPEARANCE, "color-scheme", "ReadOne") && !portal_stop_requested(p)) {
+        (void)read_portal_setting(p, api, bus, PORTAL_APPEARANCE, "color-scheme", "Read");
+    }
+    if (portal_stop_requested(p)) {
+        return;
+    }
+    if (!read_portal_setting(p, api, bus, PORTAL_APPEARANCE, "accent-color", "ReadOne") && !portal_stop_requested(p)) {
+        (void)read_portal_setting(p, api, bus, PORTAL_APPEARANCE, "accent-color", "Read");
+    }
+    if (portal_stop_requested(p)) {
+        return;
+    }
+    (void)read_portal_setting(p, api, bus, PORTAL_KDE, "WheelScrollLines", "ReadOne");
 }
 
 static void *settings_worker(void *arg) {
@@ -542,7 +552,9 @@ static void append_filter_item(const dbus_api *api, dbus_iter *filters, const ow
 
 static char *send_chooser_request(const dbus_api *api, dbus_conn *bus, const dialog_job *job) {
     const char *m_resp = "type='signal',sender='" PORTAL_SVC "',interface='" PORTAL_REQUEST "',member='Response'";
-    if (!dbus_add_match(api, bus, m_resp)) {
+    const char *m_own = "type='signal',sender='" DBUS_SVC "',interface='" DBUS_IFACE
+                        "',member='NameOwnerChanged',arg0='" PORTAL_SVC "'";
+    if (!dbus_add_match(api, bus, m_resp) || !dbus_add_match(api, bus, m_own)) {
         return NULL;
     }
     const char *method = (job->kind == USH_FILE_DIALOG_SAVE_FILE) ? "SaveFile" : "OpenFile";
@@ -700,6 +712,11 @@ static void *dialog_worker(void *arg) {
                     done = true;
                     break;
                 }
+                if (api.message_is_signal(msg, DBUS_IFACE, "NameOwnerChanged")) {
+                    api.message_unref(msg);
+                    done = true;
+                    break;
+                }
                 api.message_unref(msg);
             }
             if (done) {
@@ -748,6 +765,7 @@ ush_status ush_portal_open_with_config(const ush_portal_config *cfg, ush_portal 
     p->mu_ready = true;
     if (cfg != NULL) {
         p->disable_dbus = cfg->disable_dbus;
+        p->disable_settings = cfg->disable_settings;
         if (cfg->bus_address != NULL) {
             p->bus_override = ush_plat_strdup(cfg->bus_address);
             if (p->bus_override == NULL) {
@@ -757,7 +775,9 @@ ush_status ush_portal_open_with_config(const ush_portal_config *cfg, ush_portal 
         }
     }
     if (!p->disable_dbus) {
-        if (pthread_create(&p->settings_thread, NULL, settings_worker, p) == 0) {
+        if (p->disable_settings) {
+            atomic_store(&p->available, true);
+        } else if (pthread_create(&p->settings_thread, NULL, settings_worker, p) == 0) {
             p->settings_started = true;
         }
     }

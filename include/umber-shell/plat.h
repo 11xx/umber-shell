@@ -48,6 +48,7 @@ typedef enum ush_color_scheme {
 typedef struct ush_portal_config {
     const char *bus_address; /* nullable: overrides DBUS_SESSION_BUS_ADDRESS */
     bool disable_dbus; /* true forces graceful unavailable mode without dlopen */
+    bool disable_settings; /* true skips background appearance polling (dialog-only callers) */
 } ush_portal_config;
 
 typedef struct ush_portal_appearance {

@@ -99,7 +99,8 @@ void ush_host_blit_rgba_to_window(SDL_Window *window, const uint8_t *rgba, int w
 bool ush_host_ensure_cpu_buf(ush_host *h, int width, int height);
 bool ush_host_apply_resize_exec(ush_host *h, int pixel_w, int pixel_h);
 void ush_host_apply_optics_exec(ush_host *h, umber_text_optics optics);
-void ush_host_apply_glass_policy_exec(ush_host *h, bool enable_governor, bool manual_override, umber_glass manual_mode);
+void ush_host_apply_glass_policy_exec(ush_host *h, bool enable_governor, bool manual_override, umber_glass manual_mode,
+                                      bool force_reset);
 bool ush_host_set_image_exec(ush_host *h, uint32_t slot, int width, int height, const uint8_t *rgba);
 void ush_host_drop_image_exec(ush_host *h, uint32_t slot);
 void ush_host_finish_pending_records(ush_host *h);
@@ -116,8 +117,8 @@ ush_status ush_rt_wait_idle(ush_render_thread *rt);
 ush_status ush_rt_set_image(ush_render_thread *rt, uint32_t slot, int width, int height, const uint8_t *rgba);
 void ush_rt_drop_image(ush_render_thread *rt, uint32_t slot);
 void ush_rt_set_text_optics(ush_render_thread *rt, umber_text_optics optics);
-void ush_rt_set_glass_policy(ush_render_thread *rt, bool enable_governor, bool manual_override,
-                             umber_glass manual_mode);
+void ush_rt_set_glass_policy(ush_render_thread *rt, bool enable_governor, bool manual_override, umber_glass manual_mode,
+                             bool force_reset);
 void ush_rt_on_geometry_change(ush_render_thread *rt, uint64_t geometry_gen);
 void ush_rt_note_stale_drop(ush_render_thread *rt, uint64_t geometry_gen);
 void ush_rt_set_wake_callback(ush_render_thread *rt, ush_host_wake_fn fn, void *user_data);

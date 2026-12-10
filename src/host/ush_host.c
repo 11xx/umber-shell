@@ -703,14 +703,14 @@ static void reset_host_governor(ush_host *h) {
     umber_gate_governor_init(&h->governor, &gcfg);
 }
 
-void ush_host_apply_glass_policy_exec(ush_host *h, bool enable_governor, bool manual_override,
-                                      umber_glass manual_mode) {
+void ush_host_apply_glass_policy_exec(ush_host *h, bool enable_governor, bool manual_override, umber_glass manual_mode,
+                                      bool force_reset) {
     bool prev_enable = h->enable_governor;
     bool prev_manual = h->manual_glass_override;
     umber_glass prev_manual_mode = h->manual_glass_mode;
     umber_glass next_manual_mode =
         manual_override ? (glass_mode_is_valid(manual_mode) ? manual_mode : UMBER_GLASS_FULL) : UMBER_GLASS_FULL;
-    if (prev_enable != enable_governor || prev_manual != manual_override ||
+    if (force_reset || prev_enable != enable_governor || prev_manual != manual_override ||
         (manual_override && prev_manual_mode != next_manual_mode)) {
         h->policy_epoch++;
     }
@@ -719,7 +719,7 @@ void ush_host_apply_glass_policy_exec(ush_host *h, bool enable_governor, bool ma
     if (manual_override) {
         h->manual_glass_mode = next_manual_mode;
         h->active_glass_mode = h->manual_glass_mode;
-    } else if (prev_manual || !enable_governor || !prev_enable) {
+    } else if (force_reset || prev_manual || !enable_governor || !prev_enable) {
         reset_host_governor(h);
         h->active_glass_mode = UMBER_GLASS_FULL;
     }
@@ -781,6 +781,16 @@ static uint64_t record_cpu_ns(const umber_record *rec) {
     return total;
 }
 
+typedef struct draw_stale_ctx {
+    const _Atomic uint64_t *geometry_gen;
+    uint64_t expected;
+} draw_stale_ctx;
+
+static bool draw_geometry_is_stale(void *ctx) {
+    const draw_stale_ctx *st = ctx;
+    return atomic_load_explicit(st->geometry_gen, memory_order_acquire) != st->expected;
+}
+
 static void draw_vulkan_exec(ush_host *h, const umber_frame *frame, uint64_t expected_geometry_gen, uint64_t t0,
                              ush_draw_outcome *out) {
     int idx = h->record_next;
@@ -808,7 +818,26 @@ static void draw_vulkan_exec(ush_host *h, const umber_frame *frame, uint64_t exp
 
     umber_record *rec = &h->records[idx];
     memset(rec, 0, sizeof *rec);
-    if (!umber_draw(h->vk_core, h->vk_target, frame, rec)) {
+    draw_stale_ctx stale_ctx = {
+        .geometry_gen = &h->geometry_gen,
+        .expected = expected_geometry_gen,
+    };
+    if (expected_geometry_gen != UINT64_C(0)) {
+        umber_target_set_stale_check(h->vk_target, draw_geometry_is_stale, &stale_ctx);
+    }
+    int draw_ok = umber_draw(h->vk_core, h->vk_target, frame, rec);
+    if (expected_geometry_gen != UINT64_C(0)) {
+        umber_target_set_stale_check(h->vk_target, NULL, NULL);
+    }
+    if (!draw_ok) {
+        out->wall_ns = ush_host_now_ns() - t0;
+        return;
+    }
+    if ((rec->flags & UMBER_RECORD_STALE) != 0U) {
+        umber_forget_record(h->vk_core, rec);
+        out->stale_dropped = true;
+        out->stale_latest_gen = atomic_load_explicit(&h->geometry_gen, memory_order_acquire);
+        out->glass_mode = (int)h->active_glass_mode;
         out->wall_ns = ush_host_now_ns() - t0;
         return;
     }
@@ -1036,20 +1065,23 @@ void ush_host_set_text_optics(ush_host *h, umber_text_optics optics) {
     ush_host_apply_optics_exec(h, resolved);
 }
 
-static void dispatch_glass_policy(ush_host *h) {
+static void dispatch_glass_policy(ush_host *h, bool force_reset) {
     if (h->rt != NULL) {
-        ush_rt_set_glass_policy(h->rt, h->policy_enable_governor, h->policy_manual_override, h->policy_manual_mode);
+        ush_rt_set_glass_policy(h->rt, h->policy_enable_governor, h->policy_manual_override, h->policy_manual_mode,
+                                force_reset);
         return;
     }
-    ush_host_apply_glass_policy_exec(h, h->policy_enable_governor, h->policy_manual_override, h->policy_manual_mode);
+    ush_host_apply_glass_policy_exec(h, h->policy_enable_governor, h->policy_manual_override, h->policy_manual_mode,
+                                     force_reset);
 }
 
 void ush_host_set_governor_enabled(ush_host *h, bool enabled) {
     if (h == NULL) {
         return;
     }
+    bool changed = h->policy_enable_governor != enabled;
     h->policy_enable_governor = enabled;
-    dispatch_glass_policy(h);
+    dispatch_glass_policy(h, changed);
 }
 
 bool ush_host_governor_enabled(const ush_host *h) {
@@ -1060,18 +1092,20 @@ void ush_host_set_glass_mode(ush_host *h, umber_glass mode) {
     if (h == NULL || !glass_mode_is_valid(mode)) {
         return;
     }
+    bool changed = !h->policy_manual_override || h->policy_manual_mode != mode;
     h->policy_manual_override = true;
     h->policy_manual_mode = mode;
-    dispatch_glass_policy(h);
+    dispatch_glass_policy(h, changed);
 }
 
 void ush_host_clear_glass_override(ush_host *h) {
     if (h == NULL) {
         return;
     }
+    bool changed = h->policy_manual_override;
     h->policy_manual_override = false;
     h->policy_manual_mode = UMBER_GLASS_FULL;
-    dispatch_glass_policy(h);
+    dispatch_glass_policy(h, changed);
 }
 
 static void swizzle_bgra_to_rgba(uint8_t *buf, int w, int h_px) {

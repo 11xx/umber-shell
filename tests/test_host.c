@@ -970,6 +970,43 @@ static void test_render_thread_policy_precedence(const ush_host_config *opt_cfg,
     if (vk_has_lenses) {
         assert(st.active_glass_mode == (int)UMBER_GLASS_REDUCED);
     }
+
+    /* Coalesced policy transitions that return to the prior setting still preserve the reset boundary. */
+    ush_host_clear_glass_override(h);
+    ush_host_set_governor_enabled(h, true);
+    assert(ush_host_wait_idle(h) == USH_OK);
+    submit_overrun_lens_frames_synced(h, 2);
+    ush_host_set_governor_enabled(h, false);
+    ush_host_set_governor_enabled(h, true);
+    assert(ush_host_wait_idle(h) == USH_OK);
+    submit_overrun_lens_frames_synced(h, 2);
+    ush_host_stats_get(h, &st);
+    assert(st.active_glass_mode == (int)UMBER_GLASS_FULL);
+    submit_overrun_lens_frames_synced(h, 1);
+    ush_host_stats_get(h, &st);
+    if (vk_has_lenses) {
+        assert(st.active_glass_mode == (int)UMBER_GLASS_REDUCED);
+    }
+
+    /* Pre-frame and post-frame manual policy updates preserve their order around a surviving queued frame. */
+    umber_command fill_cmd = {
+        .kind = UMBER_FILL,
+        .x = 0.0f,
+        .y = 0.0f,
+        .w = 160.0f,
+        .h = 96.0f,
+        .colour = 0xFF334455U,
+    };
+    umber_frame plain = {.commands = &fill_cmd, .count = 1U, .clear = 0xFF000000U};
+    ush_host_set_glass_mode(h, UMBER_GLASS_FULL);
+    assert(ush_host_wait_idle(h) == USH_OK);
+    assert(ush_host_submit_frame(h, &plain) == USH_OK);
+    ush_host_set_glass_mode(h, UMBER_GLASS_REDUCED);
+    assert(ush_host_submit_frame(h, &plain) == USH_OK);
+    ush_host_set_glass_mode(h, UMBER_GLASS_FALLBACK);
+    assert(ush_host_wait_idle(h) == USH_OK);
+    ush_host_stats_get(h, &st);
+    assert(st.active_glass_mode == (int)UMBER_GLASS_FALLBACK);
     ush_host_close(h);
 }
 

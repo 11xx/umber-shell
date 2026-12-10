@@ -1673,11 +1673,17 @@ static void test_text_scale_and_isotropic_viewport(void) {
 
     SDL_Event restore_log = {.window = {.type = SDL_EVENT_WINDOW_RESIZED, .data1 = 100, .data2 = 80}};
     assert(ush_studio_window_handle_event(sw, &restore_log, NULL, &sresized));
-    SDL_Event restore_px = {.window = {.type = SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED, .data1 = 150, .data2 = 120}};
+    ush_studio_window_metrics(sw, &sm);
+    assert(fabsf(sm.text_scale - 1.0f) < 1e-4f);
+    assert(fabsf(sm.viewport_w - 100.0f) < 1e-4f && fabsf(sm.viewport_h - 80.0f) < 1e-4f);
+
+    SDL_Event restore_hi = {.window = {.type = SDL_EVENT_WINDOW_RESIZED, .data1 = 801, .data2 = 600}};
+    assert(ush_studio_window_handle_event(sw, &restore_hi, NULL, &sresized));
+    SDL_Event restore_px = {.window = {.type = SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED, .data1 = 1202, .data2 = 900}};
     assert(ush_studio_window_handle_event(sw, &restore_px, NULL, &sresized));
     ush_studio_window_metrics(sw, &sm);
     assert(fabsf(sm.text_scale - 1.5f) < 1e-4f);
-    assert(fabsf(sm.viewport_w - 100.0f) < 1e-4f && fabsf(sm.viewport_h - 80.0f) < 1e-4f);
+    assert(fabsf(sm.viewport_w - 1202.0f / 1.5f) < 1e-4f && fabsf(sm.viewport_h - 600.0f) < 1e-4f);
     ush_studio_window_close(sw);
 }
 

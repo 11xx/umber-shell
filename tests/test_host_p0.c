@@ -2031,6 +2031,63 @@ static void test_p0_9_round2_regressions(const ush_font_set *fonts) {
     printf("OK: P0 #9 Round 2 regressions passed\n");
 }
 
+static uint32_t pack_nv_driver(uint32_t major, uint32_t minor, uint32_t subminor) {
+    return ((major & 0x3ffU) << 22) | ((minor & 0xffU) << 14) | ((subminor & 0xffU) << 6);
+}
+
+static void test_p0_10_nvidia_wayland_fifo_guard(void) {
+    const char *nv_desc = "device=NVIDIA GeForce RTX 3080 driver=NVIDIA 615.78.08 (0x99d38200)";
+    const char *nvk_desc = "device=NVIDIA GeForce RTX 3080 driver=NVK Mesa 26.2.7 (0x06802007)";
+    const char *amd_desc = "device=AMD Radeon driver=radv Mesa 26.2.7 (0x06802007)";
+
+    struct {
+        uint32_t major;
+        uint32_t minor;
+        uint32_t sub;
+        ush_present_mode expect;
+    } cases[] = {
+        {594U, 99U, 99U, USH_PRESENT_FIFO},   {595U, 0U, 0U, USH_PRESENT_MAILBOX},
+        {595U, 45U, 4U, USH_PRESENT_MAILBOX}, {615U, 78U, 8U, USH_PRESENT_MAILBOX},
+        {620U, 85U, 1U, USH_PRESENT_MAILBOX}, {620U, 85U, 2U, USH_PRESENT_FIFO},
+        {621U, 0U, 0U, USH_PRESENT_FIFO},
+    };
+    (void)unsetenv("USH_ALLOW_NVIDIA_WAYLAND_FIFO");
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        char cid[128];
+        uint32_t ver = pack_nv_driver(cases[i].major, cases[i].minor, cases[i].sub);
+        (void)snprintf(cid, sizeof cid, "vk1:10de:2206:%08x:0000:gpu:lens:dyn:bl:dual:push", ver);
+        assert(ush_host_resolve_wsi_present_mode(USH_PRESENT_FIFO, "wayland", nv_desc, cid) == cases[i].expect);
+        assert(ush_host_resolve_wsi_present_mode(USH_PRESENT_FIFO, "x11", nv_desc, cid) == USH_PRESENT_FIFO);
+        assert(ush_host_resolve_wsi_present_mode(USH_PRESENT_FIFO, "offscreen", nv_desc, cid) == USH_PRESENT_FIFO);
+        assert(ush_host_resolve_wsi_present_mode(USH_PRESENT_FIFO, NULL, nv_desc, cid) == USH_PRESENT_FIFO);
+        assert(ush_host_resolve_wsi_present_mode(USH_PRESENT_MAILBOX, "wayland", nv_desc, cid) == USH_PRESENT_MAILBOX);
+    }
+
+    const char *cid_615 = "vk1:10de:2206:99d38200:0000:gpu:lens:dyn:bl:dual:push";
+    assert(ush_host_resolve_wsi_present_mode(USH_PRESENT_FIFO, "wayland", nvk_desc, cid_615) == USH_PRESENT_FIFO);
+    assert(ush_host_resolve_wsi_present_mode(USH_PRESENT_FIFO, "wayland", amd_desc,
+                                             "vk1:1002:73bf:99d38200:0000:gpu:lens:dyn:bl:dual:push") ==
+           USH_PRESENT_FIFO);
+    assert(ush_host_resolve_wsi_present_mode(USH_PRESENT_FIFO, "wayland", nv_desc, "invalid") == USH_PRESENT_FIFO);
+    assert(ush_host_resolve_wsi_present_mode(USH_PRESENT_FIFO, "wayland", nv_desc, NULL) == USH_PRESENT_FIFO);
+
+    assert(setenv("USH_ALLOW_NVIDIA_WAYLAND_FIFO", "1", 1) == 0);
+    assert(ush_host_resolve_wsi_present_mode(USH_PRESENT_FIFO, "wayland", nv_desc, cid_615) == USH_PRESENT_FIFO);
+    (void)unsetenv("USH_ALLOW_NVIDIA_WAYLAND_FIFO");
+
+    assert(ush_host_present_mode(NULL) == USH_PRESENT_FIFO);
+    ush_host_config cfg = ush_host_config_default();
+    cfg.backend = USH_BACKEND_CPU;
+    cfg.offscreen = true;
+    cfg.present_mode = USH_PRESENT_MAILBOX;
+    ush_host *h = NULL;
+    assert(ush_host_open(&cfg, &h) == USH_OK);
+    assert(ush_host_present_mode(h) == USH_PRESENT_MAILBOX);
+    ush_host_close(h);
+
+    printf("OK: P0 #10 NVIDIA Wayland FIFO commit-timing guard passed\n");
+}
+
 int main(void) {
     const char *pin_icd = getenv("USH_PIN_VK_ICD");
     if (pin_icd != NULL && pin_icd[0] != '\0') {
@@ -2053,6 +2110,7 @@ int main(void) {
     test_p0_7_staging_deadlines_and_captures(&fonts);
     test_p0_8_fifo_reset_render_and_errors(&fonts);
     test_p0_9_round2_regressions(&fonts);
+    test_p0_10_nvidia_wayland_fifo_guard();
 
     ush_font_set_deinit(&fonts);
     SDL_Quit();

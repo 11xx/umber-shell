@@ -317,11 +317,22 @@ static bool open_studio_vulkan(ush_studio_window *win, const ush_studio_window_c
         return false;
     }
     refresh_studio_metrics(win);
+    bool use_vsync = cfg->vsync;
+    if (use_vsync) {
+        umber *qcore = win->vk_core != NULL ? win->vk_core : (win->host != NULL ? win->host->vk_core : NULL);
+        umber_backend_info binfo = {0};
+        if (qcore != NULL && umber_query_backend_info(qcore, &binfo)) {
+            use_vsync = ush_host_resolve_wsi_present_mode(USH_PRESENT_FIFO, SDL_GetCurrentVideoDriver(),
+                                                          umber_vulkan_describe(vk_backend),
+                                                          binfo.cache_id) == USH_PRESENT_FIFO;
+        }
+    }
+    win->vsync = use_vsync;
     umber_window_options wo = {
         .width = win->metrics.pixel_w,
         .height = win->metrics.pixel_h,
         .transparent = false,
-        .vsync = cfg->vsync,
+        .vsync = use_vsync,
         .format = VK_FORMAT_UNDEFINED,
         .make_surface = make_studio_sdl_surface,
         .surface_context = win->window,

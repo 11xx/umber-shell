@@ -176,6 +176,7 @@ void ush_host_set_typed_wake_callback(ush_host *h, ush_host_wake_typed_fn fn, vo
 uint32_t ush_host_take_wake_flags(ush_host *h);
 uint32_t ush_host_peek_wake_flags(const ush_host *h);
 double ush_host_refresh_hz(const ush_host *h);
+ush_present_mode ush_host_present_mode(const ush_host *h);
 ush_status ush_host_resize(ush_host *h, int width, int height);
 
 bool ush_host_observe_window_event(ush_host *h, const SDL_Event *ev, bool *out_needs_redraw);

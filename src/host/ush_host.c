@@ -351,7 +351,94 @@ static bool open_vulkan_wsi_window(ush_host *h, const ush_host_config *cfg, umbe
     return true;
 }
 
+static bool parse_hex_u32_field(const char **cursor, uint32_t *out) {
+    const char *p = *cursor;
+    if (p == NULL || *p == '\0' || *p == ':') {
+        return false;
+    }
+    uint32_t val = 0U;
+    size_t digits = 0U;
+    while (*p != '\0' && *p != ':') {
+        unsigned digit = 0U;
+        if (*p >= '0' && *p <= '9') {
+            digit = (unsigned)(*p - '0');
+        } else if (*p >= 'a' && *p <= 'f') {
+            digit = (unsigned)(*p - 'a' + 10);
+        } else if (*p >= 'A' && *p <= 'F') {
+            digit = (unsigned)(*p - 'A' + 10);
+        } else {
+            return false;
+        }
+        if (digits >= 8U) {
+            return false;
+        }
+        val = (val << 4) | digit;
+        digits++;
+        p++;
+    }
+    if (digits == 0U || *p != ':') {
+        return false;
+    }
+    *out = val;
+    *cursor = p + 1;
+    return true;
+}
+
+/* NVIDIA Linux drivers 595.x through < 620.85.02 extrapolate Wayland commit-timing
+ * timestamps across idle gaps in FIFO mode, freezing WSI presentation until remap. */
+static bool is_nvidia_wayland_commit_timing_bug(const char *backend_desc, const char *cache_id) {
+    if (backend_desc == NULL || cache_id == NULL || strstr(backend_desc, "driver=NVIDIA ") == NULL) {
+        return false;
+    }
+    if (strncmp(cache_id, "vk1:", 4U) != 0) {
+        return false;
+    }
+    const char *p = cache_id + 4;
+    uint32_t vendor = 0U;
+    uint32_t device = 0U;
+    uint32_t drv_ver = 0U;
+    if (!parse_hex_u32_field(&p, &vendor) || !parse_hex_u32_field(&p, &device) || !parse_hex_u32_field(&p, &drv_ver)) {
+        return false;
+    }
+    (void)device;
+    if (vendor != 0x10deU) {
+        return false;
+    }
+    uint32_t major = (drv_ver >> 22) & 0x3ffU;
+    uint32_t minor = (drv_ver >> 14) & 0xffU;
+    uint32_t subminor = (drv_ver >> 6) & 0xffU;
+    if (major < 595U) {
+        return false;
+    }
+    if (major > 620U) {
+        return false;
+    }
+    if (major == 620U && (minor > 85U || (minor == 85U && subminor >= 2U))) {
+        return false;
+    }
+    return true;
+}
+
+ush_present_mode ush_host_resolve_wsi_present_mode(ush_present_mode requested, const char *video_driver,
+                                                   const char *backend_desc, const char *cache_id) {
+    if (requested != USH_PRESENT_FIFO) {
+        return requested;
+    }
+    if (video_driver == NULL || strcmp(video_driver, "wayland") != 0) {
+        return requested;
+    }
+    const char *allow_fifo = getenv("USH_ALLOW_NVIDIA_WAYLAND_FIFO");
+    if (allow_fifo != NULL && strcmp(allow_fifo, "1") == 0) {
+        return requested;
+    }
+    if (is_nvidia_wayland_commit_timing_bug(backend_desc, cache_id)) {
+        return USH_PRESENT_MAILBOX;
+    }
+    return requested;
+}
+
 static bool open_wsi_target(ush_host *h, const ush_host_config *cfg, bool transparent) {
+    (void)cfg;
     VkSurfaceKHR surf = make_sdl_surface(h->window, umber_vulkan_instance(h->vk_backend));
     if (surf == VK_NULL_HANDLE) {
         return false;
@@ -361,7 +448,7 @@ static bool open_wsi_target(ush_host *h, const ush_host_config *cfg, bool transp
         .width = h->pixel_w,
         .height = h->pixel_h,
         .transparent = transparent,
-        .vsync = (cfg->present_mode == USH_PRESENT_FIFO),
+        .vsync = (h->present_mode == USH_PRESENT_FIFO),
         .format = VK_FORMAT_UNDEFINED,
         .make_surface = make_sdl_surface,
         .surface_context = h->window,
@@ -434,16 +521,24 @@ static bool open_vulkan_backend(ush_host *h, const ush_host_config *cfg, int fac
         return false;
     }
     h->vk_core = umber_open(h->vk_backend, cfg->faces, face_count, why, sizeof why);
-    if (h->vk_core == NULL || !open_vulkan_target(h, cfg, try_wsi)) {
+    if (h->vk_core == NULL) {
+        close_vulkan_objects(h);
+        return false;
+    }
+    umber_backend_info binfo = {0};
+    if (umber_query_backend_info(h->vk_core, &binfo)) {
+        h->device_generation = binfo.device_generation;
+        if (try_wsi) {
+            h->present_mode = ush_host_resolve_wsi_present_mode(h->present_mode, SDL_GetCurrentVideoDriver(),
+                                                                umber_vulkan_describe(h->vk_backend), binfo.cache_id);
+        }
+    }
+    if (!open_vulkan_target(h, cfg, try_wsi)) {
         close_vulkan_objects(h);
         return false;
     }
     umber_set_text_optics(h->vk_core, h->text_optics);
     umber_glass_mode(h->vk_core, h->active_glass_mode);
-    umber_backend_info binfo = {0};
-    if (umber_query_backend_info(h->vk_core, &binfo)) {
-        h->device_generation = binfo.device_generation;
-    }
     h->vulkan_active = true;
     return true;
 }
@@ -1146,6 +1241,10 @@ double ush_host_refresh_hz(const ush_host *h) {
         return 60.0;
     }
     return query_window_refresh_hz(h->window);
+}
+
+ush_present_mode ush_host_present_mode(const ush_host *h) {
+    return h != NULL ? h->present_mode : USH_PRESENT_FIFO;
 }
 
 bool ush_host_apply_resize_exec(ush_host *h, int pixel_w, int pixel_h) {

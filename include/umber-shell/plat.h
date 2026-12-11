@@ -155,6 +155,8 @@ typedef struct ush_tray_event {
 
 ush_status ush_tray_open(const ush_tray_config *cfg, ush_tray **out);
 void ush_tray_close(ush_tray *t);
+/* Requires a watcher, registered item and live host. Pump ush_tray_poll before checking,
+ * including when it returns no action. */
 bool ush_tray_is_available(const ush_tray *t);
 int ush_tray_fd(const ush_tray *t);
 

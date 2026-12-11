@@ -19,6 +19,8 @@
 #endif
 
 #if USH_HAVE_SDBUS
+#include <pthread.h>
+#include <stdatomic.h>
 #include <systemd/sd-bus.h>
 #endif
 
@@ -314,6 +316,119 @@ static void test_settings(void) {
     (void)sd_bus_flush_close_unref(bus);
     puts("OK: P2 private partial portal, Read/ReadOne, accessibility precedence, and live settings passed");
 }
+
+#define WATCHER "org.kde.StatusNotifierWatcher"
+#define WATCHER_PATH "/StatusNotifierWatcher"
+
+typedef struct watcher_fixture {
+    sd_bus *bus;
+    bool host;
+    bool accept;
+    char item[128];
+    unsigned attempts;
+    atomic_bool stop;
+} watcher_fixture;
+
+static int watcher_host(sd_bus *bus, const char *path, const char *interface, const char *property,
+                        sd_bus_message *reply, void *userdata, sd_bus_error *error) {
+    (void)bus;
+    (void)path;
+    (void)interface;
+    (void)property;
+    (void)error;
+    watcher_fixture *w = userdata;
+    return sd_bus_message_append(reply, "b", (int)w->host);
+}
+
+static int watcher_register(sd_bus_message *msg, void *userdata, sd_bus_error *error) {
+    (void)error;
+    watcher_fixture *w = userdata;
+    const char *item = NULL;
+    assert(sd_bus_message_read(msg, "s", &item) > 0);
+    assert(strcmp(item, sd_bus_message_get_sender(msg)) == 0);
+    assert(strlen(item) + sizeof "/StatusNotifierItem" <= sizeof w->item);
+    snprintf(w->item, sizeof w->item, "%s/StatusNotifierItem", item);
+    w->attempts++;
+    if (!w->accept) {
+        return sd_bus_reply_method_errorf(msg, SD_BUS_ERROR_FAILED, "Registration refused");
+    }
+    return sd_bus_reply_method_return(msg, "");
+}
+
+static void *watcher_serve(void *userdata) {
+    watcher_fixture *w = userdata;
+    while (!atomic_load(&w->stop)) {
+        int result = sd_bus_process(w->bus, NULL);
+        assert(result >= 0);
+        if (result == 0) {
+            assert(sd_bus_wait(w->bus, 10000U) >= 0);
+        }
+    }
+    return NULL;
+}
+
+static void expect_tray(watcher_fixture *w, ush_tray **tray, bool available) {
+    pthread_t worker;
+    atomic_store(&w->stop, false);
+    if (w->bus != NULL) {
+        assert(pthread_create(&worker, NULL, watcher_serve, w) == 0);
+    }
+    if (*tray == NULL) {
+        ush_tray_config cfg = {.app_id = "org.example.Fixture"};
+        assert(ush_tray_open(&cfg, tray) == USH_OK);
+    }
+    for (unsigned i = 0U; i < 2000U && ush_tray_is_available(*tray) != available; i++) {
+        assert(!ush_tray_poll(*tray, NULL));
+        pause_briefly();
+    }
+    assert(ush_tray_is_available(*tray) == available);
+    atomic_store(&w->stop, true);
+    if (w->bus != NULL) {
+        assert(pthread_join(worker, NULL) == 0);
+    }
+}
+
+static void test_tray_availability(void) {
+    if (getenv("USH_TEST_PRIVATE_PORTAL_BUS") == NULL) {
+        puts("SKIP: tray fixture requires a private D-Bus session");
+        return;
+    }
+    static const sd_bus_vtable vtable[] = {
+        SD_BUS_VTABLE_START(0),
+        SD_BUS_METHOD("RegisterStatusNotifierItem", "s", "", watcher_register, SD_BUS_VTABLE_UNPRIVILEGED),
+        SD_BUS_PROPERTY("IsStatusNotifierHostRegistered", "b", watcher_host, 0, 0),
+        SD_BUS_VTABLE_END,
+    };
+    watcher_fixture w = {.host = true};
+    assert(sd_bus_open_user(&w.bus) >= 0);
+    assert(sd_bus_add_object_vtable(w.bus, NULL, WATCHER_PATH, WATCHER, vtable, &w) >= 0);
+    assert(sd_bus_request_name(w.bus, WATCHER, 0U) >= 0);
+    ush_tray *tray = NULL;
+    expect_tray(&w, &tray, false);
+    assert(w.attempts == 1U);
+    w.accept = true;
+    assert(sd_bus_emit_signal(w.bus, WATCHER_PATH, WATCHER, "StatusNotifierHostRegistered", "") >= 0);
+    expect_tray(&w, &tray, true);
+    w.host = false;
+    assert(sd_bus_emit_signal(w.bus, WATCHER_PATH, WATCHER, "StatusNotifierHostUnregistered", "") >= 0);
+    expect_tray(&w, &tray, false);
+    w.host = true;
+    assert(sd_bus_emit_signal(w.bus, WATCHER_PATH, WATCHER, "StatusNotifierHostRegistered", "") >= 0);
+    expect_tray(&w, &tray, true);
+    assert(sd_bus_emit_signal(w.bus, WATCHER_PATH, WATCHER, "StatusNotifierItemUnregistered", "s", w.item) >= 0);
+    expect_tray(&w, &tray, false);
+    assert(sd_bus_emit_signal(w.bus, WATCHER_PATH, WATCHER, "StatusNotifierHostRegistered", "") >= 0);
+    expect_tray(&w, &tray, true);
+    w.bus = sd_bus_flush_close_unref(w.bus);
+    expect_tray(&w, &tray, false);
+    assert(sd_bus_open_user(&w.bus) >= 0);
+    assert(sd_bus_add_object_vtable(w.bus, NULL, WATCHER_PATH, WATCHER, vtable, &w) >= 0);
+    assert(sd_bus_request_name(w.bus, WATCHER, 0U) >= 0);
+    expect_tray(&w, &tray, true);
+    ush_tray_close(tray);
+    (void)sd_bus_flush_close_unref(w.bus);
+    puts("OK: private tray refusal, host and item loss, watcher replacement and recovery passed");
+}
 #endif
 
 int main(void) {
@@ -322,6 +437,7 @@ int main(void) {
     test_font_coverage();
 #if USH_HAVE_SDBUS
     test_settings();
+    test_tray_availability();
 #endif
     return 0;
 }

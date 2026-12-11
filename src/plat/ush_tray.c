@@ -29,6 +29,7 @@ struct ush_tray {
     sd_bus_slot *watcher_slot;
     sd_bus_slot *host_reg_slot;
     sd_bus_slot *host_unreg_slot;
+    sd_bus_slot *item_unreg_slot;
 
     char *app_id;
     char *title;
@@ -825,8 +826,8 @@ static void tray_try_register(ush_tray *t) {
         r = sd_bus_call(t->bus, call, (uint64_t)TRAY_CALL_TIMEOUT_USEC, NULL, &reply);
     }
     sd_bus_message_unref(call);
+    t->registered = r >= 0 && reply != NULL && sd_bus_message_is_empty(reply) > 0;
     sd_bus_message_unref(reply);
-    t->registered = (r >= 0);
 }
 
 static int on_watcher_owner(sd_bus_message *m, void *userdata, sd_bus_error *err) {
@@ -839,13 +840,11 @@ static int on_watcher_owner(sd_bus_message *m, void *userdata, sd_bus_error *err
         strcmp(name, "org.kde.StatusNotifierWatcher") != 0) {
         return 0;
     }
-    if (new_o == NULL || new_o[0] == '\0') {
-        t->watcher_owned = false;
-        t->host_registered = false;
-        t->registered = false;
-    } else {
-        t->need_reregister = true;
-    }
+    t->watcher_owned = false;
+    t->host_registered = false;
+    t->registered = false;
+    t->need_host_check = false;
+    t->need_reregister = new_o != NULL && new_o[0] != '\0';
     return 0;
 }
 
@@ -865,7 +864,37 @@ static int on_host_unreg(sd_bus_message *m, void *userdata, sd_bus_error *err) {
     return 0;
 }
 
+static int on_item_unreg(sd_bus_message *m, void *userdata, sd_bus_error *err) {
+    (void)err;
+    ush_tray *t = userdata;
+    const char *id = NULL;
+    const char *name = NULL;
+    if (sd_bus_message_read(m, "s", &id) > 0 && sd_bus_get_unique_name(t->bus, &name) >= 0) {
+        size_t len = strlen(name);
+        if (strncmp(id, name, len) == 0 && (id[len] == '\0' || strcmp(id + len, "/StatusNotifierItem") == 0)) {
+            t->registered = false;
+        }
+    }
+    return 0;
+}
+
+static bool watch_tray(ush_tray *t) {
+    const char *watcher = "org.kde.StatusNotifierWatcher";
+    const char *path = "/StatusNotifierWatcher";
+    return sd_bus_add_match(t->bus, &t->watcher_slot,
+                            "type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',"
+                            "member='NameOwnerChanged',arg0='org.kde.StatusNotifierWatcher'",
+                            on_watcher_owner, t) >= 0 &&
+           sd_bus_match_signal(t->bus, &t->host_reg_slot, watcher, path, watcher, "StatusNotifierHostRegistered",
+                               on_host_reg, t) >= 0 &&
+           sd_bus_match_signal(t->bus, &t->host_unreg_slot, watcher, path, watcher, "StatusNotifierHostUnregistered",
+                               on_host_unreg, t) >= 0 &&
+           sd_bus_match_signal(t->bus, &t->item_unreg_slot, watcher, path, watcher, "StatusNotifierItemUnregistered",
+                               on_item_unreg, t) >= 0;
+}
+
 static void tray_disconnect_bus(ush_tray *t) {
+    t->item_unreg_slot = sd_bus_slot_unref(t->item_unreg_slot);
     t->host_unreg_slot = sd_bus_slot_unref(t->host_unreg_slot);
     t->host_reg_slot = sd_bus_slot_unref(t->host_reg_slot);
     t->watcher_slot = sd_bus_slot_unref(t->watcher_slot);
@@ -924,23 +953,10 @@ ush_status ush_tray_open(const ush_tray_config *cfg, ush_tray **out) {
         if (sd_bus_add_object_vtable(t->bus, &t->sni_slot, "/StatusNotifierItem", "org.kde.StatusNotifierItem",
                                      SNI_VTABLE, t) < 0 ||
             sd_bus_add_object_vtable(t->bus, &t->menu_slot, "/MenuBar", "com.canonical.dbusmenu", DBUSMENU_VTABLE, t) <
-                0) {
+                0 ||
+            !watch_tray(t)) {
             tray_disconnect_bus(t);
         } else {
-            (void)sd_bus_add_match(t->bus, &t->watcher_slot,
-                                   "type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',"
-                                   "member='NameOwnerChanged',arg0='org.kde.StatusNotifierWatcher'",
-                                   on_watcher_owner, t);
-            (void)sd_bus_add_match(t->bus, &t->host_reg_slot,
-                                   "type='signal',sender='org.kde.StatusNotifierWatcher',"
-                                   "path='/StatusNotifierWatcher',interface='org.kde.StatusNotifierWatcher',"
-                                   "member='StatusNotifierHostRegistered'",
-                                   on_host_reg, t);
-            (void)sd_bus_add_match(t->bus, &t->host_unreg_slot,
-                                   "type='signal',sender='org.kde.StatusNotifierWatcher',"
-                                   "path='/StatusNotifierWatcher',interface='org.kde.StatusNotifierWatcher',"
-                                   "member='StatusNotifierHostUnregistered'",
-                                   on_host_unreg, t);
             tray_try_register(t);
         }
     }
@@ -967,7 +983,7 @@ void ush_tray_close(ush_tray *t) {
 }
 
 bool ush_tray_is_available(const ush_tray *t) {
-    return t != NULL && t->bus != NULL && t->watcher_owned && t->host_registered;
+    return t != NULL && t->bus != NULL && t->watcher_owned && t->host_registered && t->registered;
 }
 
 int ush_tray_fd(const ush_tray *t) {

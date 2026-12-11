@@ -90,7 +90,7 @@ PLAT_SRCS := src/plat/ush_sha256.c src/plat/ush_xdg.c src/plat/ush_state_file.c 
 MEDIA_SRCS := src/media/ush_image_decode.c src/media/ush_image_bmp_gif.c \
 	src/media/ush_image_resample.c src/media/ush_cover_cache.c
 DSL_SRCS := src/dsl/ush_dsl_color.c src/dsl/ush_dsl.c src/dsl/ush_dsl_format.c
-HOST_SRCS := src/host/ush_host.c src/host/ush_render_thread.c \
+HOST_SRCS := src/host/ush_desktop.c src/host/ush_host.c src/host/ush_render_thread.c \
 	src/host/ush_events.c src/host/ush_see_through.c \
 	src/host/ush_studio_window.c
 
@@ -187,7 +187,8 @@ P1_WRAP_FLAGS := -Wl,--wrap=umber_draw -Wl,--wrap=umber_target_resize \
 	-Wl,--wrap=umber_image_drop -Wl,--wrap=SDL_RunOnMainThread \
 	-Wl,--wrap=ush_host_schedule_sdl_teardown
 P1_OOM_WRAP_FLAGS := -DUSH_TEST_WRAP_ALLOC=1 -Wl,--wrap=malloc -Wl,--wrap=calloc -Wl,--wrap=realloc
-P2_WRAP_FLAGS := -Wl,--wrap=SDL_CreateWindow -Wl,--wrap=ush_see_through_open -Wl,--wrap=ush_see_through_close \
+P2_WRAP_FLAGS := -Wl,--wrap=SDL_GetWindowFlags -Wl,--wrap=SDL_RestoreWindow -Wl,--wrap=SDL_RaiseWindow \
+	-Wl,--wrap=SDL_CreateWindow -Wl,--wrap=ush_see_through_open -Wl,--wrap=ush_see_through_close \
 	-Wl,--wrap=ush_see_through_attach -Wl,--wrap=ush_see_through_state_get -Wl,--wrap=ush_see_through_update \
 	-Wl,--wrap=umber_vulkan_open -Wl,--wrap=umber_window_target -Wl,--wrap=umber_vulkan_window_alpha \
 	-Wl,--wrap=umber_prepare -Wl,--wrap=umber_draw

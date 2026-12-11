@@ -219,6 +219,11 @@ struct ush_host {
     ush_render_thread *rt;
 };
 
+static inline bool ush_host_acquire_video(void) {
+    ush_status status = ush_desktop_prepare(NULL);
+    return (status == USH_OK || status == USH_ERR_BUSY) && SDL_InitSubSystem(SDL_INIT_VIDEO);
+}
+
 uint64_t ush_host_now_ns(void);
 void ush_host_add_ns_to_timespec(struct timespec *ts, uint64_t delta_ns);
 umber_text_optics ush_host_resolve_text_optics(umber_text_optics optics);

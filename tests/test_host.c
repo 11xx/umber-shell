@@ -443,6 +443,71 @@ static void test_render_thread_and_occlusion(const ush_font_set *fonts) {
     ush_host_close(vh);
 }
 
+static void test_desktop_prepare(void) {
+    const ush_desktop_app app = {
+        .name = "Desktop fixture",
+        .id = "org.example.Fixture",
+        .version = "1.2",
+        .type = "mediaplayer",
+    };
+    assert(SDL_UnsetEnvironmentVariable(SDL_GetEnvironment(), SDL_HINT_VIDEO_ALLOW_SCREENSAVER));
+    assert(SDL_UnsetEnvironmentVariable(SDL_GetEnvironment(), SDL_HINT_APP_NAME));
+    assert(SDL_UnsetEnvironmentVariable(SDL_GetEnvironment(), SDL_HINT_APP_ID));
+    assert(ush_desktop_prepare(&(ush_desktop_app){0}) == USH_ERR_INVALID_ARG);
+    assert(SDL_SetHintWithPriority(SDL_HINT_VIDEO_DRIVER, "dummy", SDL_HINT_OVERRIDE));
+    assert(ush_desktop_prepare(&app) == USH_OK);
+    assert(SDL_WasInit(SDL_INIT_VIDEO) == 0U);
+    assert(SDL_GetHintBoolean(SDL_HINT_VIDEO_ALLOW_SCREENSAVER, false));
+    assert(strcmp(SDL_GetAppMetadataProperty(SDL_PROP_APP_METADATA_NAME_STRING), app.name) == 0);
+    assert(strcmp(SDL_GetAppMetadataProperty(SDL_PROP_APP_METADATA_VERSION_STRING), app.version) == 0);
+    assert(strcmp(SDL_GetAppMetadataProperty(SDL_PROP_APP_METADATA_TYPE_STRING), app.type) == 0);
+    assert(SDL_Init(SDL_INIT_VIDEO));
+    assert(SDL_ScreenSaverEnabled());
+    assert(!ush_desktop_show_raise(NULL));
+    assert(ush_desktop_prepare(&(ush_desktop_app){.name = "Late", .id = "org.example.Late"}) == USH_ERR_BUSY);
+    assert(strcmp(SDL_GetAppMetadataProperty(SDL_PROP_APP_METADATA_IDENTIFIER_STRING), app.id) == 0);
+    SDL_QuitSubSystem(SDL_INIT_VIDEO);
+
+    assert(SDL_ResetHint(SDL_HINT_VIDEO_ALLOW_SCREENSAVER));
+    ush_studio_window_config studio = ush_studio_window_config_default();
+    studio.width = 80;
+    studio.height = 60;
+    ush_studio_window *pop = NULL;
+    assert(ush_studio_window_open(&studio, &pop) == USH_OK);
+    assert(SDL_ScreenSaverEnabled() && SDL_GetHintBoolean(SDL_HINT_VIDEO_ALLOW_SCREENSAVER, false));
+    ush_studio_window_close(pop);
+    assert(SDL_WasInit(SDL_INIT_VIDEO) == 0U);
+    assert(SDL_ResetHint(SDL_HINT_VIDEO_ALLOW_SCREENSAVER));
+
+    ush_host_config cfg = ush_host_config_default();
+    cfg.backend = USH_BACKEND_CPU;
+    cfg.width = 80;
+    cfg.height = 60;
+    ush_host *h = NULL;
+    assert(ush_host_open(&cfg, &h) == USH_OK);
+    assert(SDL_ScreenSaverEnabled() && SDL_GetHintBoolean(SDL_HINT_VIDEO_ALLOW_SCREENSAVER, false));
+    assert(strcmp(SDL_GetAppMetadataProperty(SDL_PROP_APP_METADATA_IDENTIFIER_STRING), app.id) == 0);
+    SDL_Window *window = ush_host_window(h);
+    assert(SDL_HideWindow(window));
+    assert(ush_desktop_show_raise(window));
+    assert((SDL_GetWindowFlags(window) & SDL_WINDOW_HIDDEN) == 0U);
+    ush_host_close(h);
+
+    assert(SDL_ResetHint(SDL_HINT_VIDEO_ALLOW_SCREENSAVER));
+    assert(SDL_SetEnvironmentVariable(SDL_GetEnvironment(), SDL_HINT_VIDEO_ALLOW_SCREENSAVER, "0", true));
+    assert(ush_desktop_prepare(NULL) == USH_OK);
+    assert(!SDL_GetHintBoolean(SDL_HINT_VIDEO_ALLOW_SCREENSAVER, true));
+    assert(SDL_InitSubSystem(SDL_INIT_VIDEO));
+    assert(!SDL_ScreenSaverEnabled());
+    assert(SDL_UnsetEnvironmentVariable(SDL_GetEnvironment(), SDL_HINT_VIDEO_ALLOW_SCREENSAVER));
+    assert(ush_host_open(&cfg, &h) == USH_OK);
+    assert(!SDL_ScreenSaverEnabled() && SDL_GetHint(SDL_HINT_VIDEO_ALLOW_SCREENSAVER) == NULL);
+    assert(strcmp(SDL_GetAppMetadataProperty(SDL_PROP_APP_METADATA_NAME_STRING), app.name) == 0);
+    ush_host_close(h);
+    assert(SDL_WasInit(SDL_INIT_VIDEO) != 0U);
+    SDL_Quit();
+}
+
 static void test_windowed_hidden_focus_guard(void) {
     assert(SDL_SetHintWithPriority(SDL_HINT_VIDEO_DRIVER, "dummy", SDL_HINT_OVERRIDE));
     ush_host_config cfg = ush_host_config_default();
@@ -1960,6 +2025,7 @@ int main(void) {
         }
     }
 
+    test_desktop_prepare();
     test_snap_font_px();
     test_text_scale_and_isotropic_viewport();
 

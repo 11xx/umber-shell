@@ -696,7 +696,7 @@ ush_status ush_host_open_v2(const ush_host_config *cfg, ush_host **out) {
     init_host_fields(h, cfg);
 
     if (!cfg->offscreen) {
-        if (!SDL_InitSubSystem(SDL_INIT_VIDEO)) {
+        if (!ush_host_acquire_video()) {
             ush_host_close(h);
             return USH_ERR_UNAVAILABLE;
         }

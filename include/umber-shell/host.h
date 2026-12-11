@@ -36,6 +36,19 @@ typedef struct ush_host ush_host;
 typedef struct ush_see_through ush_see_through;
 typedef struct ush_studio_window ush_studio_window;
 
+typedef struct ush_desktop_app {
+    const char *name;
+    const char *id;
+    const char *version; /* Nullable. */
+    const char *type; /* Nullable, SDL defaults to application. */
+} ush_desktop_app;
+
+/* Process owner calls once before video on the main thread. NULL applies only the display sleep default.
+ * Existing idle hints take precedence. Returns USH_ERR_BUSY without changes when video is already active. */
+ush_status ush_desktop_prepare(const ush_desktop_app *app);
+/* Requests visibility, restoration from minimized and activation. The compositor decides focus. */
+bool ush_desktop_show_raise(SDL_Window *window);
+
 typedef enum ush_backend_kind {
     USH_BACKEND_AUTO = 0,
     USH_BACKEND_VULKAN,

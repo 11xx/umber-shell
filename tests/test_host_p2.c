@@ -16,6 +16,8 @@ struct ush_see_through {
 static struct {
     bool active;
     bool alpha;
+    SDL_Window *minimized;
+    SDL_Window *raised;
     SDL_WindowFlags flags[4];
     unsigned windows;
     unsigned closes;
@@ -28,6 +30,10 @@ static struct {
     atomic_bool entered;
 } probe;
 
+SDL_WindowFlags __real_SDL_GetWindowFlags(SDL_Window *window);
+SDL_WindowFlags __wrap_SDL_GetWindowFlags(SDL_Window *window);
+bool __wrap_SDL_RestoreWindow(SDL_Window *window);
+bool __wrap_SDL_RaiseWindow(SDL_Window *window);
 SDL_Window *__real_SDL_CreateWindow(const char *title, int w, int h, SDL_WindowFlags flags);
 SDL_Window *__wrap_SDL_CreateWindow(const char *title, int w, int h, SDL_WindowFlags flags);
 ush_status __wrap_ush_see_through_open(bool enabled, ush_see_through **out);
@@ -46,6 +52,22 @@ int __real_umber_prepare(umber *core, const umber_frame *frame);
 int __wrap_umber_prepare(umber *core, const umber_frame *frame);
 int __real_umber_draw(umber *core, umber_target *target, const umber_frame *frame, umber_record *record);
 int __wrap_umber_draw(umber *core, umber_target *target, const umber_frame *frame, umber_record *record);
+
+SDL_WindowFlags __wrap_SDL_GetWindowFlags(SDL_Window *window) {
+    return __real_SDL_GetWindowFlags(window) | (window == probe.minimized ? SDL_WINDOW_MINIMIZED : 0U);
+}
+
+bool __wrap_SDL_RestoreWindow(SDL_Window *window) {
+    assert(window == probe.minimized && (SDL_GetWindowFlags(window) & SDL_WINDOW_HIDDEN) == 0U);
+    probe.minimized = NULL;
+    return true;
+}
+
+bool __wrap_SDL_RaiseWindow(SDL_Window *window) {
+    assert(probe.minimized == NULL && (SDL_GetWindowFlags(window) & SDL_WINDOW_HIDDEN) == 0U);
+    probe.raised = window;
+    return true;
+}
 
 SDL_Window *__wrap_SDL_CreateWindow(const char *title, int w, int h, SDL_WindowFlags flags) {
     if (probe.active) {
@@ -131,6 +153,9 @@ static void test_parent_identifier(void) {
     assert(SDL_InitSubSystem(SDL_INIT_VIDEO));
     SDL_Window *window = SDL_CreateWindow("parent", 32, 32, SDL_WINDOW_HIDDEN);
     assert(window != NULL);
+    probe.minimized = window;
+    assert(ush_desktop_show_raise(window) && probe.raised == window);
+    probe.raised = NULL;
     SDL_PropertiesID props = SDL_GetWindowProperties(window);
     assert(!ush_host_format_portal_parent(window, parent, sizeof parent));
     assert(SDL_SetNumberProperty(props, SDL_PROP_WINDOW_X11_WINDOW_NUMBER, 0xffab));

@@ -428,7 +428,7 @@ ush_status ush_studio_window_open(const ush_studio_window_config *cfg, ush_studi
     win->metrics.density = 1.0f;
 
     if (!cfg->offscreen) {
-        if (!SDL_InitSubSystem(SDL_INIT_VIDEO)) {
+        if (!ush_host_acquire_video()) {
             ush_studio_window_close(win);
             return USH_ERR_UNAVAILABLE;
         }

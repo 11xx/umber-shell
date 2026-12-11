@@ -162,6 +162,7 @@ struct ush_render_thread {
     rt_item *stream_tail;
     rt_capture_req *caps_head;
     ush_sdl_teardown *abandoned_sdl_td;
+    ush_sdl_teardown *retired_sdl_head;
 
     ush_host_wake_fn wake_fn;
     void *wake_user_data;
@@ -782,8 +783,12 @@ static void worker_run_close_ext_vk_locked(ush_render_thread *rt, rt_item *it) {
     }
     if (td_to_schedule != NULL) {
         pthread_mutex_unlock(&rt->mu);
-        ush_host_schedule_sdl_teardown(td_to_schedule);
+        bool scheduled = ush_host_schedule_sdl_teardown(td_to_schedule);
         pthread_mutex_lock(&rt->mu);
+        if (!scheduled) {
+            td_to_schedule->next = rt->retired_sdl_head;
+            rt->retired_sdl_head = td_to_schedule;
+        }
     }
     rt->inflight = false;
     if (rt_is_idle_locked(rt)) {
@@ -1197,11 +1202,14 @@ static void *worker_main(void *arg) {
     bool was_abandoned = rt->abandoned;
     ush_host *abandoned_host = NULL;
     ush_sdl_teardown *host_sdl = NULL;
+    ush_sdl_teardown *abandoned_retired_sdl = NULL;
     if (was_abandoned) {
         abandoned_host = rt->host;
         rt->host = NULL;
         host_sdl = rt->abandoned_sdl_td;
         rt->abandoned_sdl_td = NULL;
+        abandoned_retired_sdl = rt->retired_sdl_head;
+        rt->retired_sdl_head = NULL;
     }
     pthread_mutex_unlock(&rt->mu);
 
@@ -1209,7 +1217,17 @@ static void *worker_main(void *arg) {
         ush_host_destroyed_fn dfn = NULL;
         void *dud = NULL;
         ush_host_destroy_abandoned(abandoned_host, &dfn, &dud);
-        ush_host_schedule_sdl_teardown(host_sdl);
+        if (host_sdl != NULL && !ush_host_schedule_sdl_teardown(host_sdl)) {
+            free(host_sdl);
+        }
+        while (abandoned_retired_sdl != NULL) {
+            ush_sdl_teardown *next = abandoned_retired_sdl->next;
+            abandoned_retired_sdl->next = NULL;
+            if (!ush_host_schedule_sdl_teardown(abandoned_retired_sdl)) {
+                free(abandoned_retired_sdl);
+            }
+            abandoned_retired_sdl = next;
+        }
         if (dfn != NULL) {
             dfn(dud);
         }
@@ -1318,6 +1336,8 @@ bool ush_rt_close(ush_render_thread *rt, uint64_t timeout_ns, ush_sdl_teardown *
         }
     }
     bool exited = rt->worker_exited;
+    ush_sdl_teardown *retired_sdl = rt->retired_sdl_head;
+    rt->retired_sdl_head = NULL;
     if (!exited) {
         /* Transfer host and render-thread ownership to the live detached worker to avoid UAF. */
         rt->abandoned = true;
@@ -1327,6 +1347,12 @@ bool ush_rt_close(ush_render_thread *rt, uint64_t timeout_ns, ush_sdl_teardown *
         (void)pthread_detach(th);
         uint32_t rem = --rt->refs;
         pthread_mutex_unlock(&rt->mu);
+        while (retired_sdl != NULL) {
+            ush_sdl_teardown *next = retired_sdl->next;
+            retired_sdl->next = NULL;
+            ush_host_exec_sdl_teardown(retired_sdl);
+            retired_sdl = next;
+        }
         if (rem == 0U) {
             destroy_rt_sync_and_free(rt);
         }
@@ -1336,9 +1362,34 @@ bool ush_rt_close(ush_render_thread *rt, uint64_t timeout_ns, ush_sdl_teardown *
 
     (void)pthread_join(rt->thread, NULL);
     rt->thread_started = false;
+    while (retired_sdl != NULL) {
+        ush_sdl_teardown *next = retired_sdl->next;
+        retired_sdl->next = NULL;
+        ush_host_exec_sdl_teardown(retired_sdl);
+        retired_sdl = next;
+    }
+    ush_sdl_teardown *tail_retired = rt->retired_sdl_head;
+    rt->retired_sdl_head = NULL;
+    while (tail_retired != NULL) {
+        ush_sdl_teardown *next = tail_retired->next;
+        tail_retired->next = NULL;
+        ush_host_exec_sdl_teardown(tail_retired);
+        tail_retired = next;
+    }
     ush_host_drain_pending_sdl_teardowns();
     rt_release_unlocked(rt);
     return true;
+}
+
+ush_sdl_teardown *ush_rt_take_retired_sdl(ush_render_thread *rt) {
+    if (rt == NULL) {
+        return NULL;
+    }
+    pthread_mutex_lock(&rt->mu);
+    ush_sdl_teardown *list = rt->retired_sdl_head;
+    rt->retired_sdl_head = NULL;
+    pthread_mutex_unlock(&rt->mu);
+    return list;
 }
 
 ush_status ush_rt_submit_frame(ush_render_thread *rt, const umber_frame *frame, int pixel_w, int pixel_h,

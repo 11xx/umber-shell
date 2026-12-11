@@ -224,8 +224,8 @@ static void close_vulkan_objects(ush_host *h) {
         umber_forget_record(h->vk_core, &h->draw_records[1]);
         umber_forget_record(h->vk_core, &h->capture_record);
     }
-    h->sync_untracked_valid[0] = false;
-    h->sync_untracked_valid[1] = false;
+    memset(h->sync_vk_submits, 0, sizeof h->sync_vk_submits);
+    h->sync_vk_submit_head = 0U;
     h->draw_record_idx = -1;
     if (h->vk_target != NULL) {
         umber_target_close(h->vk_target);
@@ -689,22 +689,20 @@ static bool retain_pending_sdl_teardown(ush_sdl_teardown *td) {
     return true;
 }
 
-void ush_host_schedule_sdl_teardown(ush_sdl_teardown *td) {
+bool ush_host_schedule_sdl_teardown(ush_sdl_teardown *td) {
     if (td == NULL) {
-        return;
+        return true;
     }
     if (SDL_IsMainThread()) {
         ush_host_exec_sdl_teardown(td);
         ush_host_drain_pending_sdl_teardowns();
-        return;
+        return true;
     }
     if (!retain_pending_sdl_teardown(td)) {
-        if (!SDL_RunOnMainThread(sdl_teardown_main_cb, td, false)) {
-            free(td);
-        }
-        return;
+        return SDL_RunOnMainThread(sdl_teardown_main_cb, td, false);
     }
     (void)SDL_RunOnMainThread(sdl_teardown_drain_cb, NULL, false);
+    return true;
 }
 
 void ush_host_close_backend_on_worker(ush_host *h) {
@@ -775,6 +773,8 @@ void ush_host_destroy_abandoned(ush_host *h, ush_host_destroyed_fn *out_fn, void
     destroy_host_resources(h, false, out_fn, out_ud);
 }
 
+static void drain_retired_sdl_owner(ush_host *h);
+
 void ush_host_close(ush_host *h) {
     if (h == NULL) {
         return;
@@ -782,7 +782,7 @@ void ush_host_close(ush_host *h) {
     if (h->rt != NULL && ush_rt_is_worker_thread(h->rt)) {
         return;
     }
-    ush_host_drain_pending_sdl_teardowns();
+    drain_retired_sdl_owner(h);
     ush_sdl_teardown local_sdl = {0};
     bool detached_non_wsi_sdl = false;
     if (h->rt != NULL) {
@@ -1120,6 +1120,15 @@ static void reconcile_live_visibility(ush_host *h) {
 static void drain_retired_sdl_owner(ush_host *h) {
     if (h != NULL && is_owner_thread(h)) {
         ush_host_drain_pending_sdl_teardowns();
+        if (h->rt != NULL) {
+            ush_sdl_teardown *list = ush_rt_take_retired_sdl(h->rt);
+            while (list != NULL) {
+                ush_sdl_teardown *next = list->next;
+                list->next = NULL;
+                ush_host_exec_sdl_teardown(list);
+                list = next;
+            }
+        }
     }
 }
 
@@ -1173,7 +1182,15 @@ static void observe_redraw_window_event(ush_host *h, const SDL_Event *ev, bool *
     if (committed) {
         (void)publish_geometry_if_changed(h, &prev, scale_event || reset_was_pending);
     }
-    set_host_drawable(h, !ush_host_window_is_hidden(h->window));
+    if (h->window != NULL) {
+        set_host_drawable(h, !ush_host_window_is_hidden(h->window));
+    } else if (ev->type == SDL_EVENT_WINDOW_SHOWN || ev->type == SDL_EVENT_WINDOW_RESTORED ||
+               ev->type == SDL_EVENT_WINDOW_EXPOSED) {
+        h->offscreen_hidden = false;
+        set_host_drawable(h, true);
+    } else if (ev->type == SDL_EVENT_WINDOW_FOCUS_GAINED && !h->offscreen_hidden) {
+        set_host_drawable(h, true);
+    }
     if (h->drawable && out_needs_redraw != NULL) {
         *out_needs_redraw = true;
     }
@@ -1201,8 +1218,13 @@ bool ush_host_observe_window_event(ush_host *h, const SDL_Event *ev, bool *out_n
 
     switch (ev->type) {
     case SDL_EVENT_WINDOW_OCCLUDED:
+        set_host_drawable(h, false);
+        h->cancel_interaction_pending = true;
+        return true;
+
     case SDL_EVENT_WINDOW_HIDDEN:
     case SDL_EVENT_WINDOW_MINIMIZED:
+        h->offscreen_hidden = true;
         set_host_drawable(h, false);
         h->cancel_interaction_pending = true;
         return true;
@@ -1799,9 +1821,6 @@ static void handle_wsi_draw_result(ush_host *h, umber_record *rec, int rec_idx, 
     } else if (tracking) {
         (void)ush_host_enqueue_pending_record(h, rec, rec->lenses, h->policy_epoch, cur_gen);
         h->draw_record_idx = rec_idx;
-    } else if (h->rt == NULL) {
-        h->sync_untracked_valid[rec_idx] = true;
-        h->draw_record_idx = rec_idx;
     } else {
         umber_forget_record(h->vk_core, rec);
     }
@@ -1889,10 +1908,6 @@ static void draw_vulkan_exec(ush_host *h, const umber_frame *frame, uint64_t exp
 
     int rec_idx = h->draw_record_idx == 0 ? 1 : 0;
     umber_record *rec = &h->draw_records[rec_idx];
-    if (h->sync_untracked_valid[rec_idx]) {
-        umber_forget_record(h->vk_core, rec);
-        h->sync_untracked_valid[rec_idx] = false;
-    }
     memset(rec, 0, sizeof *rec);
     if (!h->wsi_direct && !h->offscreen) {
         umber_target_capture(h->vk_target);
@@ -1911,6 +1926,9 @@ static void draw_vulkan_exec(ush_host *h, const umber_frame *frame, uint64_t exp
         umber_forget_record(h->vk_core, rec);
         out->wall_ns = ush_host_now_ns() - t0;
         return;
+    }
+    if (h->rt == NULL) {
+        ush_host_note_sync_vulkan_submit(h, rec->frame, rec->core_id);
     }
     if ((rec->flags & UMBER_RECORD_STALE) != 0U) {
         umber_forget_record(h->vk_core, rec);
@@ -2165,6 +2183,15 @@ void ush_host_apply_optics_exec(ush_host *h, umber_text_optics optics) {
     }
 }
 
+void ush_host_note_sync_vulkan_submit(ush_host *h, uint64_t frame, uint64_t core_id) {
+    if (h == NULL || h->rt != NULL || !h->vulkan_active || h->vk_core == NULL || frame == 0U || core_id == 0U) {
+        return;
+    }
+    h->sync_vk_submits[h->sync_vk_submit_head].frame = frame;
+    h->sync_vk_submits[h->sync_vk_submit_head].core_id = core_id;
+    h->sync_vk_submit_head = (h->sync_vk_submit_head + 1U) % (uint32_t)USH_SYNC_SETTLE_RING;
+}
+
 static void settle_sync_vulkan_for_image_retire(ush_host *h) {
     if (h == NULL || h->rt != NULL || !h->vulkan_active || h->vk_core == NULL) {
         return;
@@ -2179,16 +2206,22 @@ static void settle_sync_vulkan_for_image_retire(ush_host *h) {
         }
         pop_pending_record(h, true);
     }
-    for (int i = 0; i < 2; i++) {
-        if (h->sync_untracked_valid[i]) {
-            (void)umber_finish(h->vk_core, &h->draw_records[i]);
-            umber_forget_record(h->vk_core, &h->draw_records[i]);
-            h->sync_untracked_valid[i] = false;
-        }
-    }
     umber_forget_record(h->vk_core, &h->draw_records[0]);
     umber_forget_record(h->vk_core, &h->draw_records[1]);
     (void)umber_finish(h->vk_core, NULL);
+    for (uint32_t i = 0U; i < (uint32_t)USH_SYNC_SETTLE_RING; i++) {
+        uint64_t frame = h->sync_vk_submits[i].frame;
+        uint64_t core_id = h->sync_vk_submits[i].core_id;
+        h->sync_vk_submits[i].frame = 0U;
+        h->sync_vk_submits[i].core_id = 0U;
+        if (frame != 0U && core_id != 0U) {
+            memset(&h->draw_records[0], 0, sizeof h->draw_records[0]);
+            h->draw_records[0].frame = frame;
+            h->draw_records[0].core_id = core_id;
+            (void)umber_finish(h->vk_core, &h->draw_records[0]);
+            umber_forget_record(h->vk_core, &h->draw_records[0]);
+        }
+    }
 }
 
 ush_status ush_host_set_image(ush_host *h, uint32_t slot, int w, int h_px, const uint8_t *rgba) {

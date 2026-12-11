@@ -12,6 +12,7 @@ enum {
     USH_HOST_DEFAULT_HEIGHT = 800,
     USH_HOST_FRAMES_IN_FLIGHT = 2,
     USH_HOST_PENDING_RECORDS = 4,
+    USH_SYNC_SETTLE_RING = 8,
     USH_HOST_RETRY_BACKOFF_NS = 4000000,
     USH_HOST_SKIP_RETRY_LIMIT = 3,
     USH_HOST_ERROR_SIZE = 256,
@@ -63,6 +64,11 @@ typedef struct ush_pending_record {
     uint64_t device_generation;
     bool valid;
 } ush_pending_record;
+
+typedef struct ush_sync_vk_submit {
+    uint64_t frame;
+    uint64_t core_id;
+} ush_sync_vk_submit;
 
 typedef struct ush_sdl_teardown {
     struct ush_sdl_teardown *next;
@@ -127,6 +133,7 @@ struct ush_host {
     _Atomic uint32_t wake_flags;
     _Atomic uint64_t image_retire_seq;
     bool drawable;
+    bool offscreen_hidden;
     bool focused;
     bool cancel_interaction_pending;
     double refresh_hz;
@@ -165,7 +172,8 @@ struct ush_host {
     int pending_head;
     int pending_count;
     umber_record draw_records[2];
-    bool sync_untracked_valid[2];
+    ush_sync_vk_submit sync_vk_submits[USH_SYNC_SETTLE_RING];
+    uint32_t sync_vk_submit_head;
     int draw_record_idx;
     umber_record capture_record;
     uint64_t device_generation;
@@ -221,8 +229,9 @@ void ush_host_populate_resize_error(ush_host *h, ush_draw_outcome *out);
 void ush_host_record_stats_outcome(ush_host_stats *stats, const ush_draw_outcome *out);
 void ush_host_close_backend_on_worker(ush_host *h);
 void ush_host_destroy_abandoned(ush_host *h, ush_host_destroyed_fn *out_fn, void **out_ud);
+void ush_host_note_sync_vulkan_submit(ush_host *h, uint64_t frame, uint64_t core_id);
 void ush_host_exec_sdl_teardown(ush_sdl_teardown *td);
-void ush_host_schedule_sdl_teardown(ush_sdl_teardown *td);
+bool ush_host_schedule_sdl_teardown(ush_sdl_teardown *td);
 void ush_host_drain_pending_sdl_teardowns(void);
 
 void ush_host_set_present_wait_hook(ush_host *h, ush_present_wait_fn fn, void *user_data, uint64_t timeout_ns);
@@ -252,6 +261,7 @@ void ush_rt_free_prepared_external_vk_close(ush_rt_ext_vk_handle *prep);
 bool ush_rt_close_external_vk_bounded(ush_render_thread *rt, ush_rt_ext_vk_handle *prep, umber_target *target,
                                       umber *owned_core, SDL_Window *window, bool sdl_vulkan_loaded,
                                       bool sdl_video_inited, uint64_t timeout_ns, bool *out_sdl_handed_off);
+ush_sdl_teardown *ush_rt_take_retired_sdl(ush_render_thread *rt);
 void ush_rt_on_geometry_change(ush_render_thread *rt, int pixel_w, int pixel_h, uint64_t geometry_gen);
 void ush_rt_note_stale_drop(ush_render_thread *rt, uint64_t geometry_gen);
 void ush_rt_note_ui_present(ush_render_thread *rt, bool succeeded);

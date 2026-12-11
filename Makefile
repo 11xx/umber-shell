@@ -181,7 +181,8 @@ P1_WRAP_FLAGS := -Wl,--wrap=umber_draw -Wl,--wrap=umber_target_resize \
 	-Wl,--wrap=umber_vulkan_window_presented -Wl,--wrap=umber_vulkan_window_busy \
 	-Wl,--wrap=umber_cpu_draw -Wl,--wrap=umber_cpu_set_image \
 	-Wl,--wrap=umber_cpu_drop_image -Wl,--wrap=umber_image \
-	-Wl,--wrap=umber_image_drop
+	-Wl,--wrap=umber_image_drop -Wl,--wrap=SDL_RunOnMainThread \
+	-Wl,--wrap=ush_host_schedule_sdl_teardown
 P1_OOM_WRAP_FLAGS := -DUSH_TEST_WRAP_ALLOC=1 -Wl,--wrap=malloc -Wl,--wrap=calloc -Wl,--wrap=realloc
 
 test: $(ARCHIVES) | $(BUILD_DIR)

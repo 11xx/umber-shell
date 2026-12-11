@@ -121,6 +121,39 @@ static void record_trace(int op, uint32_t arg) {
     pthread_mutex_unlock(&log->mu);
 }
 
+static _Atomic bool g_fail_run_on_main = false;
+static _Atomic bool g_fail_sdl_teardown_publish = false;
+static _Atomic uint32_t g_sdl_teardown_fail_hits = 0U;
+
+bool __real_SDL_RunOnMainThread(SDL_MainThreadCallback callback, void *userdata, bool wait_complete);
+bool __wrap_SDL_RunOnMainThread(SDL_MainThreadCallback callback, void *userdata, bool wait_complete);
+bool __real_ush_host_schedule_sdl_teardown(ush_sdl_teardown *td);
+bool __wrap_ush_host_schedule_sdl_teardown(ush_sdl_teardown *td);
+
+bool __wrap_SDL_RunOnMainThread(SDL_MainThreadCallback callback, void *userdata, bool wait_complete) {
+    if (atomic_load_explicit(&g_fail_run_on_main, memory_order_acquire)) {
+        return false;
+    }
+    return __real_SDL_RunOnMainThread(callback, userdata, wait_complete);
+}
+
+bool __wrap_ush_host_schedule_sdl_teardown(ush_sdl_teardown *td) {
+    if (atomic_load_explicit(&g_fail_sdl_teardown_publish, memory_order_acquire)) {
+        atomic_fetch_add_explicit(&g_sdl_teardown_fail_hits, 1U, memory_order_acq_rel);
+#ifdef USH_TEST_WRAP_ALLOC
+        bool prev = tls_fail_alloc;
+        tls_fail_alloc = true;
+        bool ok = __real_ush_host_schedule_sdl_teardown(td);
+        tls_fail_alloc = prev;
+        return ok;
+#else
+        (void)td;
+        return false;
+#endif
+    }
+    return __real_ush_host_schedule_sdl_teardown(td);
+}
+
 int __real_umber_draw(umber *g, umber_target *target, const umber_frame *frame, umber_record *record);
 int __wrap_umber_draw(umber *g, umber_target *target, const umber_frame *frame, umber_record *record);
 int __real_umber_target_resize(umber_target *target, int width, int height);
@@ -681,6 +714,50 @@ static void test_p1_focus_display_and_refresh_hz(void) {
     atomic_store_explicit(&g_override_metrics, false, memory_order_release);
     atomic_store_explicit(&g_override_display, false, memory_order_release);
     ush_host_close(h);
+
+    /* Offscreen main host stays non-drawable across DISPLAY_CHANGED and FOCUS_GAINED while hidden. */
+    for (int threaded = 0; threaded < 2; threaded++) {
+        ush_host_config ocfg = ush_host_config_default();
+        ocfg.width = 32;
+        ocfg.height = 24;
+        ocfg.backend = USH_BACKEND_CPU;
+        ocfg.offscreen = true;
+        ocfg.use_render_thread = (threaded == 1);
+        ush_host *oh = NULL;
+        assert(ush_host_open(&ocfg, &oh) == USH_OK);
+
+        SDL_Event hide_ev = {.window = {.type = SDL_EVENT_WINDOW_HIDDEN, .windowID = 0U}};
+        assert(ush_host_observe_window_event(oh, &hide_ev, &redraw));
+        assert(!redraw);
+        assert(!ush_host_begin_frame(oh, NULL));
+
+        SDL_Event odisp = {.window = {.type = SDL_EVENT_WINDOW_DISPLAY_CHANGED, .windowID = 0U}};
+        assert(ush_host_observe_window_event(oh, &odisp, &redraw));
+        assert(!redraw);
+        assert(!ush_host_begin_frame(oh, NULL));
+
+        SDL_Event ofocus = {.window = {.type = SDL_EVENT_WINDOW_FOCUS_GAINED, .windowID = 0U}};
+        assert(ush_host_observe_window_event(oh, &ofocus, &redraw));
+        assert(!redraw);
+        assert(!ush_host_begin_frame(oh, NULL));
+
+        umber_frame hidden_f = {.clear = ush_rgba_pack(12U, 34U, 56U, 255U)};
+        assert(ush_host_submit_frame(oh, &hidden_f) == USH_OK);
+        assert(ush_host_wait_idle(oh) == USH_OK);
+        ush_host_stats ost = {0};
+        ush_host_stats_get(oh, &ost);
+        assert(ost.presented_frames == 0U);
+
+        SDL_Event oshow = {.window = {.type = SDL_EVENT_WINDOW_SHOWN, .windowID = 0U}};
+        assert(ush_host_observe_window_event(oh, &oshow, &redraw));
+        assert(redraw);
+        assert(ush_host_begin_frame(oh, NULL));
+        assert(ush_host_submit_frame(oh, &hidden_f) == USH_OK);
+        assert(ush_host_wait_idle(oh) == USH_OK);
+        ush_host_stats_get(oh, &ost);
+        assert(ost.presented_frames == 1U);
+        ush_host_close(oh);
+    }
     printf("OK: P1 #7b focus-loss cancellation, display change, and sub-60 Hz refresh rates passed\n");
 }
 
@@ -875,14 +952,19 @@ static void test_p1_distinct_wake_flags(void) {
     vk_cfg.height = 64;
     vk_cfg.backend = USH_BACKEND_VULKAN;
     vk_cfg.offscreen = true;
-    bool vk_tested = false;
+    bool sync_vk_tested = false;
+    bool threaded_vk_tested = false;
     for (int mode = 0; mode < 2; mode++) {
         vk_cfg.use_render_thread = (mode == 1);
         ush_host *vh = NULL;
         if (ush_host_open(&vk_cfg, &vh) != USH_OK) {
-            break;
+            continue;
         }
-        vk_tested = true;
+        if (mode == 0) {
+            sync_vk_tested = true;
+        } else {
+            threaded_vk_tested = true;
+        }
         p1_wake_probe vprobe = {0};
         ush_host_set_typed_wake_callback(vh, on_p1_typed_wake, &vprobe);
         atomic_store_explicit(&g_fail_vk_set_image, true, memory_order_release);
@@ -903,8 +985,12 @@ static void test_p1_distinct_wake_flags(void) {
         ush_host_set_typed_wake_callback(vh, NULL, NULL);
         ush_host_close(vh);
     }
-    if (vk_tested) {
+    if (sync_vk_tested && threaded_vk_tested) {
         printf("OK: P1 #7c distinct coalesced wake flags, unregister revalidation, and Vulkan parity passed\n");
+    } else if (sync_vk_tested || threaded_vk_tested) {
+        printf("OK: P1 #7c distinct coalesced wake flags and unregister revalidation passed\n");
+        printf("SKIP: P1 #7c Vulkan fatal upload wake parity (%s Vulkan mode unavailable)\n",
+               sync_vk_tested ? "threaded" : "synchronous");
     } else {
         printf("OK: P1 #7c distinct coalesced wake flags and unregister revalidation passed\n");
         printf("SKIP: P1 #7c Vulkan fatal upload wake parity (Vulkan unavailable)\n");
@@ -1296,6 +1382,8 @@ static void test_p1_retirement_stream_position_and_terminal_discard(void) {
     ush_host_stats_get(h, &st);
     assert(st.retired_image_ops == 516U);
     ush_host_close(h);
+    pthread_cond_destroy(&ctx.cv);
+    pthread_mutex_destroy(&ctx.mu);
 
     /* 2. Terminal worker failure settles already-accepted image upload and drop with RETIREMENT wake. */
     assert(ush_host_open(&cfg, &h) == USH_OK);
@@ -1402,6 +1490,54 @@ static void test_p1_sync_vulkan_zero_alloc_drop_and_purge(void) {
     assert(umber_has_image(ush_host_vk_core(h), 1U) == 0);
     umber_forget_record(ush_host_vk_core(h), &direct_rec);
     ush_host_close(h);
+
+    /* Repeat with governor enabled -> frame submitted -> governor disabled -> purge (zero allocs). */
+    cfg.enable_governor = true;
+    assert(ush_host_open(&cfg, &h) == USH_OK);
+    for (uint32_t s = 1U; s <= 80U; s++) {
+        assert(ush_host_set_image(h, s, 1, 1, px) == USH_OK);
+    }
+    assert(ush_host_submit_frame(h, &f) == USH_OK);
+    ush_host_set_governor_enabled(h, false);
+#ifdef USH_TEST_WRAP_ALLOC
+    tls_alloc_calls = 0U;
+    tls_fail_alloc = true;
+#endif
+    ush_host_purge_images(h);
+#ifdef USH_TEST_WRAP_ALLOC
+    tls_fail_alloc = false;
+    assert(tls_alloc_calls == 0U);
+#endif
+    assert(umber_has_image(ush_host_vk_core(h), 1U) == 0);
+    ush_host_close(h);
+
+    /* Repeat with a shared offscreen Vulkan Studio presenting an image before host purge. */
+    cfg.enable_governor = false;
+    assert(ush_host_open(&cfg, &h) == USH_OK);
+    ush_studio_window_config scfg = ush_studio_window_config_default();
+    scfg.width = 64;
+    scfg.height = 64;
+    scfg.host = h;
+    scfg.offscreen = true;
+    ush_studio_window *sw = NULL;
+    assert(ush_studio_window_open(&scfg, &sw) == USH_OK);
+    for (uint32_t s = 1U; s <= 80U; s++) {
+        assert(ush_host_set_image(h, s, 1, 1, px) == USH_OK);
+    }
+    assert(ush_studio_window_present(sw, &f) == USH_OK);
+    assert(ush_studio_window_presented_frames(sw) == 1U);
+#ifdef USH_TEST_WRAP_ALLOC
+    tls_alloc_calls = 0U;
+    tls_fail_alloc = true;
+#endif
+    ush_host_purge_images(h);
+#ifdef USH_TEST_WRAP_ALLOC
+    tls_fail_alloc = false;
+    assert(tls_alloc_calls == 0U);
+#endif
+    assert(umber_has_image(ush_host_vk_core(h), 1U) == 0);
+    ush_studio_window_close(sw);
+    ush_host_close(h);
     printf("OK: P1 #8d synchronous Vulkan zero-allocation drop and purge passed\n");
 }
 
@@ -1447,6 +1583,44 @@ static void test_p1_idle_wait_drains_studio_sdl_teardown(void) {
     SDL_Event ev = {0};
     while (ush_event_wait_coalesced(&ev, 10)) {
     }
+    assert(SDL_GetWindowFromID(pop_id) == NULL);
+
+    /* Dual publication failure (queue OOM + SDL_RunOnMainThread failure) still retains window ownership
+     * on the render thread so begin_frame/close destroys it instead of leaking it. */
+    ext_core = umber_open(NULL, NULL, 0, why, sizeof why);
+    assert(ext_core != NULL);
+    pop = SDL_CreateWindow("p1-handoff-studio-fallback", 64, 64, 0);
+    assert(pop != NULL);
+    pop_id = SDL_GetWindowID(pop);
+    assert(pop_id != 0U && SDL_GetWindowFromID(pop_id) == pop);
+
+    init_gate(&gate);
+    g_draw_gate = &gate;
+    assert(ush_host_submit_frame(h, &f) == USH_OK);
+    wait_gate_entered(&gate);
+
+    prep = ush_rt_prepare_external_vk_close();
+    assert(prep != NULL);
+    handed_off = false;
+    assert(ush_rt_close_external_vk_bounded(h->rt, prep, NULL, ext_core, pop, false, false, UINT64_C(1), &handed_off));
+    assert(handed_off);
+
+    atomic_store_explicit(&g_sdl_teardown_fail_hits, 0U, memory_order_release);
+    atomic_store_explicit(&g_fail_run_on_main, true, memory_order_release);
+    atomic_store_explicit(&g_fail_sdl_teardown_publish, true, memory_order_release);
+    release_gate(&gate);
+    assert(ush_host_wait_idle_timeout(h, UINT64_C(5000000000)) == USH_OK);
+    atomic_store_explicit(&g_fail_sdl_teardown_publish, false, memory_order_release);
+    atomic_store_explicit(&g_fail_run_on_main, false, memory_order_release);
+    g_draw_gate = NULL;
+    destroy_gate(&gate);
+    assert(atomic_load_explicit(&g_sdl_teardown_fail_hits, memory_order_acquire) >= 1U);
+
+    /* Event wait could not see it because global publication failed; begin_frame drains rt fallback. */
+    while (ush_event_wait_coalesced(&ev, 10)) {
+    }
+    assert(SDL_GetWindowFromID(pop_id) == pop);
+    assert(ush_host_begin_frame(h, NULL));
     assert(SDL_GetWindowFromID(pop_id) == NULL);
 
     ush_host_close(h);

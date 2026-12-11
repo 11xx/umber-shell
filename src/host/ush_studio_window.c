@@ -674,6 +674,9 @@ static ush_status present_studio_vulkan(ush_studio_window *win, const umber_fram
         umber_forget_record(win->vk_core, &win->record);
         return USH_ERR_UNAVAILABLE;
     }
+    if (win->host != NULL && win->host->rt == NULL) {
+        ush_host_note_sync_vulkan_submit(win->host, win->record.frame, win->record.core_id);
+    }
     bool flag_busy = (win->record.flags & UMBER_RECORD_BUSY) != 0U;
     bool flag_skip = (win->record.flags & UMBER_RECORD_SKIPPED) != 0U;
     bool flag_ood = (win->record.flags & UMBER_RECORD_OUT_OF_DATE) != 0U;

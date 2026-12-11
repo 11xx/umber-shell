@@ -195,12 +195,14 @@ ush_status ush_host_submit_frame_for_geometry(ush_host *h, const umber_frame *fr
 ush_status ush_host_wait_idle_timeout(ush_host *h, uint64_t timeout_ns);
 /* Bounded convenience wait (5 s default); prefer ush_host_wait_idle_timeout for explicit deadlines. */
 ush_status ush_host_wait_idle(ush_host *h);
-/* Uploads RGBA8 pixels into host-managed slot (1..UMBER_MAX_IMAGES); returns USH_ERR_BUSY when
- * threaded upload caps are full. Direct umber_image() uploads on ush_host_vk_core() are caller-owned. */
+/* Uploads RGBA8 pixels into host-managed slot (1..UMBER_MAX_IMAGES), marking SLOT registered
+ * (even across direct umber_image() overwrites) until dropped/purged; USH_ERR_BUSY if caps full. */
 ush_status ush_host_set_image(ush_host *h, uint32_t slot, int width, int height, const uint8_t *rgba);
-/* Drops SLOT without heap allocation; synchronous Vulkan settles pending frames before dropping. */
+/* Drops SLOT without heap allocation and clears its host-managed registration; synchronous Vulkan
+ * settles pending frames before dropping. */
 void ush_host_drop_image(ush_host *h, uint32_t slot);
-/* Drops all live host-managed slots registered via ush_host_set_image() (not direct core uploads). */
+/* Drops all registered host-managed slots and clears registrations; unregistered direct uploads
+ * made via ush_host_vk_core() are caller-owned and untouched. */
 void ush_host_purge_images(ush_host *h);
 uint64_t ush_host_image_retire_seq(const ush_host *h);
 void ush_host_set_text_optics(ush_host *h, umber_text_optics optics);

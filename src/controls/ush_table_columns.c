@@ -1,6 +1,7 @@
 #include <umber-shell/controls.h>
 
 #include <ctype.h>
+#include <float.h>
 #include <limits.h>
 #include <math.h>
 #include <stdlib.h>
@@ -27,6 +28,11 @@ struct ush_table_columns {
     size_t solved_count;
     size_t solved_cap;
     float last_gap;
+
+    gishur_track_spec *specs;
+    int32_t *widths;
+    bool *shown;
+    size_t scratch_cap;
 };
 
 static char *dup_str(const char *s) {
@@ -96,6 +102,9 @@ void ush_table_columns_close(ush_table_columns *tc) {
     }
     free(tc->cols);
     free(tc->solved);
+    free(tc->specs);
+    free(tc->widths);
+    free(tc->shown);
     free(tc);
 }
 
@@ -245,11 +254,11 @@ static int32_t net_available_width(float available_width, float gap, size_t show
     return (int32_t)floor(net + 0.5);
 }
 
-static void recompute_positions(ush_table_columns *tc) {
+static void position_columns(ush_table_col_layout *layouts, size_t count, float gap) {
     float x = 0.0f;
-    for (size_t i = 0U; i < tc->solved_count; i++) {
-        tc->solved[i].x = x;
-        x += tc->solved[i].width + tc->last_gap;
+    for (size_t i = 0U; i < count; i++) {
+        layouts[i].x = x;
+        x += layouts[i].width + gap;
     }
 }
 
@@ -269,6 +278,32 @@ static ush_status reserve_solved(ush_table_columns *tc, size_t need) {
     return USH_OK;
 }
 
+static ush_status reserve_scratch(ush_table_columns *tc, size_t need) {
+    if (need <= tc->scratch_cap) {
+        return USH_OK;
+    }
+    if (need > SIZE_MAX / sizeof *tc->specs) {
+        return USH_ERR_OVERFLOW;
+    }
+    gishur_track_spec *specs = malloc(need * sizeof *specs);
+    int32_t *widths = malloc(need * sizeof *widths);
+    bool *shown = malloc(need * sizeof *shown);
+    if (specs == NULL || widths == NULL || shown == NULL) {
+        free(specs);
+        free(widths);
+        free(shown);
+        return USH_ERR_NO_MEMORY;
+    }
+    free(tc->specs);
+    free(tc->widths);
+    free(tc->shown);
+    tc->specs = specs;
+    tc->widths = widths;
+    tc->shown = shown;
+    tc->scratch_cap = need;
+    return USH_OK;
+}
+
 ush_status ush_table_columns_solve(ush_table_columns *tc, float available_width, float gap, bool *out_needs_hscroll) {
     if (tc == NULL || !isfinite(available_width) || available_width < 0.0f || !isfinite(gap) || gap < 0.0f) {
         return USH_ERR_INVALID_ARG;
@@ -281,23 +316,17 @@ ush_status ush_table_columns_solve(ush_table_columns *tc, float available_width,
         }
         return USH_OK;
     }
-    if (tc->count > SIZE_MAX / sizeof(gishur_track_spec)) {
-        return USH_ERR_OVERFLOW;
-    }
-
-    ush_status st = reserve_solved(tc, tc->count);
+    ush_status st = reserve_scratch(tc, tc->cap);
     if (st != USH_OK) {
         return st;
     }
-    gishur_track_spec *specs = calloc(tc->count, sizeof *specs);
-    int32_t *widths = calloc(tc->count, sizeof *widths);
-    bool *shown = calloc(tc->count, sizeof *shown);
-    if (specs == NULL || widths == NULL || shown == NULL) {
-        free(specs);
-        free(widths);
-        free(shown);
-        return USH_ERR_NO_MEMORY;
+    st = reserve_solved(tc, tc->cap);
+    if (st != USH_OK) {
+        return st;
     }
+    gishur_track_spec *specs = tc->specs;
+    int32_t *widths = tc->widths;
+    bool *shown = tc->shown;
 
     size_t initial_vis = 0U;
     for (size_t i = 0U; i < tc->count; i++) {
@@ -352,15 +381,12 @@ ush_status ush_table_columns_solve(ush_table_columns *tc, float available_width,
         }
         tc->solved_count = out_n;
         tc->last_gap = gap;
-        recompute_positions(tc);
+        position_columns(tc->solved, tc->solved_count, tc->last_gap);
         if (out_needs_hscroll != NULL) {
             *out_needs_hscroll = needs_hscroll;
         }
     }
 
-    free(specs);
-    free(widths);
-    free(shown);
     return map_gishur_status(gst);
 }
 
@@ -377,15 +403,16 @@ const ush_table_col_layout *ush_table_columns_solved(const ush_table_columns *tc
     return tc->solved;
 }
 
-bool ush_table_columns_hit_grip(const ush_table_columns *tc, float grip_half_px, float mx, size_t *out_vis_pos) {
-    if (tc == NULL || tc->solved_count <= 1U || grip_half_px <= 0.0f || !isfinite(mx)) {
+bool ush_table_columns_hit_grip_layouts(const ush_table_col_layout *layouts, size_t count, float gap,
+                                        float grip_half_px, float mx, size_t *out_vis_pos) {
+    if (layouts == NULL || count <= 1U || grip_half_px <= 0.0f || !isfinite(mx) || !isfinite(gap) || gap < 0.0f) {
         return false;
     }
     bool found = false;
     size_t best = 0U;
     float best_dist = grip_half_px;
-    for (size_t i = 0U; i + 1U < tc->solved_count; i++) {
-        float edge = tc->solved[i].x + tc->solved[i].width + tc->last_gap * 0.5f;
+    for (size_t i = 0U; i + 1U < count; i++) {
+        float edge = layouts[i].x + layouts[i].width + gap * 0.5f;
         float dist = fabsf(mx - edge);
         if (dist <= best_dist) {
             best_dist = dist;
@@ -399,8 +426,13 @@ bool ush_table_columns_hit_grip(const ush_table_columns *tc, float grip_half_px,
     return found;
 }
 
+bool ush_table_columns_hit_grip(const ush_table_columns *tc, float grip_half_px, float mx, size_t *out_vis_pos) {
+    return tc != NULL && ush_table_columns_hit_grip_layouts(tc->solved, tc->solved_count, tc->last_gap, grip_half_px,
+                                                            mx, out_vis_pos);
+}
+
 ush_status ush_table_columns_resize_pair(ush_table_columns *tc, size_t vis_pos, float delta_px, bool *out_changed) {
-    if (tc == NULL || !isfinite(delta_px) || vis_pos + 1U >= tc->solved_count) {
+    if (tc == NULL || !isfinite(delta_px) || vis_pos >= tc->solved_count || tc->solved_count - vis_pos < 2U) {
         return USH_ERR_INVALID_ARG;
     }
     size_t left_idx = tc->solved[vis_pos].col_index;
@@ -436,10 +468,236 @@ ush_status ush_table_columns_resize_pair(ush_table_columns *tc, size_t vis_pos, 
     tc->solved[vis_pos + 1U].width = (float)new_right;
     tc->cols[left_idx].preferred_width = (float)new_left;
     tc->cols[right_idx].preferred_width = (float)new_right;
-    recompute_positions(tc);
+    position_columns(tc->solved, tc->solved_count, tc->last_gap);
 
     if (out_changed != NULL) {
         *out_changed = changed;
     }
+    return USH_OK;
+}
+
+ush_table_solve_policy ush_table_solve_policy_default(void) {
+    return (ush_table_solve_policy){
+        .min_avail_net_px = 60.0f,
+        .min_col_floor_px = 16.0f,
+        .fallback_to_preferred_when_zero_width = true,
+        .proportional_shrink = true,
+        .snap_integer_widths = true,
+    };
+}
+
+static float column_min(const ush_table_col_item *item, const ush_table_solve_policy *policy) {
+    return fmaxf(item->min_width, policy->min_col_floor_px);
+}
+
+static bool column_requested(const ush_table_col_item *item, const ush_table_solve_policy *policy) {
+    return item->mandatory || (item->visible && (item->role_mask & policy->suppress_roles) == 0U);
+}
+
+static double column_gaps(size_t count, float gap) {
+    return count > 1U ? (double)(count - 1U) * (double)gap : 0.0;
+}
+
+typedef struct table_measurement {
+    double base_total;
+    double min_total;
+    double absorber_slack;
+    size_t absorber;
+    size_t drop;
+    bool all_keep;
+} table_measurement;
+
+static table_measurement measure_columns(const ush_table_col_item *items, const ush_table_col_layout *layouts,
+                                         size_t count, const ush_table_solve_policy *policy) {
+    table_measurement m = {.absorber = SIZE_MAX, .drop = SIZE_MAX, .all_keep = true};
+    for (size_t i = 0U; i < count; i++) {
+        const ush_table_col_item *item = &items[layouts[i].col_index];
+        double min_width = (double)column_min(item, policy);
+        m.base_total += (double)layouts[i].width;
+        m.min_total += min_width;
+        if (item->absorber) {
+            m.absorber = i;
+            m.absorber_slack += (double)layouts[i].width - min_width;
+        }
+        if (item->priority != GISHUR_TRACK_KEEP) {
+            m.all_keep = false;
+            if (!item->mandatory) {
+                const ush_table_col_item *drop = m.drop == SIZE_MAX ? NULL : &items[layouts[m.drop].col_index];
+                if (drop == NULL ||
+                    (item->priority == GISHUR_TRACK_HIDE_EARLY && drop->priority == GISHUR_TRACK_NORMAL) ||
+                    (item->priority == drop->priority && item->drop_rank <= drop->drop_rank)) {
+                    m.drop = i;
+                }
+            }
+        }
+    }
+    return m;
+}
+
+static void shrink_columns(const ush_table_col_item *items, ush_table_col_layout *layouts, size_t count,
+                           const ush_table_solve_policy *policy, double excess, double slack) {
+    if (excess <= (policy->snap_integer_widths ? 0.01 : 0.0) || !policy->proportional_shrink) {
+        return;
+    }
+    if (excess >= slack || (policy->snap_integer_widths && slack <= 0.01)) {
+        for (size_t i = 0U; i < count; i++) {
+            layouts[i].width = column_min(&items[layouts[i].col_index], policy);
+        }
+        return;
+    }
+    double remaining = excess;
+    for (size_t i = 0U; i < count; i++) {
+        double min_width = (double)column_min(&items[layouts[i].col_index], policy);
+        double cut = excess * ((double)layouts[i].width - min_width) / slack;
+        if (policy->snap_integer_widths) {
+            cut = floor(cut);
+        }
+        layouts[i].width = (float)((double)layouts[i].width - cut);
+        remaining -= cut;
+    }
+    if (policy->snap_integer_widths) {
+        /* Distribute whole pixels from the trailing edge, retaining each column's minimum. */
+        for (unsigned pass = 0U; pass < 2U && remaining >= 1.0; pass++) {
+            for (size_t i = count; i > 0U && remaining >= 1.0; i--) {
+                ush_table_col_layout *layout = &layouts[i - 1U];
+                if (layout->width - 1.0f >= column_min(&items[layout->col_index], policy)) {
+                    layout->width -= 1.0f;
+                    remaining -= 1.0;
+                }
+            }
+        }
+    }
+}
+
+ush_status ush_table_columns_solve_values(const ush_table_col_item *items, size_t count, float available_width,
+                                          float gap, const ush_table_solve_policy *policy,
+                                          ush_table_col_layout *out_layouts, size_t layout_capacity, size_t *out_count,
+                                          bool *out_needs_hscroll) {
+    const ush_table_solve_policy defaults = ush_table_solve_policy_default();
+    policy = policy != NULL ? policy : &defaults;
+    if ((count > 0U && (items == NULL || out_layouts == NULL)) || out_count == NULL || !isfinite(available_width) ||
+        available_width < 0.0f || !isfinite(gap) || gap < 0.0f || !isfinite(policy->min_avail_net_px) ||
+        policy->min_avail_net_px < 0.0f || !isfinite(policy->min_col_floor_px) || policy->min_col_floor_px < 0.0f) {
+        return USH_ERR_INVALID_ARG;
+    }
+    if (layout_capacity < count) {
+        return USH_ERR_CAPACITY;
+    }
+
+    size_t shown = 0U;
+    double preferred = 0.0;
+    for (size_t i = 0U; i < count; i++) {
+        const ush_table_col_item *item = &items[i];
+        if (!isfinite(item->preferred_width) || item->preferred_width < 0.0f || !isfinite(item->min_width) ||
+            item->min_width < 0.0f ||
+            (item->priority != GISHUR_TRACK_KEEP && item->priority != GISHUR_TRACK_NORMAL &&
+             item->priority != GISHUR_TRACK_HIDE_EARLY)) {
+            return USH_ERR_INVALID_ARG;
+        }
+        if (column_requested(item, policy)) {
+            preferred += (double)fmaxf(item->preferred_width, column_min(item, policy));
+            shown++;
+        }
+    }
+    preferred += column_gaps(shown, gap);
+    if (preferred > (double)FLT_MAX) {
+        return USH_ERR_OVERFLOW;
+    }
+
+    shown = 0U;
+    for (size_t i = 0U; i < count; i++) {
+        const ush_table_col_item *item = &items[i];
+        if (column_requested(item, policy)) {
+            out_layouts[shown++] = (ush_table_col_layout){
+                .col_index = i,
+                .width = fmaxf(item->preferred_width, column_min(item, policy)),
+            };
+        }
+    }
+    double available = (available_width == 0.0f && policy->fallback_to_preferred_when_zero_width)
+                           ? preferred
+                           : (double)available_width;
+    table_measurement m = measure_columns(items, out_layouts, shown, policy);
+    while (shown > 1U) {
+        double net = fmax(available - column_gaps(shown, gap), (double)policy->min_avail_net_px);
+        if (m.base_total - m.absorber_slack <= net + 0.5 || (m.all_keep && m.min_total <= net + 0.5) ||
+            m.drop == SIZE_MAX) {
+            break;
+        }
+        shown--;
+        memmove(&out_layouts[m.drop], &out_layouts[m.drop + 1U], (shown - m.drop) * sizeof *out_layouts);
+        m = measure_columns(items, out_layouts, shown, policy);
+    }
+
+    double net = fmax(available - column_gaps(shown, gap), 1.0);
+    double target = fmax(net, m.min_total);
+    if (shown > 0U) {
+        if (m.base_total <= target) {
+            size_t grow = m.absorber != SIZE_MAX ? m.absorber : shown - 1U;
+            out_layouts[grow].width = (float)((double)out_layouts[grow].width + (target - m.base_total));
+        } else {
+            double cut = 0.0;
+            if (m.absorber != SIZE_MAX) {
+                ush_table_col_layout *layout = &out_layouts[m.absorber];
+                double min_width = (double)column_min(&items[layout->col_index], policy);
+                cut = fmin(m.base_total - target, (double)layout->width - min_width);
+                layout->width = (float)((double)layout->width - cut);
+            }
+            shrink_columns(items, out_layouts, shown, policy, m.base_total - target - cut,
+                           m.base_total - m.min_total - cut);
+        }
+        if (policy->snap_integer_widths) {
+            for (size_t i = 0U; i < shown; i++) {
+                ush_table_col_layout *layout = &out_layouts[i];
+                layout->width = fmaxf(roundf(layout->width), column_min(&items[layout->col_index], policy));
+            }
+        }
+        position_columns(out_layouts, shown, gap);
+    }
+
+    *out_count = shown;
+    if (out_needs_hscroll != NULL) {
+        *out_needs_hscroll = m.min_total > net + 0.5;
+    }
+    return USH_OK;
+}
+
+ush_status ush_table_columns_trade_pair_values(ush_table_col_item *items, size_t item_count,
+                                               ush_table_col_layout *layouts, size_t layout_count, size_t vis_pos,
+                                               float delta_px, const ush_table_solve_policy *policy,
+                                               bool *out_changed) {
+    if (items == NULL || layouts == NULL || vis_pos >= layout_count || layout_count - vis_pos < 2U ||
+        !isfinite(delta_px)) {
+        return USH_ERR_INVALID_ARG;
+    }
+    ush_table_col_layout *left = &layouts[vis_pos];
+    ush_table_col_layout *right = &layouts[vis_pos + 1U];
+    if (left->col_index >= item_count || right->col_index >= item_count || left->col_index == right->col_index) {
+        return USH_ERR_INVALID_ARG;
+    }
+    const ush_table_solve_policy defaults = ush_table_solve_policy_default();
+    policy = policy != NULL ? policy : &defaults;
+    ush_table_col_item *left_item = &items[left->col_index];
+    ush_table_col_item *right_item = &items[right->col_index];
+    double total = (double)left->width + (double)right->width;
+    double low = (double)column_min(left_item, policy);
+    double high = total - (double)column_min(right_item, policy);
+    if (!isfinite(total) || !isfinite(low) || !isfinite(high) || high < low || low < 0.0 || left->width < 0.0f ||
+        right->width < 0.0f) {
+        return USH_ERR_INVALID_ARG;
+    }
+    double requested = round((double)left->width + (double)delta_px);
+    double next_left = fmin(fmax(requested, low), high);
+    if (fmax(next_left, total - next_left) > (double)FLT_MAX) {
+        return USH_ERR_OVERFLOW;
+    }
+    float new_left = (float)next_left;
+    float new_right = (float)(total - next_left);
+    if (out_changed != NULL) {
+        *out_changed = new_left != left->width || new_right != right->width;
+    }
+    right->x += new_left - left->width;
+    left->width = left_item->preferred_width = new_left;
+    right->width = right_item->preferred_width = new_right;
     return USH_OK;
 }

@@ -2,6 +2,7 @@
 
 #include <math.h>
 #include <stdlib.h>
+#include <string.h>
 
 typedef struct scroll_step {
     double elapsed_sec;
@@ -13,6 +14,7 @@ struct ush_scroll {
     scroll_step *steps;
     size_t step_count;
     size_t step_cap;
+    size_t max_steps;
     double position;
     double last_tick_ms;
     double friction;
@@ -90,6 +92,12 @@ void ush_scroll_set_physics(ush_scroll *sc, double friction_per_sec, double stop
     }
     if (isfinite(stop_sec) && stop_sec > 0.0) {
         sc->stop_sec = stop_sec;
+    }
+}
+
+void ush_scroll_set_max_steps(ush_scroll *sc, size_t max_steps) {
+    if (sc != NULL) {
+        sc->max_steps = max_steps;
     }
 }
 
@@ -235,6 +243,15 @@ bool ush_scroll_apply_wheel(ush_scroll *sc, double *io_pos, double delta_px, boo
     if (fabs(clamped_delta) < USH_SCROLL_MIN_STEP_PX) {
         return sc->step_count > 0U;
     }
+    if (sc->max_steps > 0U && sc->step_count >= sc->max_steps) {
+        size_t fold_count = sc->step_count - sc->max_steps + 1U;
+        for (size_t i = 0U; i < fold_count; i++) {
+            double remaining = sc->steps[i].distance * (1.0 - sc->steps[i].gone);
+            sc->position = clamp_d(sc->position + remaining, 0.0, max_scroll);
+        }
+        sc->step_count -= fold_count;
+        memmove(sc->steps, sc->steps + fold_count, sc->step_count * sizeof *sc->steps);
+    }
     if (!push_scroll_step(sc, clamped_delta)) {
         sc->position = clamp_d(sc->position + clamped_delta, 0.0, max_scroll);
         *io_pos = sc->position;
@@ -268,25 +285,52 @@ void ush_overlay_scrollbar_init(ush_overlay_scrollbar *sb) {
     *sb = (ush_overlay_scrollbar){0};
 }
 
-void ush_overlay_scrollbar_set_layout(ush_overlay_scrollbar *sb, ush_rect viewport, double max_scroll, double page_h) {
+ush_overlay_scrollbar_metrics ush_overlay_scrollbar_metrics_default(void) {
+    return (ush_overlay_scrollbar_metrics){
+        .ghost_zone_px = USH_OVERLAY_SB_GHOST_ZONE,
+        .handle_thickness_px = USH_OVERLAY_SB_HANDLE_W,
+        .idle_thickness_px = USH_OVERLAY_SB_IDLE_W,
+        .min_length_px = USH_OVERLAY_SB_MIN_LEN,
+        .fade_delay_sec = 0.6,
+        .fade_duration_sec = 0.2,
+    };
+}
+
+static ush_rect orient_rect(ush_rect rect, ush_scroll_axis axis) {
+    if (axis == USH_SCROLL_AXIS_HORIZONTAL) {
+        return ush_rect_make(rect.y, rect.x, rect.height, rect.width);
+    }
+    return rect;
+}
+
+static void orient_point(ush_scroll_axis axis, float *x, float *y) {
+    if (axis == USH_SCROLL_AXIS_HORIZONTAL) {
+        float tmp = *x;
+        *x = *y;
+        *y = tmp;
+    }
+}
+
+void ush_overlay_scrollbar_set_layout_axis(ush_overlay_scrollbar *sb, ush_rect viewport, double max_scroll,
+                                           double page_extent, ush_scroll_axis axis) {
     if (sb == NULL) {
         return;
     }
-    sb->last_viewport = viewport;
+    sb->last_viewport = orient_rect(viewport, axis);
     sb->last_max_scroll = max_scroll;
-    sb->last_page_h = page_h;
+    sb->last_page_h = page_extent;
 }
 
-bool ush_overlay_scrollbar_handle_rect(ush_rect viewport, double scroll_y, double max_scroll, double page_h,
-                                       ush_rect *out_handle) {
+static bool scrollbar_handle_rect(ush_rect viewport, double scroll_y, double max_scroll, double page_h,
+                                  const ush_overlay_scrollbar_metrics *metrics, ush_rect *out_handle) {
     if (out_handle == NULL || max_scroll <= 0.5 || viewport.height <= 4.0f || viewport.width <= 4.0f) {
         return false;
     }
     double page = page_h > 1.0 ? page_h : (double)viewport.height;
     double full = max_scroll + page;
     float len = (float)((double)viewport.height * (page / full));
-    if (len < USH_OVERLAY_SB_MIN_LEN) {
-        len = USH_OVERLAY_SB_MIN_LEN;
+    if (len < metrics->min_length_px) {
+        len = metrics->min_length_px;
     }
     if (len > viewport.height) {
         len = viewport.height;
@@ -296,31 +340,37 @@ bool ush_overlay_scrollbar_handle_rect(ush_rect viewport, double scroll_y, doubl
     float off = track > 0.0f ? (float)(frac * (double)track) : 0.0f;
 
     *out_handle = (ush_rect){
-        .x = viewport.x + viewport.width - USH_OVERLAY_SB_HANDLE_W,
+        .x = viewport.x + viewport.width - metrics->handle_thickness_px,
         .y = viewport.y + off,
-        .width = USH_OVERLAY_SB_HANDLE_W,
+        .width = metrics->handle_thickness_px,
         .height = len,
     };
     return true;
 }
 
-bool ush_overlay_scrollbar_in_ghost_zone(ush_rect viewport, double max_scroll, float mx, float my) {
+static bool scrollbar_in_ghost_zone(ush_rect viewport, double max_scroll, float mx, float my,
+                                    const ush_overlay_scrollbar_metrics *metrics) {
     if (max_scroll <= 0.5 || viewport.width <= 1.0f || viewport.height <= 1.0f) {
         return false;
     }
-    return mx >= (viewport.x + viewport.width - USH_OVERLAY_SB_GHOST_ZONE) && mx <= (viewport.x + viewport.width) &&
+    return mx >= (viewport.x + viewport.width - metrics->ghost_zone_px) && mx <= (viewport.x + viewport.width) &&
            my >= viewport.y && my <= (viewport.y + viewport.height);
 }
 
-bool ush_overlay_scrollbar_mouse_down(ush_overlay_scrollbar *sb, ush_scroll *sc, double *io_pos, float mx, float my) {
+bool ush_overlay_scrollbar_mouse_down_axis(ush_overlay_scrollbar *sb, ush_scroll *sc, double *io_pos, float mx,
+                                           float my, ush_scroll_axis axis,
+                                           const ush_overlay_scrollbar_metrics *metrics) {
     if (sb == NULL || io_pos == NULL || sb->last_max_scroll <= 0.5) {
         return false;
     }
-    if (!ush_overlay_scrollbar_in_ghost_zone(sb->last_viewport, sb->last_max_scroll, mx, my)) {
+    const ush_overlay_scrollbar_metrics defaults = ush_overlay_scrollbar_metrics_default();
+    metrics = metrics != NULL ? metrics : &defaults;
+    orient_point(axis, &mx, &my);
+    if (!scrollbar_in_ghost_zone(sb->last_viewport, sb->last_max_scroll, mx, my, metrics)) {
         return false;
     }
     ush_rect hr = {0};
-    if (!ush_overlay_scrollbar_handle_rect(sb->last_viewport, *io_pos, sb->last_max_scroll, sb->last_page_h, &hr)) {
+    if (!scrollbar_handle_rect(sb->last_viewport, *io_pos, sb->last_max_scroll, sb->last_page_h, metrics, &hr)) {
         return false;
     }
     bool on_thumb = (my >= hr.y && my <= hr.y + hr.height);
@@ -328,9 +378,6 @@ bool ush_overlay_scrollbar_mouse_down(ush_overlay_scrollbar *sb, ush_scroll *sc,
         float track = sb->last_viewport.height - hr.height;
         if (track > 0.5f) {
             double frac = clamp_d((double)(my - sb->last_viewport.y - hr.height * 0.5f) / (double)track, 0.0, 1.0);
-            if (sc != NULL) {
-                ush_scroll_cancel(sc);
-            }
             *io_pos = floor(frac * sb->last_max_scroll + 0.5);
             if (sc != NULL) {
                 sc->position = *io_pos;
@@ -348,11 +395,13 @@ bool ush_overlay_scrollbar_mouse_down(ush_overlay_scrollbar *sb, ush_scroll *sc,
     return true;
 }
 
-bool ush_overlay_scrollbar_mouse_move(ush_overlay_scrollbar *sb, ush_scroll *sc, double *io_pos, float mx, float my,
-                                      bool left_held, bool *out_redraw) {
+bool ush_overlay_scrollbar_mouse_move_axis(ush_overlay_scrollbar *sb, ush_scroll *sc, double *io_pos, float mx,
+                                           float my, bool left_held, ush_scroll_axis axis,
+                                           const ush_overlay_scrollbar_metrics *metrics, bool *out_redraw) {
     if (sb == NULL || io_pos == NULL) {
         return false;
     }
+    orient_point(axis, &mx, &my);
     if (sb->dragging) {
         if (!left_held) {
             sb->dragging = false;
@@ -377,7 +426,9 @@ bool ush_overlay_scrollbar_mouse_move(ush_overlay_scrollbar *sb, ush_scroll *sc,
         return true;
     }
 
-    bool in_zone = ush_overlay_scrollbar_in_ghost_zone(sb->last_viewport, sb->last_max_scroll, mx, my);
+    const ush_overlay_scrollbar_metrics defaults = ush_overlay_scrollbar_metrics_default();
+    bool in_zone =
+        scrollbar_in_ghost_zone(sb->last_viewport, sb->last_max_scroll, mx, my, metrics != NULL ? metrics : &defaults);
     if (in_zone != sb->hovered) {
         sb->hovered = in_zone;
         if (out_redraw != NULL) {
@@ -385,6 +436,65 @@ bool ush_overlay_scrollbar_mouse_move(ush_overlay_scrollbar *sb, ush_scroll *sc,
         }
     }
     return false;
+}
+
+bool ush_overlay_scrollbar_handle_rect_axis(ush_rect viewport, double position, double max_scroll, double page_extent,
+                                            ush_scroll_axis axis, const ush_overlay_scrollbar_metrics *metrics,
+                                            ush_rect *out_handle) {
+    const ush_overlay_scrollbar_metrics defaults = ush_overlay_scrollbar_metrics_default();
+    ush_rect handle;
+    if (out_handle == NULL || !scrollbar_handle_rect(orient_rect(viewport, axis), position, max_scroll, page_extent,
+                                                     metrics != NULL ? metrics : &defaults, &handle)) {
+        return false;
+    }
+    *out_handle = orient_rect(handle, axis);
+    return true;
+}
+
+bool ush_overlay_scrollbar_in_ghost_zone_axis(ush_rect viewport, double max_scroll, float mx, float my,
+                                              ush_scroll_axis axis, const ush_overlay_scrollbar_metrics *metrics) {
+    const ush_overlay_scrollbar_metrics defaults = ush_overlay_scrollbar_metrics_default();
+    orient_point(axis, &mx, &my);
+    return scrollbar_in_ghost_zone(orient_rect(viewport, axis), max_scroll, mx, my,
+                                   metrics != NULL ? metrics : &defaults);
+}
+
+float ush_overlay_scrollbar_fade_alpha(bool hovered, bool dragging, double idle_sec,
+                                       const ush_overlay_scrollbar_metrics *metrics) {
+    const ush_overlay_scrollbar_metrics defaults = ush_overlay_scrollbar_metrics_default();
+    metrics = metrics != NULL ? metrics : &defaults;
+    double elapsed = idle_sec - metrics->fade_delay_sec;
+    if (hovered || dragging || elapsed <= 0.0) {
+        return 1.0f;
+    }
+    if (metrics->fade_duration_sec <= 0.0) {
+        return 0.0f;
+    }
+    return (float)clamp_d(1.0 - elapsed / metrics->fade_duration_sec, 0.0, 1.0);
+}
+
+void ush_overlay_scrollbar_set_layout(ush_overlay_scrollbar *sb, ush_rect viewport, double max_scroll, double page_h) {
+    ush_overlay_scrollbar_set_layout_axis(sb, viewport, max_scroll, page_h, USH_SCROLL_AXIS_VERTICAL);
+}
+
+bool ush_overlay_scrollbar_handle_rect(ush_rect viewport, double scroll_y, double max_scroll, double page_h,
+                                       ush_rect *out_handle) {
+    return ush_overlay_scrollbar_handle_rect_axis(viewport, scroll_y, max_scroll, page_h, USH_SCROLL_AXIS_VERTICAL,
+                                                  NULL, out_handle);
+}
+
+bool ush_overlay_scrollbar_in_ghost_zone(ush_rect viewport, double max_scroll, float mx, float my) {
+    return ush_overlay_scrollbar_in_ghost_zone_axis(viewport, max_scroll, mx, my, USH_SCROLL_AXIS_VERTICAL, NULL);
+}
+
+bool ush_overlay_scrollbar_mouse_down(ush_overlay_scrollbar *sb, ush_scroll *sc, double *io_pos, float mx, float my) {
+    return ush_overlay_scrollbar_mouse_down_axis(sb, sc, io_pos, mx, my, USH_SCROLL_AXIS_VERTICAL, NULL);
+}
+
+bool ush_overlay_scrollbar_mouse_move(ush_overlay_scrollbar *sb, ush_scroll *sc, double *io_pos, float mx, float my,
+                                      bool left_held, bool *out_redraw) {
+    return ush_overlay_scrollbar_mouse_move_axis(sb, sc, io_pos, mx, my, left_held, USH_SCROLL_AXIS_VERTICAL, NULL,
+                                                 out_redraw);
 }
 
 bool ush_overlay_scrollbar_mouse_up(ush_overlay_scrollbar *sb) {

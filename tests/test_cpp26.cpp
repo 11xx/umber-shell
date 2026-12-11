@@ -30,6 +30,29 @@ int main() {
     assert(ush_selection_count(sel) == 4U);
     ush_selection_close(sel);
 
+    ush_scroll *scroll = nullptr;
+    assert(ush_scroll_open(&scroll) == USH_OK);
+    ush_scroll_set_max_steps(scroll, USH_SCROLL_DEFAULT_MAX_STEPS);
+    ush_scroll_close(scroll);
+    ush_table_solve_policy columns = ush_table_solve_policy_default();
+    assert(columns.snap_integer_widths);
+    ush_marquee ticker = {};
+    assert(ush_marquee_init(&ticker, nullptr) == USH_OK);
+    assert(!ush_marquee_tick(&ticker, 0.0, 120.0f, 80.0f).active);
+    ush_overlay_stack *overlays = nullptr;
+    assert(ush_overlay_stack_open(&overlays) == USH_OK);
+    assert(ush_overlay_stack_handle_escape(overlays, true, nullptr) == USH_OVERLAY_ESC_CANCEL_IME);
+    ush_overlay_stack_close(overlays);
+    ush_tooltip tooltip = {};
+    ush_tooltip_init(&tooltip, nullptr);
+    assert(tooltip.visible_key == 0U);
+    ush_toast_stack *toasts = nullptr;
+    assert(ush_toast_stack_open(3U, &toasts) == USH_OK);
+    assert(ush_toast_stack_visible_count(toasts) == 0U);
+    ush_toast_stack_close(toasts);
+    ush_focus_modality modality = {};
+    assert(ush_focus_modality_show_ring(&modality, true));
+
     ush_portal_config pcfg = {};
     pcfg.disable_dbus = true;
     ush_portal *portal = nullptr;

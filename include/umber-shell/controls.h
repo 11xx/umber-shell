@@ -6,11 +6,8 @@
  *
  * Standing defaults (in addition to `common.h`):
  * - UAX #29 grapheme and word segmentation delegate directly to `<umber.h>`.
- * - Responsive table column layout and neighbor resize delegate directly to
- *   `gishur_tracks_solve_responsive` and `gishur_tracks_resize_pair`.
- * - Dynamic collections (`ush_text_input`, `ush_scroll`, `ush_selection`,
- *   `ush_table_columns`) grow with overflow-checked `realloc` and have no
- *   arbitrary fixed element caps.
+ * - Owned collections allocate storage on demand. Caller-buffer table layout
+ *   and the marquee, tooltip, and modality states require no heap storage.
  * - `ush_password` holds no plaintext in snapshots, refuses clipboard export
  *   with `USH_ERR_DENIED`, and wipes backing storage with `ush_secure_zero`.
  * - Pointer ops (`ush_text_measure_ops`, `ush_clipboard_ops`) may be NULL where
@@ -33,6 +30,8 @@ extern "C" {
 #define USH_MOD_SUPER (UINT32_C(1) << 3)
 
 #define USH_SCROLL_WHEEL_STEP_PX 192.0
+#define USH_SCROLL_CALM_WHEEL_STEP_PX 144.0
+#define USH_SCROLL_DEFAULT_MAX_STEPS 32U
 #define USH_SCROLL_FRICTION_PER_SEC 10.0
 #define USH_SCROLL_STOP_SEC 0.30
 #define USH_SCROLL_INITIAL_NUDGE 0.008
@@ -233,6 +232,20 @@ ush_status ush_password_format_masked(const ush_password *pw, char *out_buf, siz
 ush_status ush_password_snapshot_read(const ush_password *pw, ush_password_snapshot *out_snap);
 
 /* Smooth wheel glide physics and overlay scrollbar. */
+typedef enum ush_scroll_axis {
+    USH_SCROLL_AXIS_VERTICAL = 0,
+    USH_SCROLL_AXIS_HORIZONTAL = 1,
+} ush_scroll_axis;
+
+typedef struct ush_overlay_scrollbar_metrics {
+    float ghost_zone_px;
+    float handle_thickness_px;
+    float idle_thickness_px; /* Idle visual thickness for the renderer. */
+    float min_length_px;
+    double fade_delay_sec;
+    double fade_duration_sec;
+} ush_overlay_scrollbar_metrics;
+
 typedef struct ush_overlay_scrollbar {
     bool hovered;
     bool dragging;
@@ -248,6 +261,8 @@ double ush_scroll_step_progress(double friction_per_sec, double stop_sec, double
 ush_status ush_scroll_open(ush_scroll **out);
 void ush_scroll_close(ush_scroll *sc);
 void ush_scroll_set_physics(ush_scroll *sc, double friction_per_sec, double stop_sec);
+/* Zero leaves wheel bursts uncapped. A new cap applies on the next accepted wheel step. */
+void ush_scroll_set_max_steps(ush_scroll *sc, size_t max_steps);
 void ush_scroll_cancel(ush_scroll *sc);
 bool ush_scroll_is_active(const ush_scroll *sc);
 double ush_scroll_position(const ush_scroll *sc);
@@ -268,6 +283,26 @@ bool ush_overlay_scrollbar_mouse_move(ush_overlay_scrollbar *sb, ush_scroll *sc,
                                       bool left_held, bool *out_redraw);
 bool ush_overlay_scrollbar_mouse_up(ush_overlay_scrollbar *sb);
 
+ush_overlay_scrollbar_metrics ush_overlay_scrollbar_metrics_default(void);
+/* Supply the same axis for layout and events. Layout stores the viewport in scroll-axis coordinates.
+ * Metrics may be NULL for defaults. Event handlers may receive NULL for sc and out_redraw.
+ */
+void ush_overlay_scrollbar_set_layout_axis(ush_overlay_scrollbar *sb, ush_rect viewport, double max_scroll,
+                                           double page_extent, ush_scroll_axis axis);
+bool ush_overlay_scrollbar_handle_rect_axis(ush_rect viewport, double position, double max_scroll, double page_extent,
+                                            ush_scroll_axis axis, const ush_overlay_scrollbar_metrics *metrics,
+                                            ush_rect *out_handle);
+bool ush_overlay_scrollbar_in_ghost_zone_axis(ush_rect viewport, double max_scroll, float mx, float my,
+                                              ush_scroll_axis axis, const ush_overlay_scrollbar_metrics *metrics);
+bool ush_overlay_scrollbar_mouse_down_axis(ush_overlay_scrollbar *sb, ush_scroll *sc, double *io_pos, float mx,
+                                           float my, ush_scroll_axis axis,
+                                           const ush_overlay_scrollbar_metrics *metrics);
+bool ush_overlay_scrollbar_mouse_move_axis(ush_overlay_scrollbar *sb, ush_scroll *sc, double *io_pos, float mx,
+                                           float my, bool left_held, ush_scroll_axis axis,
+                                           const ush_overlay_scrollbar_metrics *metrics, bool *out_redraw);
+float ush_overlay_scrollbar_fade_alpha(bool hovered, bool dragging, double idle_sec,
+                                       const ush_overlay_scrollbar_metrics *metrics);
+
 /* Uncapped multi-selection set with Shift range, Ctrl toggle, and anchor tracking. */
 ush_status ush_selection_open(ush_selection **out);
 void ush_selection_close(ush_selection *sel);
@@ -280,7 +315,7 @@ const size_t *ush_selection_indices(const ush_selection *sel, size_t *out_count)
 bool ush_selection_anchor(const ush_selection *sel, size_t *out_anchor);
 bool ush_selection_focus(const ush_selection *sel, size_t *out_focus);
 
-/* Responsive table column solver backed directly by gishur_tracks_*. */
+/* Owned table columns with integer layout provided by Gishur. */
 typedef struct ush_table_col_spec {
     const char *key;
     const char *label;
@@ -312,6 +347,44 @@ ush_status ush_table_columns_solve(ush_table_columns *tc, float available_width,
 const ush_table_col_layout *ush_table_columns_solved(const ush_table_columns *tc, size_t *out_count);
 bool ush_table_columns_hit_grip(const ush_table_columns *tc, float grip_half_px, float mx, size_t *out_vis_pos);
 ush_status ush_table_columns_resize_pair(ush_table_columns *tc, size_t vis_pos, float delta_px, bool *out_changed);
+
+/* Responsive column layout in display order. Role bits are caller-defined. */
+typedef struct ush_table_col_item {
+    float preferred_width;
+    float min_width;
+    gishur_track_priority priority;
+    uint32_t drop_rank;
+    uint32_t role_mask;
+    bool absorber;
+    bool visible;
+    bool mandatory;
+} ush_table_col_item;
+
+typedef struct ush_table_solve_policy {
+    uint32_t suppress_roles;
+    float min_avail_net_px; /* Floor for drop decisions. */
+    float min_col_floor_px;
+    bool fallback_to_preferred_when_zero_width;
+    bool proportional_shrink; /* Reduce widths beyond the first absorber shrink. */
+    bool snap_integer_widths;
+} ush_table_solve_policy;
+
+ush_table_solve_policy ush_table_solve_policy_default(void);
+/* out_layouts has room for count items and holds the compact visible prefix. The last absorber grows and shrinks first.
+ * For count zero, items and out_layouts may be NULL. Policy and out_needs_hscroll may be NULL.
+ */
+ush_status ush_table_columns_solve_values(const ush_table_col_item *items, size_t count, float available_width,
+                                          float gap, const ush_table_solve_policy *policy,
+                                          ush_table_col_layout *out_layouts, size_t layout_capacity, size_t *out_count,
+                                          bool *out_needs_hscroll);
+/* Trades with the next visible column and stores both preferred widths. Pass the solve policy
+ * to reuse its minimum width floor. Policy and out_changed may be NULL.
+ */
+ush_status ush_table_columns_trade_pair_values(ush_table_col_item *items, size_t item_count,
+                                               ush_table_col_layout *layouts, size_t layout_count, size_t vis_pos,
+                                               float delta_px, const ush_table_solve_policy *policy, bool *out_changed);
+bool ush_table_columns_hit_grip_layouts(const ush_table_col_layout *layouts, size_t count, float gap,
+                                        float grip_half_px, float mx, size_t *out_vis_pos);
 
 /* Form controls: toggle, collision-aware select dropdown, clamped numeric stepper. */
 typedef struct ush_toggle {
@@ -403,6 +476,223 @@ void ush_numeric_cancel_edit(ush_numeric *numeric);
 ush_status ush_numeric_handle_key(ush_numeric *numeric, ush_key_event event);
 bool ush_numeric_handle_pointer(ush_numeric *numeric, ush_rect field_rect, ush_rect dec_rect, ush_rect inc_rect,
                                 float px, float py, bool pressed);
+
+/* Overflow ticker. Draw a second copy content_w + gap_px after the first for continuous laps. */
+typedef struct ush_marquee_config {
+    double start_dwell_sec;
+    double end_dwell_sec;
+    float velocity_px_per_sec;
+    float min_velocity_px_per_sec;
+    float gap_px;
+    uint32_t max_laps; /* Zero runs continuously while engaged. */
+} ush_marquee_config;
+
+typedef struct ush_marquee {
+    ush_marquee_config config;
+    double elapsed_sec;
+    float content_w;
+    float viewport_w;
+    float offset_x;
+    uint32_t laps;
+    bool hovered;
+    bool focused;
+    bool tap_active;
+    bool reduced_motion;
+    bool active;
+} ush_marquee;
+
+typedef struct ush_marquee_frame {
+    float offset_x;
+    bool active;
+    bool needs_redraw;
+} ush_marquee_frame;
+
+ush_marquee_config ush_marquee_config_default(void);
+/* Config may be NULL for defaults. */
+ush_status ush_marquee_init(ush_marquee *m, const ush_marquee_config *config);
+/* Reset when content identity changes. Width changes reset the lap on their own. */
+void ush_marquee_reset(ush_marquee *m);
+/* tapped is a pulse. It starts a run that can continue without hover or focus. */
+void ush_marquee_set_engagement(ush_marquee *m, bool hovered, bool focused, bool tapped);
+void ush_marquee_set_reduced_motion(ush_marquee *m, bool reduced_motion);
+/* Active includes dwells. Redraw reports a change in offset or active state since the last tick. */
+ush_marquee_frame ush_marquee_tick(ush_marquee *m, double dt_sec, float content_w, float viewport_w);
+
+typedef struct ush_overlay_stack ush_overlay_stack;
+
+typedef enum ush_overlay_kind {
+    USH_OVERLAY_MODAL = 0,
+    USH_OVERLAY_POPOVER,
+    USH_OVERLAY_MENU,
+    USH_OVERLAY_TOOLTIP,
+} ush_overlay_kind;
+
+typedef struct ush_overlay_layer {
+    uint64_t id;
+    ush_overlay_kind kind;
+    uint64_t opener_id;
+    ush_rect bounds;
+    bool blocks_input;
+    bool dismiss_on_outside_click;
+    bool suppress_background_hover;
+    bool trap_focus;
+} ush_overlay_layer;
+
+typedef struct ush_overlay_dismissal {
+    uint64_t id;
+    uint64_t opener_id;
+} ush_overlay_dismissal;
+
+typedef enum ush_overlay_click_action {
+    USH_OVERLAY_CLICK_PASS = 0,
+    USH_OVERLAY_CLICK_HIT,
+    USH_OVERLAY_CLICK_BLOCK,
+    USH_OVERLAY_CLICK_DISMISS,
+} ush_overlay_click_action;
+
+typedef struct ush_overlay_click_result {
+    ush_overlay_click_action action;
+    uint64_t id;
+    uint64_t opener_id; /* Set for dismissal. */
+} ush_overlay_click_result;
+
+typedef enum ush_overlay_escape_action {
+    USH_OVERLAY_ESC_PASS = 0,
+    USH_OVERLAY_ESC_CANCEL_IME,
+    USH_OVERLAY_ESC_DISMISS,
+} ush_overlay_escape_action;
+
+ush_status ush_overlay_stack_open(ush_overlay_stack **out);
+void ush_overlay_stack_close(ush_overlay_stack *st);
+/* IDs are unique and nonzero. Zero opener_id means no focus restoration target. */
+ush_status ush_overlay_stack_push(ush_overlay_stack *st, const ush_overlay_layer *layer);
+bool ush_overlay_stack_pop(ush_overlay_stack *st, ush_overlay_dismissal *out_dismissal);
+size_t ush_overlay_stack_count(const ush_overlay_stack *st);
+/* Index zero is the bottom layer. */
+bool ush_overlay_stack_get(const ush_overlay_stack *st, size_t index, ush_overlay_layer *out_layer);
+bool ush_overlay_stack_set_bounds(ush_overlay_stack *st, uint64_t id, ush_rect bounds);
+/* Route from the top down. A passive tooltip is transparent. An outside dismissal consumes the
+ * click and closes the matched layer and all layers above it.
+ */
+ush_overlay_click_result ush_overlay_stack_click(ush_overlay_stack *st, float x, float y);
+bool ush_overlay_stack_suppresses_background_hover(const ush_overlay_stack *st);
+/* Returns the topmost reachable focus trap ID, or zero. */
+uint64_t ush_overlay_stack_focus_trap(const ush_overlay_stack *st);
+/* IME cancellation leaves the stack intact. The optional output is set only on dismissal. */
+ush_overlay_escape_action ush_overlay_stack_handle_escape(ush_overlay_stack *st, bool ime_composing,
+                                                          ush_overlay_dismissal *out_dismissal);
+
+typedef enum ush_overlay_side {
+    USH_OVERLAY_BELOW = 0,
+    USH_OVERLAY_ABOVE,
+    USH_OVERLAY_RIGHT,
+    USH_OVERLAY_LEFT,
+} ush_overlay_side;
+
+typedef struct ush_overlay_size {
+    float width;
+    float height;
+} ush_overlay_size;
+
+/* Align to the anchor's leading edge, flip if the other side has more room, and clip to the
+ * chosen side and viewport. out_placed_side and out_flipped may be NULL.
+ */
+ush_status ush_overlay_place(ush_rect anchor, ush_overlay_size size, ush_rect viewport, ush_overlay_side preferred_side,
+                             bool allow_flip, ush_rect *out_rect, ush_overlay_side *out_placed_side, bool *out_flipped);
+
+/* Arrow navigation wraps. SIZE_MAX means no highlight. A NULL disabled array enables every item.
+ * A handled key sets out_activate (if supplied) to true only for Enter or Space on an enabled highlight.
+ */
+bool ush_menu_nav_key(ush_key_event event, const bool *disabled, size_t count, size_t *io_highlight,
+                      bool *out_activate);
+/* Tab wraps through focusable IDs in caller order. An absent current ID starts at the first
+ * entry for Tab or last for Shift+Tab. Call with the IDs belonging to the active trap.
+ */
+bool ush_focus_trap_step(ush_key_event event, const uint64_t *ids, size_t count, uint64_t current_id, uint64_t *out_id);
+
+typedef struct ush_tooltip_config {
+    uint64_t show_delay_ms;
+    uint64_t warm_window_ms;
+    uint64_t hide_delay_ms;
+    bool reduced_motion; /* Omit the hide grace period. */
+} ush_tooltip_config;
+
+typedef struct ush_tooltip {
+    ush_tooltip_config config;
+    uint64_t key;
+    uint64_t visible_key;
+    uint64_t entered_ms;
+    uint64_t left_ms;
+    bool warm;
+} ush_tooltip;
+
+ush_tooltip_config ush_tooltip_config_default(void);
+/* A zero key means no target. Config may be NULL for defaults. */
+void ush_tooltip_init(ush_tooltip *tt, const ush_tooltip_config *config);
+/* The caller supplies the hit-tested key. These events return true if visible_key changes. */
+bool ush_tooltip_pointer_enter(ush_tooltip *tt, uint64_t key, uint64_t now_ms);
+bool ush_tooltip_pointer_leave(ush_tooltip *tt, uint64_t now_ms);
+bool ush_tooltip_pointer_move(ush_tooltip *tt, uint64_t key, uint64_t now_ms);
+/* Each frame, check that the pending or displayed key still resolves to a valid anchor.
+ * A stale key clears the dwell and hides immediately. Returns true if visible_key changes.
+ */
+bool ush_tooltip_revalidate(ush_tooltip *tt, bool key_still_present, uint64_t now_ms);
+
+typedef struct ush_toast_stack ush_toast_stack;
+
+typedef enum ush_toast_level {
+    USH_TOAST_INFO = 0,
+    USH_TOAST_SUCCESS,
+    USH_TOAST_WARNING,
+    USH_TOAST_ERROR,
+} ush_toast_level;
+
+typedef struct ush_toast_spec {
+    ush_toast_level level;
+    ush_text_view message;
+    ush_text_view action_label;
+    uint64_t action_tag;
+    uint64_t ttl_ms; /* Zero persists until dismissal or action. */
+} ush_toast_spec;
+
+typedef struct ush_toast_view {
+    uint64_t id;
+    ush_toast_level level;
+    ush_text_view message;
+    ush_text_view action_label;
+    uint64_t action_tag;
+} ush_toast_view;
+
+typedef struct ush_toast_action {
+    uint64_t id;
+    uint64_t action_tag;
+} ush_toast_action;
+
+/* The oldest toasts are visible first. Queued toast timers start when exposed. Zero max_visible
+ * means unlimited. Pass monotonic timestamps to timed operations.
+ */
+ush_status ush_toast_stack_open(size_t max_visible, ush_toast_stack **out);
+void ush_toast_stack_close(ush_toast_stack *st);
+/* Copies text. A nonempty action label enables the action. out_id may be NULL. */
+ush_status ush_toast_stack_push(ush_toast_stack *st, const ush_toast_spec *spec, uint64_t now_ms, uint64_t *out_id);
+size_t ush_toast_stack_visible_count(const ush_toast_stack *st);
+/* Returned text borrows stack storage until the toast is removed. */
+bool ush_toast_stack_get_visible(const ush_toast_stack *st, size_t index, ush_toast_view *out_toast);
+/* Expire visible, unhovered toasts and return the number removed. */
+size_t ush_toast_stack_tick(ush_toast_stack *st, uint64_t now_ms);
+bool ush_toast_stack_set_hovered(ush_toast_stack *st, uint64_t id, bool hovered, uint64_t now_ms);
+bool ush_toast_stack_dismiss(ush_toast_stack *st, uint64_t id, uint64_t now_ms);
+/* An action removes its visible toast. out_action may be NULL. */
+bool ush_toast_stack_trigger_action(ush_toast_stack *st, uint64_t id, uint64_t now_ms, ush_toast_action *out_action);
+
+typedef struct ush_focus_modality {
+    bool keyboard;
+} ush_focus_modality;
+
+/* A zero-initialized modality shows rings only for focused text inputs. */
+void ush_focus_modality_on_key(ush_focus_modality *fm);
+void ush_focus_modality_on_pointer(ush_focus_modality *fm);
+bool ush_focus_modality_show_ring(const ush_focus_modality *fm, bool is_text_input);
 
 #ifdef __cplusplus
 }

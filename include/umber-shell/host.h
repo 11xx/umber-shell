@@ -89,6 +89,8 @@ typedef struct ush_host_stats {
     uint64_t present_gen;
     uint64_t present_wait_calls;
     uint64_t present_wait_timeouts;
+    uint64_t transient_skips;
+    bool worker_failed;
 } ush_host_stats;
 
 /* Immutable window geometry snapshot paired with a monotonic generation. */
@@ -143,21 +145,36 @@ double ush_host_refresh_hz(const ush_host *h);
 ush_status ush_host_resize(ush_host *h, int width, int height);
 
 bool ush_host_observe_window_event(ush_host *h, const SDL_Event *ev, bool *out_needs_redraw);
+/* Reconciles live visibility and complete-only SDL geometry on the owner thread, draining any
+ * staged UI-thread present. Returns true when drawable; writes snapshot to OUT_GEOM if non-NULL. */
+bool ush_host_begin_frame(ush_host *h, ush_geometry_snapshot *out_geom);
 bool ush_host_is_drawable(const ush_host *h);
 bool ush_host_has_pending_retry(const ush_host *h);
+bool ush_host_take_redraw_needed(ush_host *h);
+bool ush_host_present_pending(ush_host *h);
+bool ush_host_has_worker_failure(const ush_host *h);
+bool ush_host_take_worker_failure(ush_host *h, char *out_error, size_t error_cap, bool *out_backend_lost,
+                                  bool *out_surface_lost);
 
 ush_status ush_host_submit_frame(ush_host *h, const umber_frame *frame);
 ush_status ush_host_submit_frame_for_geometry(ush_host *h, const umber_frame *frame, const ush_geometry_snapshot *geom);
+/* Waits for worker idle up to TIMEOUT_NS (returns USH_ERR_TIMEOUT on expiry, USH_ERR_DENIED on worker). */
+ush_status ush_host_wait_idle_timeout(ush_host *h, uint64_t timeout_ns);
+/* Bounded convenience wait (5 s default); prefer ush_host_wait_idle_timeout for explicit deadlines. */
 ush_status ush_host_wait_idle(ush_host *h);
 ush_status ush_host_set_image(ush_host *h, uint32_t slot, int width, int height, const uint8_t *rgba);
 void ush_host_drop_image(ush_host *h, uint32_t slot);
 void ush_host_set_text_optics(ush_host *h, umber_text_optics optics);
 void ush_host_set_governor_enabled(ush_host *h, bool enabled);
 bool ush_host_governor_enabled(const ush_host *h);
+void ush_host_set_gpu_timing_enabled(ush_host *h, bool enabled);
+bool ush_host_gpu_timing_enabled(const ush_host *h);
 void ush_host_set_glass_mode(ush_host *h, umber_glass mode);
 void ush_host_clear_glass_override(ush_host *h);
 
 ush_status ush_host_capture_rgba(ush_host *h, const umber_frame *frame, uint8_t **out_rgba, int *out_w, int *out_h);
+ush_status ush_host_capture_rgba_timeout(ush_host *h, const umber_frame *frame, uint64_t timeout_ns, uint8_t **out_rgba,
+                                         int *out_w, int *out_h);
 ush_status ush_host_save_png(ush_host *h, const uint8_t *rgba, int width, int height, const char *path);
 
 umber *ush_host_measure_core(ush_host *h);

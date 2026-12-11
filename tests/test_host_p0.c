@@ -1,0 +1,1059 @@
+#define _GNU_SOURCE
+
+#include "../src/host/ush_host_internal.h"
+
+#include <umber-shell/host.h>
+#include <umber-shell/plat.h>
+
+#include <assert.h>
+#include <dlfcn.h>
+#include <math.h>
+#include <pthread.h>
+#include <stdatomic.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <umber_vulkan.h>
+#include <unistd.h>
+
+/* SDL interposition state for deterministic visibility and partial-geometry tests. */
+static _Atomic bool g_override_flags = false;
+static _Atomic uint64_t g_fake_flags = 0U;
+static _Atomic bool g_override_metrics = false;
+static _Atomic bool g_fake_size_ok = true;
+static _Atomic int g_fake_lw = 0;
+static _Atomic int g_fake_lh = 0;
+static _Atomic bool g_fake_px_ok = true;
+static _Atomic int g_fake_pw = 0;
+static _Atomic int g_fake_ph = 0;
+static _Atomic int g_fake_density_milli = 1000;
+
+/* Linker-wrapped umber_finish / umber_draw hooks for WSI-no-finish and flag-injection tests. */
+static _Atomic uint64_t g_umber_finish_calls = 0U;
+static _Atomic bool g_inject_draw_flags = false;
+static _Atomic uint32_t g_injected_flags = 0U;
+static _Atomic bool g_inject_draw_fail = false;
+
+int __real_umber_finish(umber *g, umber_record *record);
+int __wrap_umber_finish(umber *g, umber_record *record);
+int __real_umber_draw(umber *g, umber_target *target, const umber_frame *frame, umber_record *record);
+int __wrap_umber_draw(umber *g, umber_target *target, const umber_frame *frame, umber_record *record);
+
+int __wrap_umber_finish(umber *g, umber_record *record) {
+    atomic_fetch_add_explicit(&g_umber_finish_calls, UINT64_C(1), memory_order_acq_rel);
+    return __real_umber_finish(g, record);
+}
+
+int __wrap_umber_draw(umber *g, umber_target *target, const umber_frame *frame, umber_record *record) {
+    if (atomic_load_explicit(&g_inject_draw_fail, memory_order_acquire)) {
+        return 0;
+    }
+    if (atomic_load_explicit(&g_inject_draw_flags, memory_order_acquire)) {
+        if (record != NULL) {
+            record->flags = atomic_load_explicit(&g_injected_flags, memory_order_acquire);
+        }
+        return 1;
+    }
+    return __real_umber_draw(g, target, frame, record);
+}
+
+SDL_WindowFlags SDL_GetWindowFlags(SDL_Window *window) {
+    typedef SDL_WindowFlags (*real_fn)(SDL_Window *);
+    real_fn real_get = NULL;
+    void *sym = dlsym(RTLD_NEXT, "SDL_GetWindowFlags");
+    memcpy(&real_get, &sym, sizeof real_get);
+    if (atomic_load_explicit(&g_override_flags, memory_order_acquire)) {
+        return (SDL_WindowFlags)atomic_load_explicit(&g_fake_flags, memory_order_acquire);
+    }
+    return real_get != NULL ? real_get(window) : 0U;
+}
+
+bool SDL_GetWindowSize(SDL_Window *window, int *w, int *h) {
+    typedef bool (*real_fn)(SDL_Window *, int *, int *);
+    real_fn real_get = NULL;
+    void *sym = dlsym(RTLD_NEXT, "SDL_GetWindowSize");
+    memcpy(&real_get, &sym, sizeof real_get);
+    if (atomic_load_explicit(&g_override_metrics, memory_order_acquire)) {
+        if (!atomic_load_explicit(&g_fake_size_ok, memory_order_acquire)) {
+            if (w != NULL) {
+                *w = 0;
+            }
+            if (h != NULL) {
+                *h = 0;
+            }
+            return false;
+        }
+        if (w != NULL) {
+            *w = atomic_load_explicit(&g_fake_lw, memory_order_acquire);
+        }
+        if (h != NULL) {
+            *h = atomic_load_explicit(&g_fake_lh, memory_order_acquire);
+        }
+        return true;
+    }
+    return real_get != NULL && real_get(window, w, h);
+}
+
+bool SDL_GetWindowSizeInPixels(SDL_Window *window, int *w, int *h) {
+    typedef bool (*real_fn)(SDL_Window *, int *, int *);
+    real_fn real_get = NULL;
+    void *sym = dlsym(RTLD_NEXT, "SDL_GetWindowSizeInPixels");
+    memcpy(&real_get, &sym, sizeof real_get);
+    if (atomic_load_explicit(&g_override_metrics, memory_order_acquire)) {
+        if (!atomic_load_explicit(&g_fake_px_ok, memory_order_acquire)) {
+            if (w != NULL) {
+                *w = 0;
+            }
+            if (h != NULL) {
+                *h = 0;
+            }
+            return false;
+        }
+        if (w != NULL) {
+            *w = atomic_load_explicit(&g_fake_pw, memory_order_acquire);
+        }
+        if (h != NULL) {
+            *h = atomic_load_explicit(&g_fake_ph, memory_order_acquire);
+        }
+        return true;
+    }
+    return real_get != NULL && real_get(window, w, h);
+}
+
+float SDL_GetWindowPixelDensity(SDL_Window *window) {
+    typedef float (*real_fn)(SDL_Window *);
+    real_fn real_get = NULL;
+    void *sym = dlsym(RTLD_NEXT, "SDL_GetWindowPixelDensity");
+    memcpy(&real_get, &sym, sizeof real_get);
+    if (atomic_load_explicit(&g_override_metrics, memory_order_acquire)) {
+        return (float)atomic_load_explicit(&g_fake_density_milli, memory_order_acquire) / 1000.0f;
+    }
+    return real_get != NULL ? real_get(window) : 1.0f;
+}
+
+static void reset_sdl_overrides(void) {
+    atomic_store_explicit(&g_override_flags, false, memory_order_release);
+    atomic_store_explicit(&g_fake_flags, 0U, memory_order_release);
+    atomic_store_explicit(&g_override_metrics, false, memory_order_release);
+    atomic_store_explicit(&g_fake_size_ok, true, memory_order_release);
+    atomic_store_explicit(&g_fake_px_ok, true, memory_order_release);
+}
+
+static void fill_solid_rgba(uint8_t *buf, int w, int h, uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
+    size_t n = (size_t)w * (size_t)h;
+    for (size_t i = 0U; i < n; i++) {
+        buf[i * 4U + 0U] = r;
+        buf[i * 4U + 1U] = g;
+        buf[i * 4U + 2U] = b;
+        buf[i * 4U + 3U] = a;
+    }
+}
+
+static struct timespec deadline_from_now_ns(uint64_t add_ns) {
+    struct timespec ts = {0};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    ush_host_add_ns_to_timespec(&ts, add_ns);
+    return ts;
+}
+
+typedef struct p0_wake_probe {
+    _Atomic uint64_t calls;
+    _Atomic uint64_t last_gen;
+} p0_wake_probe;
+
+static void on_p0_wake(void *ud, uint64_t geometry_gen) {
+    p0_wake_probe *p = ud;
+    atomic_fetch_add_explicit(&p->calls, UINT64_C(1), memory_order_acq_rel);
+    atomic_store_explicit(&p->last_gen, geometry_gen, memory_order_release);
+}
+
+typedef struct p0_poll_script {
+    int phase;
+    uint64_t polled_frames[16];
+    int polled_count;
+} p0_poll_script;
+
+static umber_poll_status on_p0_poll(void *ud, umber *core, umber_record *rec) {
+    (void)core;
+    p0_poll_script *sc = ud;
+    if (sc->polled_count < 16) {
+        sc->polled_frames[sc->polled_count++] = rec->frame;
+    }
+    if (rec->frame == 101U) {
+        if (sc->phase == 0) {
+            return UMBER_POLL_PENDING;
+        }
+        rec->flags |= UMBER_RECORD_GPU_TIMED;
+        rec->gpu_ns = UINT64_C(2000000);
+        return UMBER_POLL_COMPLETE;
+    }
+    if (rec->frame == 102U) {
+        rec->flags |= UMBER_RECORD_GPU_TIMED;
+        rec->gpu_ns = UINT64_C(2500000);
+        return UMBER_POLL_COMPLETE;
+    }
+    if (rec->frame == 103U) {
+        return UMBER_POLL_EXPIRED;
+    }
+    if (rec->frame == 104U) {
+        rec->flags |= UMBER_RECORD_GPU_TIMED;
+        rec->gpu_ns = UINT64_C(3000000);
+        return UMBER_POLL_COMPLETE;
+    }
+    return UMBER_POLL_EXPIRED;
+}
+
+static void test_p0_1_nonblocking_fifo_and_zero_wsi_finish(const ush_font_set *fonts) {
+    ush_host_config cfg = ush_host_config_default();
+    cfg.width = 128;
+    cfg.height = 96;
+    cfg.backend = USH_BACKEND_VULKAN;
+    cfg.offscreen = true;
+    cfg.enable_governor = true;
+    cfg.frame_budget_ns = UINT64_C(1000000);
+    cfg.faces = fonts->faces;
+    cfg.face_count = fonts->count;
+
+    ush_host *h = NULL;
+    assert(ush_host_open(&cfg, &h) == USH_OK);
+
+    /* Real Wave 1 umber_query_backend_info populates a non-zero device_generation. */
+    umber_backend_info binfo = {0};
+    assert(umber_query_backend_info(h->vk_core, &binfo) == 1);
+    assert(binfo.device_generation >= 1U);
+    assert(h->device_generation == binfo.device_generation);
+
+    /* Direct-WSI draw path must NEVER call blocking umber_finish (governor off and on). */
+    h->wsi_direct = true;
+    ush_host_set_governor_enabled(h, false);
+    umber_frame empty = {.clear = ush_rgba_pack(16U, 24U, 32U, 255U)};
+    uint64_t finishes_before = atomic_load_explicit(&g_umber_finish_calls, memory_order_acquire);
+    ush_draw_outcome wsi_out = {0};
+    ush_host_draw_frame_exec(h, &empty, 0U, &wsi_out);
+    assert(atomic_load_explicit(&g_umber_finish_calls, memory_order_acquire) == finishes_before);
+    assert(h->pending_count == 0);
+    assert(wsi_out.ok && !wsi_out.presented && wsi_out.retry_needed);
+
+    ush_host_set_governor_enabled(h, true);
+    ush_host_draw_frame_exec(h, &empty, 0U, &wsi_out);
+    assert(atomic_load_explicit(&g_umber_finish_calls, memory_order_acquire) == finishes_before);
+    h->wsi_direct = false;
+
+    /* FIFO polling order: stop at oldest PENDING; on COMPLETE feed governor in submission order; drop EXPIRED. */
+    p0_poll_script script = {.phase = 0};
+    ush_host_set_poll_record_hook(h, on_p0_poll, &script);
+    uint64_t epoch = h->policy_epoch;
+    uint64_t dev_gen = h->device_generation;
+
+    umber_record r1 = {.frame = 101U, .lenses = 1U};
+    umber_record r2 = {.frame = 102U, .lenses = 1U};
+    umber_record r3 = {.frame = 103U, .lenses = 1U};
+    umber_record r4 = {.frame = 104U, .lenses = 1U};
+    assert(ush_host_enqueue_pending_record(h, &r1, 1U, epoch, dev_gen));
+    assert(ush_host_enqueue_pending_record(h, &r2, 1U, epoch, dev_gen));
+    assert(ush_host_enqueue_pending_record(h, &r3, 1U, epoch, dev_gen));
+    assert(ush_host_enqueue_pending_record(h, &r4, 1U, epoch, dev_gen));
+    assert(h->pending_count == 4);
+
+    /* Phase 0: R1 is PENDING -> must NOT skip ahead to R2/R3/R4, and zero umber_finish calls! */
+    uint64_t gpu_ns = 0U;
+    bool overrun = false;
+    ush_host_poll_pending_records(h, &gpu_ns, &overrun);
+    assert(atomic_load_explicit(&g_umber_finish_calls, memory_order_acquire) == finishes_before);
+    assert(script.polled_count == 1 && script.polled_frames[0] == 101U);
+    assert(h->pending_count == 4 && gpu_ns == 0U && !overrun);
+
+    /* Phase 1: R1 completes, R2 completes, R3 expires, R4 completes -> 3 overruns demote FULL -> REDUCED. */
+    script.phase = 1;
+    ush_host_poll_pending_records(h, &gpu_ns, &overrun);
+    assert(atomic_load_explicit(&g_umber_finish_calls, memory_order_acquire) == finishes_before);
+    assert(script.polled_count == 5);
+    assert(script.polled_frames[1] == 101U && script.polled_frames[2] == 102U && script.polled_frames[3] == 103U &&
+           script.polled_frames[4] == 104U);
+    assert(h->pending_count == 0);
+    assert(gpu_ns == UINT64_C(3000000) && overrun);
+    assert(h->active_glass_mode == UMBER_GLASS_REDUCED);
+
+    /* Device generation mismatch discards pending records cleanly without feeding governor. */
+    ush_host_set_governor_enabled(h, false);
+    ush_host_set_governor_enabled(h, true);
+    assert(h->active_glass_mode == UMBER_GLASS_FULL);
+    script.polled_count = 0;
+    assert(ush_host_enqueue_pending_record(h, &r1, 1U, h->policy_epoch, dev_gen + 99U));
+    assert(ush_host_enqueue_pending_record(h, &r2, 1U, h->policy_epoch, dev_gen + 99U));
+    assert(ush_host_enqueue_pending_record(h, &r4, 1U, h->policy_epoch, dev_gen + 99U));
+    ush_host_poll_pending_records(h, &gpu_ns, &overrun);
+    assert(h->pending_count == 0 && script.polled_count == 0);
+    assert(h->active_glass_mode == UMBER_GLASS_FULL);
+
+    /* Ring overflow evicts oldest cleanly without leaking or blocking. */
+    for (int i = 0; i < USH_HOST_PENDING_RECORDS + 3; i++) {
+        umber_record ri = {.frame = (uint64_t)(200 + i), .lenses = 1U};
+        assert(ush_host_enqueue_pending_record(h, &ri, 1U, h->policy_epoch, dev_gen));
+    }
+    assert(h->pending_count == USH_HOST_PENDING_RECORDS);
+    assert(h->pending_records[h->pending_head].record.frame == 203U);
+    ush_host_discard_pending_records(h);
+    assert(h->pending_count == 0);
+
+    ush_host_set_poll_record_hook(h, NULL, NULL);
+    ush_host_close(h);
+    printf("OK: P0 #1 non-blocking FIFO & zero WSI umber_finish passed\n");
+}
+
+static void test_p0_2_visibility_reconcile_and_transactional_geometry(const ush_font_set *fonts) {
+    assert(SDL_SetHintWithPriority(SDL_HINT_VIDEO_DRIVER, "dummy", SDL_HINT_OVERRIDE));
+    reset_sdl_overrides();
+
+    ush_host_config cfg = ush_host_config_default();
+    cfg.width = 800;
+    cfg.height = 600;
+    cfg.backend = USH_BACKEND_CPU;
+    cfg.offscreen = false;
+    cfg.use_render_thread = true;
+    cfg.faces = fonts->faces;
+    cfg.face_count = fonts->count;
+
+    ush_host *h = NULL;
+    assert(ush_host_open(&cfg, &h) == USH_OK);
+    SDL_Window *win = ush_host_window(h);
+    assert(win != NULL);
+    SDL_WindowID wid = SDL_GetWindowID(win);
+
+    /* 1. Sticky OCCLUDED / HIDDEN / MINIMIZED latch recovers when live SDL flags clear without expose event. */
+    const struct {
+        Uint32 ev_type;
+        SDL_WindowFlags flag;
+    } hide_cases[3] = {
+        {SDL_EVENT_WINDOW_OCCLUDED, SDL_WINDOW_OCCLUDED},
+        {SDL_EVENT_WINDOW_HIDDEN, SDL_WINDOW_HIDDEN},
+        {SDL_EVENT_WINDOW_MINIMIZED, SDL_WINDOW_MINIMIZED},
+    };
+    umber_frame frame = {.clear = ush_rgba_pack(40U, 80U, 120U, 255U)};
+
+    for (size_t i = 0U; i < 3U; i++) {
+        atomic_store_explicit(&g_fake_flags, (uint64_t)hide_cases[i].flag, memory_order_release);
+        atomic_store_explicit(&g_override_flags, true, memory_order_release);
+
+        SDL_Event hide_ev = {.window = {.type = hide_cases[i].ev_type, .windowID = wid}};
+        bool redraw = true;
+        assert(ush_host_observe_window_event(h, &hide_ev, &redraw));
+        assert(!redraw && !ush_host_is_drawable(h));
+
+        ush_geometry_snapshot g = {0};
+        assert(!ush_host_begin_frame(h, &g));
+
+        /* Compositor clears the hidden flag without delivering EXPOSED/SHOWN/RESTORED. */
+        atomic_store_explicit(&g_fake_flags, 0U, memory_order_release);
+        assert(ush_host_is_drawable(h));
+        assert(ush_host_begin_frame(h, &g));
+
+        ush_host_stats before = {0};
+        ush_host_stats_get(h, &before);
+        assert(ush_host_submit_frame_for_geometry(h, &frame, &g) == USH_OK);
+        assert(ush_host_wait_idle(h) == USH_OK);
+        ush_host_stats after = {0};
+        ush_host_stats_get(h, &after);
+        assert(after.submitted_frames == before.submitted_frames + 1U);
+        assert(after.presented_frames == before.presented_frames + 1U);
+    }
+
+    /* 2. Late hide in live SDL flags (no event delivered) is caught before submit. */
+    ush_geometry_snapshot live_g = {0};
+    assert(ush_host_begin_frame(h, &live_g));
+    atomic_store_explicit(&g_fake_flags, (uint64_t)SDL_WINDOW_OCCLUDED, memory_order_release);
+    assert(!ush_host_is_drawable(h));
+
+    ush_host_stats st_before = {0};
+    ush_host_stats_get(h, &st_before);
+    assert(ush_host_submit_frame_for_geometry(h, &frame, &live_g) == USH_OK);
+    ush_host_stats st_after = {0};
+    ush_host_stats_get(h, &st_after);
+    assert(st_after.submitted_frames == st_before.submitted_frames);
+
+    atomic_store_explicit(&g_fake_flags, 0U, memory_order_release);
+    assert(ush_host_begin_frame(h, &live_g));
+
+    /* 3. Transactional complete-only SDL geometry rejects partial/zero reads and defers scale reset. */
+    atomic_store_explicit(&g_override_metrics, true, memory_order_release);
+    atomic_store_explicit(&g_fake_size_ok, true, memory_order_release);
+    atomic_store_explicit(&g_fake_px_ok, true, memory_order_release);
+    atomic_store_explicit(&g_fake_lw, 800, memory_order_release);
+    atomic_store_explicit(&g_fake_lh, 600, memory_order_release);
+    atomic_store_explicit(&g_fake_pw, 1000, memory_order_release);
+    atomic_store_explicit(&g_fake_ph, 750, memory_order_release);
+    atomic_store_explicit(&g_fake_density_milli, 1250, memory_order_release);
+
+    ush_geometry_snapshot g0 = {0};
+    assert(ush_host_begin_frame(h, &g0));
+    assert(g0.logical_w == 800 && g0.logical_h == 600 && g0.pixel_w == 1000 && g0.pixel_h == 750);
+    assert(fabsf(g0.scale_x - 1.25f) < 1e-4f && fabsf(g0.text_scale - 1.25f) < 1e-4f);
+    uint64_t gen0 = g0.geometry_gen;
+
+    /* Partial logical-only read (pixels zero) must NOT substitute logical size or bump gen. */
+    atomic_store_explicit(&g_fake_lw, 820, memory_order_release);
+    atomic_store_explicit(&g_fake_pw, 0, memory_order_release);
+    atomic_store_explicit(&g_fake_ph, 0, memory_order_release);
+    ush_geometry_snapshot g_part = {0};
+    assert(ush_host_begin_frame(h, &g_part));
+    assert(g_part.geometry_gen == gen0);
+    assert(g_part.logical_w == 800 && g_part.pixel_w == 1000);
+
+    /* Partial pixel-only read (logical fails) must NOT commit mixed geometry or bump gen. */
+    atomic_store_explicit(&g_fake_size_ok, false, memory_order_release);
+    atomic_store_explicit(&g_fake_pw, 1025, memory_order_release);
+    atomic_store_explicit(&g_fake_ph, 750, memory_order_release);
+    assert(ush_host_begin_frame(h, &g_part));
+    assert(g_part.geometry_gen == gen0);
+    assert(g_part.logical_w == 800 && g_part.pixel_w == 1000);
+
+    /* DISPLAY_SCALE_CHANGED during partial read defers reset and does NOT bump geometry_gen. */
+    atomic_store_explicit(&g_fake_size_ok, true, memory_order_release);
+    atomic_store_explicit(&g_fake_lw, 820, memory_order_release);
+    atomic_store_explicit(&g_fake_px_ok, false, memory_order_release);
+    SDL_Event scale_ev = {.window = {.type = SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED, .windowID = wid}};
+    assert(ush_host_observe_window_event(h, &scale_ev, NULL));
+    assert(ush_host_geometry_gen(h) == gen0);
+    assert(h->text_scale_reset_pending);
+    g_part = ush_host_geometry(h);
+    assert(g_part.logical_w == 800 && g_part.pixel_w == 1000 && fabsf(g_part.text_scale - 1.25f) < 1e-4f);
+
+    /* Next complete read (even sub-120 extent) consumes deferred reset and bumps geometry_gen once. */
+    atomic_store_explicit(&g_fake_px_ok, true, memory_order_release);
+    atomic_store_explicit(&g_fake_lw, 100, memory_order_release);
+    atomic_store_explicit(&g_fake_lh, 80, memory_order_release);
+    atomic_store_explicit(&g_fake_pw, 150, memory_order_release);
+    atomic_store_explicit(&g_fake_ph, 120, memory_order_release);
+    atomic_store_explicit(&g_fake_density_milli, 1500, memory_order_release);
+    ush_geometry_snapshot g_done = {0};
+    assert(ush_host_begin_frame(h, &g_done));
+    assert(!h->text_scale_reset_pending);
+    assert(g_done.geometry_gen == gen0 + 1U);
+    assert(g_done.logical_w == 100 && g_done.pixel_w == 150);
+    assert(fabsf(g_done.text_scale - 1.5f) < 1e-4f);
+
+    reset_sdl_overrides();
+    ush_host_close(h);
+    printf("OK: P0 #2 visibility reconciliation & transactional geometry passed\n");
+}
+
+typedef struct p0_order_probe {
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    bool attempt1_entered;
+    bool ops_queued;
+    int attempts;
+    int retry_glass_mode;
+    uint8_t retry_pixel[4];
+} p0_order_probe;
+
+static void on_p0_busy_order_draw(void *ud, ush_host *h, const umber_frame *frame, uint64_t expected_gen,
+                                  ush_draw_outcome *out) {
+    (void)expected_gen;
+    p0_order_probe *p = ud;
+    pthread_mutex_lock(&p->mu);
+    p->attempts++;
+    int cur = p->attempts;
+    if (cur == 1) {
+        p->attempt1_entered = true;
+        pthread_cond_broadcast(&p->cv);
+        struct timespec dl = deadline_from_now_ns(UINT64_C(5000000000));
+        while (!p->ops_queued) {
+            if (pthread_cond_timedwait(&p->cv, &p->mu, &dl) != 0) {
+                break;
+            }
+        }
+        pthread_mutex_unlock(&p->mu);
+        out->ok = true;
+        out->busy = true;
+        out->retry_needed = true;
+        out->glass_mode = (int)h->active_glass_mode;
+        return;
+    }
+    pthread_mutex_unlock(&p->mu);
+
+    p->retry_glass_mode = (int)h->active_glass_mode;
+    assert(umber_cpu_draw(h->cpu, frame, h->cpu_rgba, h->draw_pixel_w, h->draw_pixel_h));
+    const uint8_t *px = h->cpu_rgba + ((size_t)16U * (size_t)h->draw_pixel_w + 16U) * 4U;
+    memcpy(p->retry_pixel, px, 4U);
+    out->ok = true;
+    out->presented = true;
+    out->glass_mode = (int)h->active_glass_mode;
+}
+
+typedef struct p0_skip_probe {
+    _Atomic int calls;
+    int skips_before_ok;
+    bool use_out_of_date;
+    bool fail_fatally;
+} p0_skip_probe;
+
+static void on_p0_skip_draw(void *ud, ush_host *h, const umber_frame *frame, uint64_t expected_gen,
+                            ush_draw_outcome *out) {
+    (void)frame;
+    (void)expected_gen;
+    p0_skip_probe *p = ud;
+    int n = atomic_fetch_add_explicit(&p->calls, 1, memory_order_acq_rel) + 1;
+    out->glass_mode = (int)h->active_glass_mode;
+    if (p->fail_fatally) {
+        out->ok = false;
+        out->fatal_error = true;
+        out->backend_lost = true;
+        (void)snprintf(out->error, sizeof out->error, "simulated vulkan device lost");
+        return;
+    }
+    if (n <= p->skips_before_ok) {
+        out->ok = true;
+        out->presented = false;
+        out->out_of_date = p->use_out_of_date;
+        out->skipped = !p->use_out_of_date;
+        out->retry_needed = true;
+        return;
+    }
+    out->ok = true;
+    out->presented = true;
+}
+
+static void test_p0_3_ordered_busy_retries_skips_and_failures(const ush_font_set *fonts) {
+    ush_host_config cfg = ush_host_config_default();
+    cfg.width = 64;
+    cfg.height = 64;
+    cfg.backend = USH_BACKEND_CPU;
+    cfg.offscreen = true;
+    cfg.use_render_thread = true;
+    cfg.faces = fonts->faces;
+    cfg.face_count = fonts->count;
+
+    /* 1. Ordered busy retry stays strictly ahead of newer drop/upload/glass-policy ops. */
+    ush_host *h = NULL;
+    assert(ush_host_open(&cfg, &h) == USH_OK);
+
+    uint8_t red[8U * 8U * 4U];
+    uint8_t blue[8U * 8U * 4U];
+    fill_solid_rgba(red, 8, 8, 230U, 25U, 30U, 255U);
+    fill_solid_rgba(blue, 8, 8, 25U, 60U, 235U, 255U);
+    assert(ush_host_set_image(h, 10U, 8, 8, red) == USH_OK);
+    ush_host_set_glass_mode(h, UMBER_GLASS_FULL);
+    assert(ush_host_wait_idle(h) == USH_OK);
+
+    p0_order_probe op = {0};
+    assert(pthread_mutex_init(&op.mu, NULL) == 0);
+    pthread_condattr_t cattr;
+    assert(pthread_condattr_init(&cattr) == 0);
+    (void)pthread_condattr_setclock(&cattr, CLOCK_MONOTONIC);
+    assert(pthread_cond_init(&op.cv, &cattr) == 0);
+    pthread_condattr_destroy(&cattr);
+
+    ush_host_set_draw_exec_hook(h, on_p0_busy_order_draw, &op);
+
+    umber_command img_cmd = {
+        .kind = UMBER_IMAGE,
+        .x = 8.0f,
+        .y = 8.0f,
+        .w = 24.0f,
+        .h = 24.0f,
+        .colour = ush_rgba_pack(255U, 255U, 255U, 255U),
+        .ref = 10U,
+    };
+    umber_frame img_frame = {
+        .commands = &img_cmd,
+        .count = 1U,
+        .clear = ush_rgba_pack(10U, 10U, 10U, 255U),
+    };
+    assert(ush_host_submit_frame(h, &img_frame) == USH_OK);
+
+    pthread_mutex_lock(&op.mu);
+    struct timespec dl = deadline_from_now_ns(UINT64_C(5000000000));
+    while (!op.attempt1_entered) {
+        assert(pthread_cond_timedwait(&op.cv, &op.mu, &dl) == 0);
+    }
+    pthread_mutex_unlock(&op.mu);
+
+    /* Queue drop, blue upload, and FALLBACK policy while frame 1 is in-flight before it returns BUSY. */
+    ush_host_drop_image(h, 10U);
+    assert(ush_host_set_image(h, 10U, 8, 8, blue) == USH_OK);
+    ush_host_set_glass_mode(h, UMBER_GLASS_FALLBACK);
+
+    pthread_mutex_lock(&op.mu);
+    op.ops_queued = true;
+    pthread_cond_broadcast(&op.cv);
+    pthread_mutex_unlock(&op.mu);
+
+    assert(ush_host_wait_idle(h) == USH_OK);
+    assert(op.attempts == 2);
+    /* Retried frame 1 MUST have observed FULL glass mode and RED image slot 10! */
+    assert(op.retry_glass_mode == (int)UMBER_GLASS_FULL);
+    assert(op.retry_pixel[0] > 200U && op.retry_pixel[1] < 60U && op.retry_pixel[2] < 60U);
+
+    /* Queued ops executed AFTER the retried frame: final glass mode is FALLBACK and slot 10 is BLUE. */
+    ush_host_stats st = {0};
+    ush_host_stats_get(h, &st);
+    assert(st.active_glass_mode == (int)UMBER_GLASS_FALLBACK);
+    assert(st.busy_skips == 1U && st.presented_frames == 1U);
+
+    ush_host_set_draw_exec_hook(h, NULL, NULL);
+    uint8_t *cap = NULL;
+    int cw = 0;
+    int ch = 0;
+    assert(ush_host_capture_rgba(h, &img_frame, &cap, &cw, &ch) == USH_OK);
+    const uint8_t *bpx = cap + ((size_t)16U * (size_t)cw + 16U) * 4U;
+    assert(bpx[0] < 60U && bpx[1] < 90U && bpx[2] > 200U);
+    free(cap);
+
+    pthread_cond_destroy(&op.cv);
+    pthread_mutex_destroy(&op.mu);
+    ush_host_close(h);
+
+    /* 2. Transient OUT_OF_DATE self-heals on bounded retry; persistent SKIPPED exhausts bounded retries & wakes. */
+    assert(ush_host_open(&cfg, &h) == USH_OK);
+    p0_wake_probe wp = {0};
+    atomic_init(&wp.calls, 0U);
+    ush_host_set_wake_callback(h, on_p0_wake, &wp);
+
+    p0_skip_probe sp = {.skips_before_ok = 1, .use_out_of_date = true, .fail_fatally = false};
+    atomic_init(&sp.calls, 0);
+    ush_host_set_draw_exec_hook(h, on_p0_skip_draw, &sp);
+
+    umber_frame plain = {.clear = ush_rgba_pack(12U, 16U, 20U, 255U)};
+    assert(ush_host_submit_frame(h, &plain) == USH_OK);
+    assert(ush_host_wait_idle(h) == USH_OK);
+    assert(atomic_load_explicit(&sp.calls, memory_order_acquire) == 2);
+    ush_host_stats_get(h, &st);
+    assert(st.transient_skips == 1U && st.presented_frames == 1U);
+    assert(!ush_host_take_redraw_needed(h));
+
+    /* Persistent SKIPPED exhausts bounded retries, sets redraw_needed, and invokes wake callback. */
+    sp.skips_before_ok = 100;
+    sp.use_out_of_date = false;
+    atomic_store_explicit(&sp.calls, 0, memory_order_release);
+    assert(ush_host_submit_frame(h, &plain) == USH_OK);
+    assert(ush_host_wait_idle(h) == USH_OK);
+    assert(atomic_load_explicit(&sp.calls, memory_order_acquire) == USH_HOST_SKIP_RETRY_LIMIT + 1);
+    assert(atomic_load_explicit(&wp.calls, memory_order_acquire) >= 1U);
+    assert(ush_host_has_pending_retry(h));
+    assert(ush_host_take_redraw_needed(h));
+    assert(!ush_host_take_redraw_needed(h));
+
+    /* 3. Terminal worker draw failure propagates error, lost flags, stats bit, and invokes wake. */
+    uint64_t wakes_before = atomic_load_explicit(&wp.calls, memory_order_acquire);
+    sp.fail_fatally = true;
+    assert(ush_host_submit_frame(h, &plain) == USH_OK);
+    assert(ush_host_wait_idle(h) == USH_OK);
+    assert(atomic_load_explicit(&wp.calls, memory_order_acquire) > wakes_before);
+    assert(ush_host_has_worker_failure(h));
+
+    ush_host_stats_get(h, &st);
+    assert(st.worker_failed);
+    char err[128] = "";
+    bool blost = false;
+    bool slost = true;
+    assert(ush_host_take_worker_failure(h, err, sizeof err, &blost, &slost));
+    assert(strstr(err, "simulated vulkan device lost") != NULL);
+    assert(blost && !slost);
+    assert(!ush_host_has_worker_failure(h));
+    assert(!ush_host_take_worker_failure(h, err, sizeof err, &blost, &slost));
+
+    ush_host_set_draw_exec_hook(h, NULL, NULL);
+    ush_host_close(h);
+
+    /* 4. Real draw_vulkan_exec() flag decoding: SKIPPED, OUT_OF_DATE, BUSY, STALE, and hard error. */
+    ush_host_config vk_cfg = cfg;
+    vk_cfg.backend = USH_BACKEND_VULKAN;
+    vk_cfg.use_render_thread = false;
+    assert(ush_host_open(&vk_cfg, &h) == USH_OK);
+    h->wsi_direct = true;
+    ush_draw_outcome vo = {0};
+
+    atomic_store_explicit(&g_injected_flags, (uint32_t)UMBER_RECORD_SKIPPED, memory_order_release);
+    atomic_store_explicit(&g_inject_draw_flags, true, memory_order_release);
+    ush_host_draw_frame_exec(h, &plain, 0U, &vo);
+    assert(vo.ok && !vo.presented && vo.skipped && !vo.out_of_date && !vo.busy && vo.retry_needed && !vo.fatal_error);
+
+    atomic_store_explicit(&g_injected_flags, (uint32_t)UMBER_RECORD_OUT_OF_DATE, memory_order_release);
+    ush_host_draw_frame_exec(h, &plain, 0U, &vo);
+    assert(vo.ok && !vo.presented && !vo.skipped && vo.out_of_date && !vo.busy && vo.retry_needed && !vo.fatal_error);
+
+    atomic_store_explicit(&g_injected_flags, (uint32_t)UMBER_RECORD_BUSY, memory_order_release);
+    ush_host_draw_frame_exec(h, &plain, 0U, &vo);
+    assert(vo.ok && !vo.presented && vo.busy && vo.retry_needed && !vo.fatal_error);
+
+    atomic_store_explicit(&g_injected_flags, (uint32_t)UMBER_RECORD_STALE, memory_order_release);
+    ush_host_draw_frame_exec(h, &plain, 0U, &vo);
+    assert(vo.stale_dropped && !vo.presented && !vo.fatal_error);
+
+    atomic_store_explicit(&g_inject_draw_flags, false, memory_order_release);
+    atomic_store_explicit(&g_inject_draw_fail, true, memory_order_release);
+    ush_host_draw_frame_exec(h, &plain, 0U, &vo);
+    assert(!vo.ok && vo.fatal_error && vo.error[0] != '\0');
+    atomic_store_explicit(&g_inject_draw_fail, false, memory_order_release);
+    h->wsi_direct = false;
+    ush_host_close(h);
+
+    printf("OK: P0 #3 ordered busy retries, transient skips, and terminal failures passed\n");
+}
+
+typedef struct p0_blit_probe {
+    pthread_t owner_tid;
+    bool return_ok;
+    int calls;
+    bool saw_owner_thread;
+    uint8_t sample_px[4];
+} p0_blit_probe;
+
+static bool on_p0_blit(void *ud, SDL_Window *window, const uint8_t *rgba, int w, int h_px) {
+    (void)window;
+    p0_blit_probe *p = ud;
+    p->calls++;
+    p->saw_owner_thread = pthread_equal(pthread_self(), p->owner_tid) != 0;
+    if (rgba != NULL && w > 0 && h_px > 0) {
+        const uint8_t *mid = rgba + ((size_t)(h_px / 2) * (size_t)w + (size_t)(w / 2)) * 4U;
+        memcpy(p->sample_px, mid, 4U);
+    }
+    return p->return_ok;
+}
+
+static void check_windowed_present_mode(const ush_font_set *fonts, ush_backend_kind backend, bool threaded) {
+    assert(SDL_SetHintWithPriority(SDL_HINT_VIDEO_DRIVER, "dummy", SDL_HINT_OVERRIDE));
+    ush_host_config cfg = ush_host_config_default();
+    cfg.width = 96;
+    cfg.height = 64;
+    cfg.backend = backend;
+    cfg.offscreen = false;
+    cfg.use_render_thread = threaded;
+    cfg.faces = fonts->faces;
+    cfg.face_count = fonts->count;
+
+    ush_host *h = NULL;
+    assert(ush_host_open(&cfg, &h) == USH_OK);
+    assert(ush_host_window(h) != NULL);
+    ush_host_stats st = {0};
+    ush_host_stats_get(h, &st);
+    assert(!st.wsi_direct);
+    if (backend == USH_BACKEND_VULKAN) {
+        assert(st.vulkan_active);
+    }
+
+    p0_blit_probe bp = {.owner_tid = pthread_self(), .return_ok = true};
+    ush_host_set_present_blit_hook(h, on_p0_blit, &bp);
+
+    umber_command fill = {
+        .kind = UMBER_FILL,
+        .x = 0.0f,
+        .y = 0.0f,
+        .w = 96.0f,
+        .h = 64.0f,
+        .colour = ush_rgba_pack(210U, 55U, 95U, 255U),
+    };
+    umber_frame frame = {
+        .commands = &fill,
+        .count = 1U,
+        .clear = ush_rgba_pack(210U, 55U, 95U, 255U),
+    };
+
+    assert(ush_host_submit_frame(h, &frame) == USH_OK);
+    assert(ush_host_wait_idle(h) == USH_OK);
+    assert(bp.calls == 1 && bp.saw_owner_thread);
+    assert(bp.sample_px[0] > 190U && bp.sample_px[1] < 80U && bp.sample_px[2] > 70U && bp.sample_px[3] == 255U);
+    ush_host_stats_get(h, &st);
+    assert(st.presented_frames == 1U && st.last_presented);
+
+    /* Blit failure must NOT count as presented. */
+    bp.return_ok = false;
+    assert(ush_host_submit_frame(h, &frame) == USH_OK);
+    assert(ush_host_wait_idle(h) == USH_OK);
+    assert(bp.calls == 2 && bp.saw_owner_thread);
+    ush_host_stats_get(h, &st);
+    assert(st.presented_frames == 1U && !st.last_presented);
+
+    /* Real default SDL presenter (streaming texture / surface) also succeeds cleanly on dummy driver. */
+    ush_host_set_present_blit_hook(h, NULL, NULL);
+    assert(ush_host_submit_frame(h, &frame) == USH_OK);
+    assert(ush_host_wait_idle(h) == USH_OK);
+    ush_host_stats_get(h, &st);
+    assert(st.presented_frames == 2U && st.last_presented);
+
+    ush_host_close(h);
+}
+
+static void test_p0_4_windowed_cpu_and_offscreen_vulkan_present(const ush_font_set *fonts) {
+    check_windowed_present_mode(fonts, USH_BACKEND_CPU, false);
+    check_windowed_present_mode(fonts, USH_BACKEND_CPU, true);
+    check_windowed_present_mode(fonts, USH_BACKEND_VULKAN, false);
+    check_windowed_present_mode(fonts, USH_BACKEND_VULKAN, true);
+    printf("OK: P0 #4 windowed CPU & offscreen-Vulkan checked presentation passed\n");
+}
+
+typedef struct p0_stall_gate {
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    bool entered;
+    bool release;
+    bool exited;
+} p0_stall_gate;
+
+static void p0_stall_gate_init(p0_stall_gate *g) {
+    memset(g, 0, sizeof *g);
+    assert(pthread_mutex_init(&g->mu, NULL) == 0);
+    pthread_condattr_t attr;
+    assert(pthread_condattr_init(&attr) == 0);
+    (void)pthread_condattr_setclock(&attr, CLOCK_MONOTONIC);
+    assert(pthread_cond_init(&g->cv, &attr) == 0);
+    pthread_condattr_destroy(&attr);
+}
+
+static void p0_stall_gate_deinit(p0_stall_gate *g) {
+    pthread_cond_destroy(&g->cv);
+    pthread_mutex_destroy(&g->mu);
+}
+
+static int on_p0_stall_wait(void *ud, umber_target *target, uint32_t max_in_flight, uint64_t timeout_ns) {
+    (void)target;
+    (void)max_in_flight;
+    (void)timeout_ns;
+    p0_stall_gate *g = ud;
+    pthread_mutex_lock(&g->mu);
+    g->entered = true;
+    pthread_cond_broadcast(&g->cv);
+    struct timespec dl = deadline_from_now_ns(UINT64_C(5000000000));
+    while (!g->release) {
+        if (pthread_cond_timedwait(&g->cv, &g->mu, &dl) != 0) {
+            break;
+        }
+    }
+    g->exited = true;
+    pthread_cond_broadcast(&g->cv);
+    pthread_mutex_unlock(&g->mu);
+    return 1;
+}
+
+static void wait_gate_entered(p0_stall_gate *g) {
+    pthread_mutex_lock(&g->mu);
+    struct timespec dl = deadline_from_now_ns(UINT64_C(5000000000));
+    while (!g->entered) {
+        assert(pthread_cond_timedwait(&g->cv, &g->mu, &dl) == 0);
+    }
+    pthread_mutex_unlock(&g->mu);
+}
+
+static void release_gate_and_wait_exit(p0_stall_gate *g) {
+    pthread_mutex_lock(&g->mu);
+    g->release = true;
+    pthread_cond_broadcast(&g->cv);
+    struct timespec dl = deadline_from_now_ns(UINT64_C(5000000000));
+    while (!g->exited) {
+        assert(pthread_cond_timedwait(&g->cv, &g->mu, &dl) == 0);
+    }
+    pthread_mutex_unlock(&g->mu);
+}
+
+typedef struct p0_cap_thread_args {
+    ush_host *host;
+    const umber_frame *frame;
+    uint64_t timeout_ns;
+    ush_status status;
+    uint8_t *rgba;
+    int w;
+    int h;
+} p0_cap_thread_args;
+
+static void *cap_thread_fn(void *arg) {
+    p0_cap_thread_args *a = arg;
+    a->status = ush_host_capture_rgba_timeout(a->host, a->frame, a->timeout_ns, &a->rgba, &a->w, &a->h);
+    return NULL;
+}
+
+static void test_p0_5_bounded_wait_capture_close_and_studio(const ush_font_set *fonts) {
+    ush_host_config vk_cfg = ush_host_config_default();
+    vk_cfg.width = 128;
+    vk_cfg.height = 96;
+    vk_cfg.backend = USH_BACKEND_VULKAN;
+    vk_cfg.offscreen = true;
+    vk_cfg.use_render_thread = true;
+    vk_cfg.faces = fonts->faces;
+    vk_cfg.face_count = fonts->count;
+
+    ush_host *h = NULL;
+    assert(ush_host_open(&vk_cfg, &h) == USH_OK);
+
+    /* Open shared Vulkan Studio window while worker is idle. */
+    ush_studio_window_config scfg = ush_studio_window_config_default();
+    scfg.width = 128;
+    scfg.height = 96;
+    scfg.host = h;
+    scfg.offscreen = true;
+    ush_studio_window *sw = NULL;
+    assert(ush_studio_window_open(&scfg, &sw) == USH_OK);
+    assert(ush_studio_window_is_vulkan(sw));
+
+    /* Warm up Vulkan host with 1 presented frame, then stall the render worker via present-wait hook. */
+    umber_frame frame = {.clear = ush_rgba_pack(40U, 120U, 200U, 255U)};
+    assert(ush_host_submit_frame(h, &frame) == USH_OK);
+    assert(ush_host_wait_idle(h) == USH_OK);
+
+    p0_stall_gate gate;
+    p0_stall_gate_init(&gate);
+    ush_host_set_present_wait_hook(h, on_p0_stall_wait, &gate, UINT64_C(5000000000));
+
+    assert(ush_host_submit_frame(h, &frame) == USH_OK);
+    wait_gate_entered(&gate);
+
+    /* 1. Bounded wait_idle_timeout returns USH_ERR_TIMEOUT promptly instead of deadlocking. */
+    uint64_t t0 = ush_host_now_ns();
+    assert(ush_host_wait_idle_timeout(h, UINT64_C(25000000)) == USH_ERR_TIMEOUT);
+    uint64_t dt_ms = (ush_host_now_ns() - t0) / UINT64_C(1000000);
+    assert(dt_ms >= 15U && dt_ms < 500U);
+
+    /* 2. Bounded capture_rgba_timeout returns USH_ERR_TIMEOUT without racing Vulkan on caller thread. */
+    uint8_t *rgba = NULL;
+    int cw = 0;
+    int ch = 0;
+    t0 = ush_host_now_ns();
+    assert(ush_host_capture_rgba_timeout(h, &frame, UINT64_C(25000000), &rgba, &cw, &ch) == USH_ERR_TIMEOUT);
+    assert(rgba == NULL);
+    dt_ms = (ush_host_now_ns() - t0) / UINT64_C(1000000);
+    assert(dt_ms >= 15U && dt_ms < 500U);
+
+    /* 3. Studio present, resize, fallback open, and close never deadlock when main worker is stalled. */
+    t0 = ush_host_now_ns();
+    assert(ush_studio_window_present(sw, &frame) == USH_ERR_TIMEOUT);
+    dt_ms = (ush_host_now_ns() - t0) / UINT64_C(1000000);
+    assert(dt_ms < 500U);
+
+    SDL_Event rev = {.window = {.type = SDL_EVENT_WINDOW_RESIZED, .windowID = 0U, .data1 = 160, .data2 = 120}};
+    bool sresized = false;
+    t0 = ush_host_now_ns();
+    assert(ush_studio_window_handle_event(sw, &rev, NULL, &sresized) && sresized);
+    assert((ush_host_now_ns() - t0) / UINT64_C(1000000) < 500U);
+
+    /* Opening a Studio window while main worker is stalled falls back cleanly to independent CPU. */
+    ush_studio_window *sw_fb = NULL;
+    t0 = ush_host_now_ns();
+    assert(ush_studio_window_open(&scfg, &sw_fb) == USH_OK);
+    assert((ush_host_now_ns() - t0) / UINT64_C(1000000) < 500U);
+    assert(!ush_studio_window_is_vulkan(sw_fb));
+    assert(ush_studio_window_present(sw_fb, &frame) == USH_OK);
+    assert(ush_studio_window_presented_frames(sw_fb) == 1U);
+    ush_studio_window_close(sw_fb);
+
+    /* Closing shared Vulkan Studio window while main worker is stalled defers Vulkan teardown cleanly. */
+    t0 = ush_host_now_ns();
+    ush_studio_window_close(sw);
+    assert((ush_host_now_ns() - t0) / UINT64_C(1000000) < 500U);
+
+    /* 4. Pending capture cancels immediately on supersede and on hide (far before 2 s timeout). */
+    p0_cap_thread_args sup_args = {.host = h, .frame = &frame, .timeout_ns = UINT64_C(2000000000)};
+    pthread_t sup_tid;
+    assert(pthread_create(&sup_tid, NULL, cap_thread_fn, &sup_args) == 0);
+    struct timespec brief = {.tv_sec = 0, .tv_nsec = 15000000L};
+    nanosleep(&brief, NULL);
+    /* Second capture supersedes the first pending capture immediately. */
+    assert(ush_host_capture_rgba_timeout(h, &frame, UINT64_C(15000000), &rgba, &cw, &ch) == USH_ERR_TIMEOUT);
+    assert(pthread_join(sup_tid, NULL) == 0);
+    assert(sup_args.status == USH_ERR_UNAVAILABLE && sup_args.rgba == NULL);
+
+    p0_cap_thread_args cargs = {.host = h, .frame = &frame, .timeout_ns = UINT64_C(2000000000)};
+    pthread_t cap_tid;
+    assert(pthread_create(&cap_tid, NULL, cap_thread_fn, &cargs) == 0);
+    nanosleep(&brief, NULL);
+    t0 = ush_host_now_ns();
+    SDL_Event hide_ev = {.window = {.type = SDL_EVENT_WINDOW_OCCLUDED}};
+    assert(ush_host_observe_window_event(h, &hide_ev, NULL));
+    assert(pthread_join(cap_tid, NULL) == 0);
+    assert(cargs.status == USH_ERR_UNAVAILABLE && cargs.rgba == NULL);
+    assert((ush_host_now_ns() - t0) / UINT64_C(1000000) < 500U);
+
+    /* Release worker: deferred Studio target close drains cleanly and capture succeeds once exposed. */
+    release_gate_and_wait_exit(&gate);
+    ush_host_set_present_wait_hook(h, NULL, NULL, 0U);
+    assert(ush_host_wait_idle(h) == USH_OK);
+
+    SDL_Event show_ev = {.window = {.type = SDL_EVENT_WINDOW_EXPOSED}};
+    assert(ush_host_observe_window_event(h, &show_ev, NULL));
+
+    uint8_t green[8U * 8U * 4U];
+    fill_solid_rgba(green, 8, 8, 30U, 225U, 70U, 255U);
+    assert(ush_host_set_image(h, 42U, 8, 8, green) == USH_OK);
+    umber_command cap_cmd = {
+        .kind = UMBER_IMAGE,
+        .x = 8.0f,
+        .y = 8.0f,
+        .w = 24.0f,
+        .h = 24.0f,
+        .colour = ush_rgba_pack(255U, 255U, 255U, 255U),
+        .ref = 42U,
+    };
+    umber_frame cap_frame = {
+        .commands = &cap_cmd,
+        .count = 1U,
+        .clear = ush_rgba_pack(10U, 10U, 10U, 255U),
+    };
+    assert(ush_host_capture_rgba(h, &cap_frame, &rgba, &cw, &ch) == USH_OK);
+    assert(cw == 128 && ch == 96 && rgba != NULL);
+    const uint8_t *gpx = rgba + ((size_t)16U * 128U + 16U) * 4U;
+    assert(gpx[0] < 60U && gpx[1] > 200U && gpx[2] < 90U);
+    free(rgba);
+    rgba = NULL;
+
+    /* Pre-submit skip during capture must NOT read stale retained pixels from the earlier capture. */
+    atomic_store_explicit(&g_injected_flags, (uint32_t)UMBER_RECORD_SKIPPED, memory_order_release);
+    atomic_store_explicit(&g_inject_draw_flags, true, memory_order_release);
+    assert(ush_host_capture_rgba(h, &cap_frame, &rgba, &cw, &ch) == USH_ERR_UNAVAILABLE);
+    assert(rgba == NULL);
+    atomic_store_explicit(&g_inject_draw_flags, false, memory_order_release);
+
+    ush_host_close(h);
+    p0_stall_gate_deinit(&gate);
+
+    /* 5. Bounded close without UAF when worker is stalled past close_timeout_ns. */
+    ush_host_config cpu_cfg = vk_cfg;
+    cpu_cfg.backend = USH_BACKEND_CPU;
+    ush_host *stalled_h = NULL;
+    assert(ush_host_open(&cpu_cfg, &stalled_h) == USH_OK);
+
+    p0_stall_gate close_gate;
+    p0_stall_gate_init(&close_gate);
+    ush_host_set_present_wait_hook(stalled_h, on_p0_stall_wait, &close_gate, UINT64_C(5000000000));
+    ush_host_set_close_timeout(stalled_h, UINT64_C(30000000));
+
+    assert(ush_host_submit_frame(stalled_h, &frame) == USH_OK);
+    wait_gate_entered(&close_gate);
+
+    t0 = ush_host_now_ns();
+    ush_host_close(stalled_h);
+    dt_ms = (ush_host_now_ns() - t0) / UINT64_C(1000000);
+    assert(dt_ms >= 20U && dt_ms < 500U);
+
+    /* Release detached worker so it tears down its retained host cleanly (zero UAF, zero leaks). */
+    release_gate_and_wait_exit(&close_gate);
+    struct timespec settle = {.tv_sec = 0, .tv_nsec = 30000000L};
+    nanosleep(&settle, NULL);
+    p0_stall_gate_deinit(&close_gate);
+
+    printf("OK: P0 #5 bounded wait/capture/close & Studio non-deadlock passed\n");
+}
+
+int main(void) {
+    const char *pin_icd = getenv("USH_PIN_VK_ICD");
+    if (pin_icd != NULL && pin_icd[0] != '\0') {
+        void *icd = dlopen(pin_icd, RTLD_NOW | RTLD_LOCAL | RTLD_NODELETE);
+        if (icd != NULL) {
+            (void)dlclose(icd);
+        }
+    }
+
+    ush_font_set fonts = {0};
+    assert(ush_fonts_discover(NULL, &fonts) == USH_OK);
+    assert(fonts.count > 0U);
+
+    test_p0_1_nonblocking_fifo_and_zero_wsi_finish(&fonts);
+    test_p0_2_visibility_reconcile_and_transactional_geometry(&fonts);
+    test_p0_3_ordered_busy_retries_skips_and_failures(&fonts);
+    test_p0_4_windowed_cpu_and_offscreen_vulkan_present(&fonts);
+    test_p0_5_bounded_wait_capture_close_and_studio(&fonts);
+
+    ush_font_set_deinit(&fonts);
+    SDL_Quit();
+    printf("OK: test_host_p0 passed\n");
+    return 0;
+}

@@ -13,6 +13,7 @@
 int main() {
     assert(std::strcmp(ush_status_name(USH_OK), "ok") == 0);
     assert(std::strcmp(ush_status_name(USH_ERR_DENIED), "denied") == 0);
+    assert(std::strcmp(ush_status_name(USH_ERR_TIMEOUT), "timeout") == 0);
 
     ush_text_input *ti = nullptr;
     assert(ush_text_input_open(&ti) == USH_OK);
@@ -77,12 +78,22 @@ int main() {
     ush_host_set_wake_callback(host, nullptr, nullptr);
     umber_frame frame = {};
     frame.clear = ush_rgba_pack(12U, 34U, 56U, 255U);
+    assert(ush_host_begin_frame(host, &geom));
+    assert(ush_host_wait_idle_timeout(host, UINT64_C(100000000)) == USH_OK);
+    assert(!ush_host_has_worker_failure(host));
+    assert(!ush_host_take_worker_failure(host, nullptr, 0U, nullptr, nullptr));
+    assert(!ush_host_take_redraw_needed(host));
+    assert(!ush_host_present_pending(host));
+    ush_host_set_gpu_timing_enabled(host, true);
+    assert(ush_host_gpu_timing_enabled(host));
+    ush_host_set_gpu_timing_enabled(host, false);
     assert(ush_host_submit_frame_for_geometry(host, &frame, &geom) == USH_OK);
     ush_host_stats stats = {};
     ush_host_stats_get(host, &stats);
     assert(stats.submitted_frames == 1U && stats.presented_frames == 1U);
     assert(stats.geometry_gen == 2U && stats.present_gen == 1U);
     assert(stats.present_wait_calls == 0U && stats.present_wait_timeouts == 0U);
+    assert(stats.transient_skips == 0U && !stats.worker_failed);
     ush_host_close(host);
 
     ush_see_through *st = nullptr;

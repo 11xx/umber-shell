@@ -12,6 +12,11 @@ enum {
     USH_STUDIO_DEFAULT_HEIGHT = 860,
 };
 
+#define USH_STUDIO_COLD_SYNC_NS UINT64_C(2000000000)
+#define USH_STUDIO_OPEN_SYNC_NS UINT64_C(150000000)
+#define USH_STUDIO_PRESENT_SYNC_NS UINT64_C(50000000)
+#define USH_STUDIO_CLOSE_SYNC_NS UINT64_C(150000000)
+
 struct ush_studio_window {
     bool offscreen;
     bool vsync;
@@ -24,6 +29,9 @@ struct ush_studio_window {
     bool text_scale_reset_pending;
     bool drawable;
     bool focused;
+    bool resize_pending;
+    int pending_resize_w;
+    int pending_resize_h;
 
     ush_host *host;
     umber_backend *vk_backend;
@@ -39,14 +47,22 @@ struct ush_studio_window {
     size_t cpu_rgba_cap;
 
     umber_record record;
-    bool record_pending;
     uint64_t presented_frames;
 };
 
-static void sync_host_idle(ush_studio_window *win) {
-    if (win->host != NULL && win->host->rt != NULL) {
-        (void)ush_host_wait_idle(win->host);
+static bool sync_host_idle_bounded(ush_studio_window *win, uint64_t timeout_ns) {
+    if (win->host == NULL || win->host->rt == NULL) {
+        return true;
     }
+    uint64_t bound = timeout_ns;
+    if (bound < USH_STUDIO_COLD_SYNC_NS) {
+        ush_host_stats st = {0};
+        ush_host_stats_get(win->host, &st);
+        if (st.vulkan_active && st.presented_frames == 0U && st.submitted_frames > 0U && st.present_wait_calls == 0U) {
+            bound = USH_STUDIO_COLD_SYNC_NS;
+        }
+    }
+    return ush_host_wait_idle_timeout(win->host, bound) == USH_OK;
 }
 
 static bool ensure_studio_cpu_buf(ush_studio_window *win, int w, int h_px) {
@@ -133,34 +149,26 @@ static void refresh_studio_metrics_opts(ush_studio_window *win, bool reset_previ
     int lh = 0;
     int pw = 0;
     int ph = 0;
-    bool got_logical = SDL_GetWindowSize(win->window, &lw, &lh);
-    bool have_logical = got_logical && lw > 0 && lh > 0;
-    if (got_logical) {
-        win->metrics.logical_w = lw > 0 ? lw : 0;
-        win->metrics.logical_h = lh > 0 ? lh : 0;
+    bool have_logical = SDL_GetWindowSize(win->window, &lw, &lh) && lw > 0 && lh > 0;
+    bool have_pixel = SDL_GetWindowSizeInPixels(win->window, &pw, &ph) && pw > 0 && ph > 0;
+    if (!have_logical || !have_pixel) {
+        if (reset_previous) {
+            win->text_scale_reset_pending = true;
+        }
+        return;
     }
-    bool got_pixel = SDL_GetWindowSizeInPixels(win->window, &pw, &ph);
-    bool have_pixel = got_pixel && pw > 0 && ph > 0;
-    if (got_pixel) {
-        win->metrics.pixel_w = pw > 0 ? pw : 0;
-        win->metrics.pixel_h = ph > 0 ? ph : 0;
-    } else {
-        win->metrics.pixel_w = win->metrics.logical_w;
-        win->metrics.pixel_h = win->metrics.logical_h;
-    }
+    win->metrics.logical_w = lw;
+    win->metrics.logical_h = lh;
+    win->metrics.pixel_w = pw;
+    win->metrics.pixel_h = ph;
     float density = SDL_GetWindowPixelDensity(win->window);
     if (!(density > 0.0f) || !isfinite(density)) {
-        density = 1.0f;
+        density = (float)pw / (float)lw;
     }
     win->metrics.density = density;
-    if (have_logical && have_pixel) {
-        win->metrics.scale_x = (float)win->metrics.pixel_w / (float)win->metrics.logical_w;
-        win->metrics.scale_y = (float)win->metrics.pixel_h / (float)win->metrics.logical_h;
-    } else {
-        win->metrics.scale_x = density;
-        win->metrics.scale_y = density;
-    }
-    update_studio_text_scale_and_viewport(win, density, reset_previous, have_logical && have_pixel);
+    win->metrics.scale_x = (float)pw / (float)lw;
+    win->metrics.scale_y = (float)ph / (float)lh;
+    update_studio_text_scale_and_viewport(win, density, reset_previous, true);
 }
 
 static void refresh_studio_metrics(ush_studio_window *win) {
@@ -172,8 +180,19 @@ static void apply_studio_resize(ush_studio_window *win, int pixel_w, int pixel_h
         return;
     }
     if (win->vk_target != NULL) {
-        sync_host_idle(win);
-        (void)umber_target_resize(win->vk_target, pixel_w, pixel_h);
+        if (!sync_host_idle_bounded(win, USH_STUDIO_PRESENT_SYNC_NS)) {
+            win->resize_pending = true;
+            win->pending_resize_w = pixel_w;
+            win->pending_resize_h = pixel_h;
+            return;
+        }
+        if (umber_target_resize(win->vk_target, pixel_w, pixel_h)) {
+            win->resize_pending = false;
+        } else {
+            win->resize_pending = true;
+            win->pending_resize_w = pixel_w;
+            win->pending_resize_h = pixel_h;
+        }
     }
     if (win->cpu != NULL) {
         (void)ensure_studio_cpu_buf(win, pixel_w, pixel_h);
@@ -243,8 +262,10 @@ static bool open_studio_vulkan(ush_studio_window *win, const ush_studio_window_c
     if (vk_backend == NULL) {
         return false;
     }
+    if (!sync_host_idle_bounded(win, USH_STUDIO_OPEN_SYNC_NS)) {
+        return false;
+    }
     char why[256] = "";
-    sync_host_idle(win);
 
     if (cfg->offscreen) {
         if (!acquire_vk_core(win, vk_backend, shared_core, cfg)) {
@@ -389,7 +410,8 @@ ush_status ush_studio_window_open(const ush_studio_window_config *cfg, ush_studi
             vk_backend = cfg->host->vk_backend;
             vk_core = cfg->host->vk_core;
         }
-        if (shared_cpu == NULL && cfg->host->cpu != NULL) {
+        /* Do not borrow host->cpu when a render worker owns it; open an independent CPU core. */
+        if (shared_cpu == NULL && cfg->host->cpu != NULL && cfg->host->rt == NULL) {
             shared_cpu = cfg->host->cpu;
         }
     }
@@ -414,24 +436,30 @@ void ush_studio_window_close(ush_studio_window *win) {
     if (win == NULL) {
         return;
     }
+    bool defer_vk_close = false;
     if (win->vk_core != NULL || win->vk_target != NULL) {
-        sync_host_idle(win);
-    }
-    if (win->vk_core != NULL) {
-        if (win->record_pending) {
-            (void)umber_finish(win->vk_core, &win->record);
-            win->record_pending = false;
+        if (!sync_host_idle_bounded(win, USH_STUDIO_CLOSE_SYNC_NS)) {
+            defer_vk_close = true;
         }
-        umber_forget_record(win->vk_core, &win->record);
     }
-    if (win->vk_target != NULL) {
-        umber_target_close(win->vk_target);
+    if (defer_vk_close && win->host != NULL && win->host->rt != NULL) {
+        ush_rt_close_external_vk(win->host->rt, win->vk_target, win->owns_vk_core ? win->vk_core : NULL);
         win->vk_target = NULL;
+        win->vk_core = NULL;
+        win->owns_vk_core = false;
+    } else {
+        if (win->vk_core != NULL) {
+            umber_forget_record(win->vk_core, &win->record);
+        }
+        if (win->vk_target != NULL) {
+            umber_target_close(win->vk_target);
+            win->vk_target = NULL;
+        }
+        if (win->owns_vk_core && win->vk_core != NULL) {
+            umber_close(win->vk_core);
+        }
+        win->vk_core = NULL;
     }
-    if (win->owns_vk_core && win->vk_core != NULL) {
-        umber_close(win->vk_core);
-    }
-    win->vk_core = NULL;
     win->vk_backend = NULL;
     if (win->owns_cpu && win->cpu != NULL) {
         umber_cpu_close(win->cpu);
@@ -561,23 +589,17 @@ bool ush_studio_window_handle_event(ush_studio_window *win, const SDL_Event *ev,
 }
 
 static ush_status present_studio_vulkan(ush_studio_window *win, const umber_frame *frame) {
-    if (win->wsi_direct && win->record_pending) {
-        (void)umber_finish(win->vk_core, &win->record);
-        win->record_pending = false;
-    }
     memset(&win->record, 0, sizeof win->record);
     if (!umber_draw(win->vk_core, win->vk_target, frame, &win->record)) {
+        umber_forget_record(win->vk_core, &win->record);
         return USH_ERR_UNAVAILABLE;
     }
     if (win->wsi_direct) {
-        bool presented = umber_vulkan_window_presented(win->vk_target) != 0;
-        bool busy = !presented && umber_vulkan_window_busy(win->vk_target) != 0;
-        if (busy) {
-            umber_forget_record(win->vk_core, &win->record);
-            return USH_OK;
-        }
+        bool skipped =
+            (win->record.flags & (UMBER_RECORD_SKIPPED | UMBER_RECORD_BUSY | UMBER_RECORD_OUT_OF_DATE)) != 0U;
+        bool presented = !skipped && umber_vulkan_window_presented(win->vk_target) != 0;
+        umber_forget_record(win->vk_core, &win->record);
         if (presented) {
-            win->record_pending = true;
             win->presented_frames++;
         }
         return USH_OK;
@@ -586,6 +608,7 @@ static ush_status present_studio_vulkan(ush_studio_window *win, const umber_fram
         umber_forget_record(win->vk_core, &win->record);
         return USH_ERR_UNAVAILABLE;
     }
+    umber_forget_record(win->vk_core, &win->record);
     win->presented_frames++;
     return USH_OK;
 }
@@ -609,19 +632,30 @@ ush_status ush_studio_window_present(ush_studio_window *win, const umber_frame *
         return USH_OK;
     }
 
-    sync_host_idle(win);
     if (win->vulkan_active && win->vk_core != NULL && win->vk_target != NULL) {
+        if (!sync_host_idle_bounded(win, USH_STUDIO_PRESENT_SYNC_NS)) {
+            return USH_ERR_TIMEOUT;
+        }
+        if (win->resize_pending && win->pending_resize_w > 0 && win->pending_resize_h > 0) {
+            if (umber_target_resize(win->vk_target, win->pending_resize_w, win->pending_resize_h)) {
+                win->resize_pending = false;
+            }
+        }
         return present_studio_vulkan(win, frame);
     }
     if (win->cpu != NULL) {
+        if (!win->owns_cpu && !sync_host_idle_bounded(win, USH_STUDIO_PRESENT_SYNC_NS)) {
+            return USH_ERR_TIMEOUT;
+        }
         if (!ensure_studio_cpu_buf(win, win->metrics.pixel_w, win->metrics.pixel_h)) {
             return USH_ERR_NO_MEMORY;
         }
         if (!umber_cpu_draw(win->cpu, frame, win->cpu_rgba, win->metrics.pixel_w, win->metrics.pixel_h)) {
             return USH_ERR_UNAVAILABLE;
         }
-        if (win->window != NULL) {
-            ush_host_blit_rgba_to_window(win->window, win->cpu_rgba, win->metrics.pixel_w, win->metrics.pixel_h);
+        if (win->window != NULL &&
+            !ush_host_blit_rgba_to_window(win->window, win->cpu_rgba, win->metrics.pixel_w, win->metrics.pixel_h)) {
+            return USH_ERR_UNAVAILABLE;
         }
         win->presented_frames++;
         return USH_OK;
@@ -630,7 +664,7 @@ ush_status ush_studio_window_present(ush_studio_window *win, const umber_frame *
 }
 
 bool ush_studio_window_is_drawable(const ush_studio_window *win) {
-    return win != NULL && win->drawable;
+    return win != NULL && win->drawable && !ush_host_window_is_hidden(win->window);
 }
 
 bool ush_studio_window_is_vulkan(const ush_studio_window *win) {

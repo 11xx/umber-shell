@@ -11,19 +11,38 @@ enum {
     USH_HOST_DEFAULT_WIDTH = 1280,
     USH_HOST_DEFAULT_HEIGHT = 800,
     USH_HOST_FRAMES_IN_FLIGHT = 2,
+    USH_HOST_PENDING_RECORDS = 4,
     USH_HOST_RETRY_BACKOFF_NS = 4000000,
+    USH_HOST_SKIP_RETRY_LIMIT = 3,
+    USH_HOST_ERROR_SIZE = 256,
 };
 
 #define USH_HOST_DEFAULT_BUDGET_NS UINT64_C(1000000)
 #define USH_HOST_PRESENT_WAIT_TIMEOUT_NS UINT64_C(20000000)
+#define USH_HOST_DEFAULT_WAIT_IDLE_NS UINT64_C(5000000000)
+#define USH_HOST_DEFAULT_CAPTURE_TIMEOUT_NS UINT64_C(5000000000)
+#define USH_HOST_DEFAULT_CLOSE_TIMEOUT_NS UINT64_C(2000000000)
 
 typedef struct ush_render_thread ush_render_thread;
-typedef int (*ush_present_wait_fn)(void *user_data, umber_target *target, uint32_t max_in_flight, uint64_t timeout_ns);
+typedef struct ush_draw_outcome ush_draw_outcome;
 
-typedef struct ush_draw_outcome {
+typedef int (*ush_present_wait_fn)(void *user_data, umber_target *target, uint32_t max_in_flight, uint64_t timeout_ns);
+typedef umber_poll_status (*ush_poll_record_fn)(void *user_data, umber *core, umber_record *record);
+typedef void (*ush_draw_exec_fn)(void *user_data, ush_host *h, const umber_frame *frame, uint64_t expected_geometry_gen,
+                                 ush_draw_outcome *out);
+typedef bool (*ush_present_blit_fn)(void *user_data, SDL_Window *window, const uint8_t *rgba, int w, int h_px);
+
+struct ush_draw_outcome {
     bool ok;
     bool presented;
+    bool staged_present;
     bool busy;
+    bool skipped;
+    bool out_of_date;
+    bool retry_needed;
+    bool fatal_error;
+    bool backend_lost;
+    bool surface_lost;
     bool stale_dropped;
     uint64_t stale_latest_gen;
     uint64_t cpu_ns;
@@ -31,7 +50,27 @@ typedef struct ush_draw_outcome {
     uint64_t wall_ns;
     int glass_mode;
     bool budget_overrun;
-} ush_draw_outcome;
+    char error[USH_HOST_ERROR_SIZE];
+};
+
+typedef struct ush_pending_record {
+    umber_record record;
+    uint32_t lenses;
+    uint64_t policy_epoch;
+    uint64_t device_generation;
+    bool valid;
+} ush_pending_record;
+
+typedef struct ush_present_staging {
+    pthread_mutex_t mu;
+    bool mu_ready;
+    uint8_t *rgba;
+    size_t cap;
+    int width;
+    int height;
+    uint64_t present_gen;
+    bool ready;
+} ush_present_staging;
 
 struct ush_host {
     ush_backend_kind requested_backend;
@@ -40,11 +79,17 @@ struct ush_host {
     bool resizable;
     bool use_render_thread;
     bool enable_governor;
+    bool gpu_timing_enabled;
     uint64_t frame_budget_ns;
 
     bool sdl_video_inited;
     bool sdl_vulkan_loaded;
     SDL_Window *window;
+    SDL_Renderer *sdl_renderer;
+    SDL_Texture *sdl_texture;
+    int sdl_tex_w;
+    int sdl_tex_h;
+    bool sdl_renderer_failed;
 
     int logical_w;
     int logical_h;
@@ -59,7 +104,7 @@ struct ush_host {
     float viewport_w;
     float viewport_h;
     _Atomic uint64_t geometry_gen;
-    uint64_t present_gen;
+    _Atomic uint64_t present_gen;
     bool drawable;
 
     ush_host_wake_fn wake_fn;
@@ -67,6 +112,13 @@ struct ush_host {
     ush_present_wait_fn present_wait_fn;
     void *present_wait_user_data;
     uint64_t present_wait_timeout_ns;
+    ush_poll_record_fn poll_record_fn;
+    void *poll_record_user_data;
+    ush_draw_exec_fn draw_exec_fn;
+    void *draw_exec_user_data;
+    ush_present_blit_fn present_blit_fn;
+    void *present_blit_user_data;
+    uint64_t close_timeout_ns;
 
     umber *measure_core;
     umber_backend *vk_backend;
@@ -75,16 +127,18 @@ struct ush_host {
     umber_cpu *cpu;
     uint8_t *cpu_rgba;
     size_t cpu_rgba_cap;
+    ush_present_staging staging;
 
     bool vulkan_active;
     bool wsi_direct;
     umber_text_optics text_optics;
 
-    umber_record records[USH_HOST_FRAMES_IN_FLIGHT];
-    bool record_pending[USH_HOST_FRAMES_IN_FLIGHT];
-    uint32_t record_lenses[USH_HOST_FRAMES_IN_FLIGHT];
-    uint64_t record_policy_epoch[USH_HOST_FRAMES_IN_FLIGHT];
-    int record_next;
+    ush_pending_record pending_records[USH_HOST_PENDING_RECORDS];
+    int pending_head;
+    int pending_count;
+    umber_record scratch_record;
+    umber_record capture_record;
+    uint64_t device_generation;
 
     umber_gate_governor governor;
     uint64_t policy_epoch;
@@ -92,49 +146,75 @@ struct ush_host {
     bool manual_glass_override;
     umber_glass manual_glass_mode;
     bool policy_enable_governor;
+    bool policy_gpu_timing;
     bool policy_manual_override;
     umber_glass policy_manual_mode;
 
     ush_host_stats stats;
     bool sync_last_busy;
+    bool sync_redraw_needed;
+    bool sync_failure_pending;
+    bool sync_backend_lost;
+    bool sync_surface_lost;
+    char sync_error[USH_HOST_ERROR_SIZE];
     ush_render_thread *rt;
 };
 
 uint64_t ush_host_now_ns(void);
+void ush_host_add_ns_to_timespec(struct timespec *ts, uint64_t delta_ns);
 umber_text_optics ush_host_resolve_text_optics(umber_text_optics optics);
 bool ush_host_window_is_hidden(SDL_Window *window);
 bool ush_host_can_use_sdl_wsi(void);
-void ush_host_blit_rgba_to_window(SDL_Window *window, const uint8_t *rgba, int w, int h_px);
+bool ush_host_blit_rgba_to_window(SDL_Window *window, const uint8_t *rgba, int w, int h_px);
 bool ush_host_ensure_cpu_buf(ush_host *h, int width, int height);
 bool ush_host_apply_resize_exec(ush_host *h, int pixel_w, int pixel_h);
 void ush_host_apply_optics_exec(ush_host *h, umber_text_optics optics);
-void ush_host_apply_glass_policy_exec(ush_host *h, bool enable_governor, bool manual_override, umber_glass manual_mode,
-                                      bool force_reset);
+void ush_host_apply_glass_policy_exec(ush_host *h, bool enable_governor, bool gpu_timing, bool manual_override,
+                                      umber_glass manual_mode, bool force_reset);
 bool ush_host_set_image_exec(ush_host *h, uint32_t slot, int width, int height, const uint8_t *rgba);
 void ush_host_drop_image_exec(ush_host *h, uint32_t slot);
-void ush_host_finish_pending_records(ush_host *h);
+void ush_host_poll_pending_records(ush_host *h, uint64_t *out_gpu_ns, bool *out_overrun);
+void ush_host_discard_pending_records(ush_host *h);
+bool ush_host_enqueue_pending_record(ush_host *h, const umber_record *rec, uint32_t lenses, uint64_t policy_epoch,
+                                     uint64_t device_generation);
 void ush_host_draw_frame_exec(ush_host *h, const umber_frame *frame, uint64_t expected_geometry_gen,
                               ush_draw_outcome *out);
+ush_status ush_host_capture_exec(ush_host *h, const umber_frame *frame, int pixel_w, int pixel_h, uint8_t **out_rgba,
+                                 int *out_w, int *out_h);
 void ush_host_record_stats_outcome(ush_host_stats *stats, const ush_draw_outcome *out);
+void ush_host_destroy_abandoned(ush_host *h);
+
 void ush_host_set_present_wait_hook(ush_host *h, ush_present_wait_fn fn, void *user_data, uint64_t timeout_ns);
+void ush_host_set_poll_record_hook(ush_host *h, ush_poll_record_fn fn, void *user_data);
+void ush_host_set_draw_exec_hook(ush_host *h, ush_draw_exec_fn fn, void *user_data);
+void ush_host_set_present_blit_hook(ush_host *h, ush_present_blit_fn fn, void *user_data);
+void ush_host_set_close_timeout(ush_host *h, uint64_t timeout_ns);
 
 ush_status ush_rt_open(ush_host *h, ush_render_thread **out);
-void ush_rt_close(ush_render_thread *rt);
+bool ush_rt_close(ush_render_thread *rt, uint64_t timeout_ns);
 bool ush_rt_is_worker_thread(const ush_render_thread *rt);
 ush_status ush_rt_submit_frame(ush_render_thread *rt, const umber_frame *frame, int pixel_w, int pixel_h,
                                uint64_t geometry_gen);
-ush_status ush_rt_wait_idle(ush_render_thread *rt);
+ush_status ush_rt_capture_rgba(ush_render_thread *rt, const umber_frame *frame, int pixel_w, int pixel_h,
+                               uint64_t geometry_gen, uint64_t timeout_ns, uint8_t **out_rgba, int *out_w, int *out_h);
+ush_status ush_rt_wait_idle_timeout(ush_render_thread *rt, uint64_t timeout_ns);
 ush_status ush_rt_set_image(ush_render_thread *rt, uint32_t slot, int width, int height, const uint8_t *rgba);
 void ush_rt_drop_image(ush_render_thread *rt, uint32_t slot);
 void ush_rt_set_text_optics(ush_render_thread *rt, umber_text_optics optics);
-void ush_rt_set_glass_policy(ush_render_thread *rt, bool enable_governor, bool manual_override, umber_glass manual_mode,
-                             bool force_reset);
+void ush_rt_set_glass_policy(ush_render_thread *rt, bool enable_governor, bool gpu_timing, bool manual_override,
+                             umber_glass manual_mode, bool force_reset);
+void ush_rt_close_external_vk(ush_render_thread *rt, umber_target *target, umber *owned_core);
 void ush_rt_on_geometry_change(ush_render_thread *rt, uint64_t geometry_gen);
 void ush_rt_note_stale_drop(ush_render_thread *rt, uint64_t geometry_gen);
+void ush_rt_note_ui_present(ush_render_thread *rt, bool succeeded);
 void ush_rt_set_wake_callback(ush_render_thread *rt, ush_host_wake_fn fn, void *user_data);
 void ush_rt_set_present_wait_hook(ush_render_thread *rt, ush_present_wait_fn fn, void *user_data, uint64_t timeout_ns);
 void ush_rt_set_drawable(ush_render_thread *rt, bool drawable);
 bool ush_rt_has_pending_retry(const ush_render_thread *rt);
+bool ush_rt_take_redraw_needed(ush_render_thread *rt);
+bool ush_rt_has_worker_failure(const ush_render_thread *rt);
+bool ush_rt_take_worker_failure(ush_render_thread *rt, char *out_error, size_t error_cap, bool *out_backend_lost,
+                                bool *out_surface_lost);
 void ush_rt_stats_get(const ush_render_thread *rt, ush_host_stats *out);
 
 #endif

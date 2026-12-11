@@ -1145,17 +1145,15 @@ static void test_governor_default_off_and_precedence(const ush_font_set *fonts) 
         .lens_count = 1U,
         .clear = ush_rgba_pack(20U, 24U, 32U, 255U),
     };
-    memset(&h->records[0], 0, sizeof h->records[0]);
-    assert(umber_draw(h->vk_core, h->vk_target, &ep_frame, &h->records[0]));
-    h->record_pending[0] = true;
-    h->record_lenses[0] = 1U;
-    h->record_policy_epoch[0] = h->policy_epoch;
+    memset(&h->scratch_record, 0, sizeof h->scratch_record);
+    assert(umber_draw(h->vk_core, h->vk_target, &ep_frame, &h->scratch_record));
+    assert(ush_host_enqueue_pending_record(h, &h->scratch_record, 1U, h->policy_epoch, h->device_generation));
     uint64_t old_epoch = h->policy_epoch;
     ush_host_set_governor_enabled(h, false);
     ush_host_set_governor_enabled(h, true);
     assert(h->policy_epoch > old_epoch);
-    ush_host_finish_pending_records(h);
-    assert(!h->record_pending[0]);
+    ush_host_poll_pending_records(h, NULL, NULL);
+    assert(h->pending_count == 0);
     submit_overrun_lens_frames(h, 2);
     ush_host_stats_get(h, &st);
     assert(st.active_glass_mode == (int)UMBER_GLASS_FULL);

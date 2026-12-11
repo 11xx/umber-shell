@@ -15,9 +15,13 @@ int main() {
 
     ush_host *h = nullptr;
     assert(ush_host_open(&cfg, &h) == USH_OK);
+    ush_geometry_snapshot geom = {};
+    assert(ush_host_begin_frame(h, &geom));
     umber_frame frame = {};
     frame.clear = ush_rgba_pack(40U, 50U, 60U, 255U);
-    assert(ush_host_submit_frame(h, &frame) == USH_OK);
+    assert(ush_host_submit_frame_for_geometry(h, &frame, &geom) == USH_OK);
+    assert(ush_host_wait_idle_timeout(h, UINT64_C(100000000)) == USH_OK);
+    assert(!ush_host_has_worker_failure(h));
 
     ush_host_stats st = {};
     ush_host_stats_get(h, &st);

@@ -324,6 +324,112 @@ static void test_marquee(void) {
     assert(frame.active && frame.offset_x == -10.0f);
 }
 
+static ush_marquee_sample sample_at(ush_marquee_run *run, ush_marquee_input *in, uint64_t ms) {
+    in->visible_ns = ms * UINT64_C(1000000);
+    return ush_marquee_update(run, in);
+}
+
+static void test_automatic_marquee(void) {
+    ush_marquee_input in = {
+        .config = {.start_dwell_sec = 3.0, .velocity_px_per_sec = 10.0f, .gap_px = 20.0f},
+        .automatic = true,
+        .content_w = 100.0f,
+        .viewport_w = 100.0f,
+    };
+    ush_marquee_run run = {0};
+    assert(sample_at(&run, &in, 0).wake == USH_MARQUEE_IDLE);
+    in.viewport_w = 99.0f;
+    ush_marquee_sample s = sample_at(&run, &in, 95000);
+    assert(s.active && s.needs_redraw && s.offset_x == 0.0f && s.wrap_x == 120.0f);
+    assert(s.wake == USH_MARQUEE_REST && s.wait_ns == UINT64_C(3000000000));
+    s = sample_at(&run, &in, 97500);
+    assert(!s.needs_redraw && s.wait_ns == UINT64_C(500000000));
+    s = sample_at(&run, &in, 98000);
+    assert(s.wake == USH_MARQUEE_FRAME && s.wait_ns == 0U && !s.needs_redraw);
+    s = sample_at(&run, &in, 109000);
+    assert(s.offset_x == -110.0f && s.wrap_x == 10.0f && s.needs_redraw);
+    assert(!sample_at(&run, &in, 109000).needs_redraw);
+    s = sample_at(&run, &in, 110000);
+    assert(s.wake == USH_MARQUEE_REST && s.offset_x == 0.0f && s.wrap_x == 120.0f);
+    assert(sample_at(&run, &in, 309000).offset_x == -10.0f);
+
+    in.content_id++;
+    s = sample_at(&run, &in, 320000);
+    assert(s.needs_redraw && s.wait_ns == UINT64_C(3000000000));
+    in.content_w++;
+    assert(sample_at(&run, &in, 325000).offset_x == 0.0f);
+    in.viewport_w--;
+    assert(sample_at(&run, &in, 330000).offset_x == 0.0f);
+    assert(sample_at(&run, &in, 334000).offset_x == -10.0f);
+    in.reduced_motion = true;
+    s = sample_at(&run, &in, 334000);
+    assert(!s.active && s.needs_redraw && s.wake == USH_MARQUEE_IDLE && s.offset_x == 0.0f);
+    assert(!sample_at(&run, &in, 345000).needs_redraw);
+    in.reduced_motion = false;
+    assert(sample_at(&run, &in, 390000).wait_ns == UINT64_C(3000000000));
+    assert(sample_at(&run, &in, 100).wait_ns == UINT64_C(3000000000));
+
+    in.config.max_laps = 2U;
+    in.config.end_dwell_sec = 0.5;
+    in.content_w = 100.0f;
+    in.viewport_w = 80.0f;
+    assert(sample_at(&run, &in, 1000).active);
+    s = sample_at(&run, &in, 6000);
+    assert(s.offset_x == -20.0f && s.wake == USH_MARQUEE_REST && s.wait_ns == UINT64_C(500000000));
+    assert(sample_at(&run, &in, 6500).wake == USH_MARQUEE_FRAME);
+    s = sample_at(&run, &in, 32000);
+    assert(!s.active && s.needs_redraw && s.wake == USH_MARQUEE_IDLE);
+    assert(!sample_at(&run, &in, 50000).active);
+    in.focused = true;
+    assert(sample_at(&run, &in, 51000).wait_ns == UINT64_C(3000000000));
+    assert(!sample_at(&run, &in, 82000).active);
+    in.config.gap_px = NAN;
+    assert(!sample_at(&run, &in, 83000).active);
+}
+
+static void test_engaged_marquee(void) {
+    ush_marquee_input in = {
+        .config = {.start_dwell_sec = 3.0, .velocity_px_per_sec = 10.0f, .gap_px = 20.0f, .max_laps = 2U},
+        .content_w = 100.0f,
+        .viewport_w = 80.0f,
+    };
+    ush_marquee_run run = {0};
+    assert(sample_at(&run, &in, 0).wake == USH_MARQUEE_IDLE);
+    in.tapped = true;
+    assert(sample_at(&run, &in, 50000).wait_ns == UINT64_C(3000000000));
+    in.tapped = false;
+    assert(sample_at(&run, &in, 69000).offset_x == -10.0f);
+    in.hovered = true;
+    assert(sample_at(&run, &in, 70000).offset_x == -20.0f);
+    in.focused = true;
+    in.tapped = true;
+    assert(sample_at(&run, &in, 71000).offset_x == -30.0f);
+    in.hovered = false;
+    in.tapped = false;
+    assert(sample_at(&run, &in, 100000).offset_x == -20.0f);
+    in.focused = false;
+    ush_marquee_sample s = sample_at(&run, &in, 100000);
+    assert(!s.active && s.needs_redraw && s.offset_x == 0.0f);
+    in.tapped = true;
+    assert(sample_at(&run, &in, 110000).active);
+    assert(sample_at(&run, &in, 115000).offset_x == 0.0f);
+    in.tapped = false;
+    assert(sample_at(&run, &in, 119000).offset_x == -10.0f);
+    assert(!sample_at(&run, &in, 145000).active);
+    in.hovered = true;
+    assert(sample_at(&run, &in, 160000).wait_ns == UINT64_C(3000000000));
+    assert(sample_at(&run, &in, 164000).offset_x == -10.0f);
+    in.viewport_w = 0.0f;
+    assert(sample_at(&run, &in, 165000).wake == USH_MARQUEE_IDLE);
+    in.viewport_w = 80.0f;
+    in.hovered = false;
+    in.tapped = true;
+    assert(sample_at(&run, &in, 166000).active);
+    in.tapped = false;
+    in.focused = true;
+    assert(sample_at(&run, &in, 200000).wait_ns == UINT64_C(3000000000));
+}
+
 static void test_overlay_stack(void) {
     ush_overlay_stack *st = NULL;
     assert(ush_overlay_stack_open(&st) == USH_OK);
@@ -566,6 +672,8 @@ int main(void) {
     test_table_drop_and_size();
     test_table_allocations();
     test_marquee();
+    test_automatic_marquee();
+    test_engaged_marquee();
     test_overlay_stack();
     test_overlay_place();
     test_navigation();

@@ -518,6 +518,47 @@ void ush_marquee_set_reduced_motion(ush_marquee *m, bool reduced_motion);
 /* Active includes dwells. Redraw reports a change in offset or active state since the last tick. */
 ush_marquee_frame ush_marquee_tick(ush_marquee *m, double dt_sec, float content_w, float viewport_w);
 
+typedef enum ush_marquee_wake {
+    USH_MARQUEE_IDLE = 0,
+    USH_MARQUEE_REST,
+    USH_MARQUEE_FRAME,
+} ush_marquee_wake;
+
+typedef struct ush_marquee_input {
+    ush_marquee_config config;
+    bool automatic; /* Start on overflow. Otherwise hover/focus holds indefinitely and a tap runs max_laps. */
+    bool reduced_motion;
+    uint64_t content_id; /* Includes occurrence, text and style, even at identical widths. */
+    uint64_t visible_ns; /* Monotonic time excluding hidden intervals. */
+    float content_w;
+    float viewport_w;
+    bool hovered;
+    bool focused;
+    bool tapped; /* Pulse. Held runs ignore taps. */
+} ush_marquee_input;
+
+typedef struct ush_marquee_run {
+    ush_marquee motion;
+    uint64_t content_id;
+    uint64_t visible_ns;
+    bool automatic;
+    bool initialized;
+} ush_marquee_run;
+
+typedef struct ush_marquee_sample {
+    float offset_x;
+    float wrap_x; /* Second copy, relative to the same origin as offset_x. */
+    bool active;
+    bool needs_redraw;
+    ush_marquee_wake wake;
+    uint64_t wait_ns; /* Remaining dwell for REST. FRAME requests the next display frame. */
+} ush_marquee_sample;
+
+/* Zero one run per label. Sample on layout, engagement, motion preference changes and requested wakes.
+ * Automatic runs obey max_laps. A fresh hover/focus or tap can replay a finished headline.
+ * Width, content, policy and clock resets consume no prior time. A nonpositive viewport stops the run. */
+ush_marquee_sample ush_marquee_update(ush_marquee_run *run, const ush_marquee_input *input);
+
 typedef struct ush_overlay_stack ush_overlay_stack;
 
 typedef enum ush_overlay_kind {

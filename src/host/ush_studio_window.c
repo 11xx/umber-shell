@@ -388,6 +388,7 @@ ush_studio_window_config ush_studio_window_config_default(void) {
 }
 
 ush_status ush_studio_window_open(const ush_studio_window_config *cfg, ush_studio_window **out_win) {
+    ush_host_drain_pending_sdl_teardowns();
     if (cfg == NULL || out_win == NULL || cfg->width <= 0 || cfg->height <= 0) {
         return USH_ERR_INVALID_ARG;
     }
@@ -452,6 +453,7 @@ ush_status ush_studio_window_open(const ush_studio_window_config *cfg, ush_studi
 }
 
 void ush_studio_window_close(ush_studio_window *win) {
+    ush_host_drain_pending_sdl_teardowns();
     if (win == NULL) {
         return;
     }
@@ -555,6 +557,7 @@ static void apply_offscreen_geometry_event(ush_studio_window *win, const SDL_Eve
 
 bool ush_studio_window_handle_event(ush_studio_window *win, const SDL_Event *ev, bool *out_close_requested,
                                     bool *out_resized) {
+    ush_host_drain_pending_sdl_teardowns();
     if (out_close_requested != NULL) {
         *out_close_requested = false;
     }

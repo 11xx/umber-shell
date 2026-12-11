@@ -49,11 +49,6 @@ static bool is_owner_thread(const ush_host *h) {
     return h != NULL && pthread_equal(pthread_self(), h->owner_thread) != 0;
 }
 
-static void publish_pixel_size_snapshot(ush_host *h) {
-    atomic_store_explicit(&h->snap_pixel_w, h->pixel_w, memory_order_release);
-    atomic_store_explicit(&h->snap_pixel_h, h->pixel_h, memory_order_release);
-}
-
 static void clear_staged_pixels(ush_host *h) {
     if (h != NULL && h->staging.mu_ready) {
         pthread_mutex_lock(&h->staging.mu);
@@ -127,7 +122,6 @@ static bool refresh_window_metrics_opts(ush_host *h, bool reset_text_scale) {
         }
         h->scale_x = (float)h->pixel_w / (float)h->logical_w;
         h->scale_y = (float)h->pixel_h / (float)h->logical_h;
-        publish_pixel_size_snapshot(h);
         update_text_scale_and_viewport(h, 1.0f, reset_text_scale, true);
         return true;
     }
@@ -155,7 +149,6 @@ static bool refresh_window_metrics_opts(ush_host *h, bool reset_text_scale) {
     h->pixel_h = ph;
     h->scale_x = (float)pw / (float)lw;
     h->scale_y = (float)ph / (float)lh;
-    publish_pixel_size_snapshot(h);
     update_text_scale_and_viewport(h, density, reset_text_scale, true);
     return true;
 }
@@ -227,9 +220,11 @@ void ush_host_discard_pending_records(ush_host *h) {
 static void close_vulkan_objects(ush_host *h) {
     ush_host_discard_pending_records(h);
     if (h->vk_core != NULL) {
-        umber_forget_record(h->vk_core, &h->scratch_record);
+        umber_forget_record(h->vk_core, &h->draw_records[0]);
+        umber_forget_record(h->vk_core, &h->draw_records[1]);
         umber_forget_record(h->vk_core, &h->capture_record);
     }
+    h->draw_record_idx = -1;
     if (h->vk_target != NULL) {
         umber_target_close(h->vk_target);
         h->vk_target = NULL;
@@ -453,6 +448,7 @@ static ush_status init_host_governor_and_cores(ush_host *h, const ush_host_confi
 }
 
 ush_status ush_host_open(const ush_host_config *cfg, ush_host **out) {
+    ush_host_drain_pending_sdl_teardowns();
     if (cfg == NULL || out == NULL || cfg->width <= 0 || cfg->height <= 0) {
         return USH_ERR_INVALID_ARG;
     }
@@ -485,8 +481,7 @@ ush_status ush_host_open(const ush_host_config *cfg, ush_host **out) {
     h->logical_h = cfg->height;
     h->pixel_w = cfg->width;
     h->pixel_h = cfg->height;
-    atomic_init(&h->snap_pixel_w, cfg->width);
-    atomic_init(&h->snap_pixel_h, cfg->height);
+    h->draw_record_idx = -1;
     h->scale_x = 1.0f;
     h->scale_y = 1.0f;
     h->text_scale = 1.0f;
@@ -572,17 +567,111 @@ void ush_host_exec_sdl_teardown(ush_sdl_teardown *td) {
     free(td);
 }
 
+#define USH_SDL_TEARDOWN_PROP "ush.host.sdl_teardown_queue"
+
+typedef struct ush_sdl_teardown_queue {
+    ush_sdl_teardown *head;
+    ush_sdl_teardown *tail;
+} ush_sdl_teardown_queue;
+
+static void SDLCALL sdl_teardown_queue_cleanup(void *userdata, void *value) {
+    (void)userdata;
+    ush_sdl_teardown_queue *q = value;
+    if (q == NULL) {
+        return;
+    }
+    ush_sdl_teardown *cur = q->head;
+    q->head = NULL;
+    q->tail = NULL;
+    while (cur != NULL) {
+        ush_sdl_teardown *next = cur->next;
+        free(cur);
+        cur = next;
+    }
+    free(q);
+}
+
+static void SDLCALL sdl_teardown_drain_cb(void *userdata) {
+    (void)userdata;
+    ush_host_drain_pending_sdl_teardowns();
+}
+
 static void SDLCALL sdl_teardown_main_cb(void *userdata) {
     ush_host_exec_sdl_teardown(userdata);
+    ush_host_drain_pending_sdl_teardowns();
+}
+
+void ush_host_drain_pending_sdl_teardowns(void) {
+    if (SDL_WasInit(SDL_INIT_VIDEO) == 0U || !SDL_IsMainThread()) {
+        return;
+    }
+    SDL_PropertiesID props = SDL_GetGlobalProperties();
+    if (props == 0U || !SDL_LockProperties(props)) {
+        return;
+    }
+    ush_sdl_teardown_queue *q = SDL_GetPointerProperty(props, USH_SDL_TEARDOWN_PROP, NULL);
+    if (q == NULL) {
+        SDL_UnlockProperties(props);
+        return;
+    }
+    ush_sdl_teardown *list = q->head;
+    q->head = NULL;
+    q->tail = NULL;
+    (void)SDL_ClearProperty(props, USH_SDL_TEARDOWN_PROP);
+    SDL_UnlockProperties(props);
+
+    while (list != NULL) {
+        ush_sdl_teardown *next = list->next;
+        list->next = NULL;
+        ush_host_exec_sdl_teardown(list);
+        list = next;
+    }
+}
+
+static bool retain_pending_sdl_teardown(ush_sdl_teardown *td) {
+    SDL_PropertiesID props = SDL_GetGlobalProperties();
+    if (props == 0U || !SDL_LockProperties(props)) {
+        return false;
+    }
+    ush_sdl_teardown_queue *q = SDL_GetPointerProperty(props, USH_SDL_TEARDOWN_PROP, NULL);
+    if (q == NULL) {
+        q = calloc(1U, sizeof *q);
+        if (q == NULL) {
+            SDL_UnlockProperties(props);
+            return false;
+        }
+        if (!SDL_SetPointerPropertyWithCleanup(props, USH_SDL_TEARDOWN_PROP, q, sdl_teardown_queue_cleanup, NULL)) {
+            SDL_UnlockProperties(props);
+            return false;
+        }
+    }
+    td->next = NULL;
+    if (q->tail != NULL) {
+        q->tail->next = td;
+    } else {
+        q->head = td;
+    }
+    q->tail = td;
+    SDL_UnlockProperties(props);
+    return true;
 }
 
 void ush_host_schedule_sdl_teardown(ush_sdl_teardown *td) {
     if (td == NULL) {
         return;
     }
-    if (!SDL_RunOnMainThread(sdl_teardown_main_cb, td, false)) {
-        free(td);
+    if (SDL_IsMainThread()) {
+        ush_host_exec_sdl_teardown(td);
+        ush_host_drain_pending_sdl_teardowns();
+        return;
     }
+    if (!retain_pending_sdl_teardown(td)) {
+        if (!SDL_RunOnMainThread(sdl_teardown_main_cb, td, false)) {
+            free(td);
+        }
+        return;
+    }
+    (void)SDL_RunOnMainThread(sdl_teardown_drain_cb, NULL, false);
 }
 
 void ush_host_close_backend_on_worker(ush_host *h) {
@@ -660,6 +749,7 @@ void ush_host_close(ush_host *h) {
     if (h->rt != NULL && ush_rt_is_worker_thread(h->rt)) {
         return;
     }
+    ush_host_drain_pending_sdl_teardowns();
     ush_sdl_teardown local_sdl = {0};
     bool detached_non_wsi_sdl = false;
     if (h->rt != NULL) {
@@ -781,12 +871,11 @@ static bool publish_geometry_if_changed(ush_host *h, const ush_geometry_snapshot
     if (!changed) {
         return false;
     }
-    publish_pixel_size_snapshot(h);
     clear_staged_pixels(h);
     uint64_t next_gen = atomic_fetch_add_explicit(&h->geometry_gen, UINT64_C(1), memory_order_acq_rel) + UINT64_C(1);
     h->stats.geometry_gen = next_gen;
     if (h->rt != NULL) {
-        ush_rt_on_geometry_change(h->rt, next_gen);
+        ush_rt_on_geometry_change(h->rt, h->pixel_w, h->pixel_h, next_gen);
     }
     return true;
 }
@@ -930,7 +1019,6 @@ ush_status ush_host_resize(ush_host *h, int width, int height) {
         h->pixel_h = height;
         h->scale_x = 1.0f;
         h->scale_y = 1.0f;
-        publish_pixel_size_snapshot(h);
         update_text_scale_and_viewport(h, 1.0f, false, true);
     }
     (void)publish_geometry_if_changed(h, &prev, reset_was_pending);
@@ -961,8 +1049,11 @@ static void reconcile_live_visibility(ush_host *h) {
 }
 
 static void drain_retired_sdl_owner(ush_host *h) {
-    if (h != NULL && h->rt != NULL && is_owner_thread(h)) {
-        ush_rt_drain_retired_sdl(h->rt);
+    if (h != NULL && is_owner_thread(h)) {
+        if (h->rt != NULL) {
+            ush_rt_drain_retired_sdl(h->rt);
+        }
+        ush_host_drain_pending_sdl_teardowns();
     }
 }
 
@@ -978,7 +1069,10 @@ bool ush_host_observe_window_event(ush_host *h, const SDL_Event *ev, bool *out_n
     bool is_render_ev = ev->type == SDL_EVENT_RENDER_TARGETS_RESET || ev->type == SDL_EVENT_RENDER_DEVICE_RESET ||
                         ev->type == SDL_EVENT_RENDER_DEVICE_LOST;
     if (is_render_ev) {
-        if (h->window != NULL && ev->render.windowID != 0U && ev->render.windowID != SDL_GetWindowID(h->window)) {
+        if (h->window == NULL) {
+            return false;
+        }
+        if (ev->render.windowID != 0U && ev->render.windowID != SDL_GetWindowID(h->window)) {
             return false;
         }
         if (ev->type == SDL_EVENT_RENDER_DEVICE_LOST) {
@@ -1492,30 +1586,48 @@ static bool draw_geometry_is_stale(void *ctx) {
     return atomic_load_explicit(st->geometry_gen, memory_order_acquire) != st->expected;
 }
 
-static void populate_vk_error(ush_host *h, ush_draw_outcome *out, const char *fallback) {
+static void populate_vk_loss_flags(ush_host *h, ush_draw_outcome *out) {
     umber_backend_info binfo = {0};
     if (h->vk_core != NULL && umber_query_backend_info(h->vk_core, &binfo)) {
         out->backend_lost = binfo.lost;
+    } else if (h->vk_backend != NULL) {
+        out->backend_lost = umber_backend_lost(h->vk_backend) != 0;
     }
     if (h->wsi_direct && h->vk_target != NULL) {
         out->surface_lost = umber_vulkan_surface_lost(h->vk_target) != 0;
     }
+}
+
+static void populate_vk_error(ush_host *h, ush_draw_outcome *out, const char *fallback) {
+    populate_vk_loss_flags(h, out);
     copy_error_str(out->error, sizeof out->error, h->vk_core != NULL ? umber_error(h->vk_core) : NULL, fallback);
     out->ok = false;
     out->fatal_error = true;
 }
 
-void ush_host_populate_resize_error(ush_host *h, ush_draw_outcome *out) {
-    if (h != NULL && h->vulkan_active && h->vk_core != NULL) {
-        populate_vk_error(h, out, "target resize failed");
-        return;
-    }
-    copy_error_str(out->error, sizeof out->error, "target resize failed", NULL);
+static void populate_vk_target_error(ush_host *h, ush_draw_outcome *out, const char *msg) {
+    populate_vk_loss_flags(h, out);
+    copy_error_str(out->error, sizeof out->error, msg, NULL);
     out->ok = false;
     out->fatal_error = true;
 }
 
-static void handle_wsi_draw_result(ush_host *h, umber_record *rec, bool tracking, uint64_t prev_gpu_ns,
+void ush_host_populate_resize_error(ush_host *h, ush_draw_outcome *out) {
+    if (h != NULL && h->vulkan_active) {
+        populate_vk_loss_flags(h, out);
+    }
+    const char *msg = "target resize failed";
+    if (out->backend_lost) {
+        msg = "target resize failed: Vulkan backend lost";
+    } else if (out->surface_lost) {
+        msg = "target resize failed: Vulkan surface lost";
+    }
+    copy_error_str(out->error, sizeof out->error, msg, NULL);
+    out->ok = false;
+    out->fatal_error = true;
+}
+
+static void handle_wsi_draw_result(ush_host *h, umber_record *rec, int rec_idx, bool tracking, uint64_t prev_gpu_ns,
                                    bool prev_overrun, uint64_t t0, ush_draw_outcome *out) {
     bool flag_busy = (rec->flags & UMBER_RECORD_BUSY) != 0U;
     bool flag_skip = (rec->flags & UMBER_RECORD_SKIPPED) != 0U;
@@ -1555,7 +1667,7 @@ static void handle_wsi_draw_result(ush_host *h, umber_record *rec, bool tracking
         umber_forget_record(h->vk_core, rec);
     } else if (tracking) {
         (void)ush_host_enqueue_pending_record(h, rec, rec->lenses, h->policy_epoch, cur_gen);
-        memset(rec, 0, sizeof *rec);
+        h->draw_record_idx = rec_idx;
     } else {
         umber_forget_record(h->vk_core, rec);
     }
@@ -1595,7 +1707,7 @@ static void handle_offscreen_vk_present(ush_host *h, umber_record *rec, uint64_t
         umber_target_size(h->vk_target, &cw, &ch);
         if (!ush_host_ensure_cpu_buf(h, cw, ch) ||
             !umber_target_read(h->vk_target, h->cpu_rgba, (size_t)cw * (size_t)ch * 4U)) {
-            populate_vk_error(h, out, "reading offscreen Vulkan window pixels failed");
+            populate_vk_target_error(h, out, "reading offscreen Vulkan window pixels failed");
             out->wall_ns = ush_host_now_ns() - t0;
             return;
         }
@@ -1641,7 +1753,8 @@ static void draw_vulkan_exec(ush_host *h, const umber_frame *frame, uint64_t exp
         }
     }
 
-    umber_record *rec = &h->scratch_record;
+    int rec_idx = h->draw_record_idx == 0 ? 1 : 0;
+    umber_record *rec = &h->draw_records[rec_idx];
     memset(rec, 0, sizeof *rec);
     if (!h->wsi_direct && !h->offscreen) {
         umber_target_capture(h->vk_target);
@@ -1672,7 +1785,7 @@ static void draw_vulkan_exec(ush_host *h, const umber_frame *frame, uint64_t exp
 
     out->cpu_ns = record_cpu_ns(rec);
     if (h->wsi_direct) {
-        handle_wsi_draw_result(h, rec, tracking, prev_gpu_ns, prev_overrun, t0, out);
+        handle_wsi_draw_result(h, rec, rec_idx, tracking, prev_gpu_ns, prev_overrun, t0, out);
     } else {
         handle_offscreen_vk_present(h, rec, expected_geometry_gen, t0, out);
     }
@@ -1987,7 +2100,7 @@ void ush_host_clear_glass_override(ush_host *h) {
 }
 
 static ush_status capture_vulkan_rgba_exec(ush_host *h, const umber_frame *frame, uint8_t **out_rgba, int *out_w,
-                                           int *out_h) {
+                                           int *out_h, ush_draw_outcome *out_err) {
     ush_host_poll_pending_records(h, NULL, NULL);
     int cap_fmt = 0;
     if (h->wsi_direct) {
@@ -2002,6 +2115,9 @@ static ush_status capture_vulkan_rgba_exec(ush_host *h, const umber_frame *frame
     umber_record *rec = &h->capture_record;
     memset(rec, 0, sizeof *rec);
     if (!umber_draw(h->vk_core, h->vk_target, frame, rec)) {
+        if (out_err != NULL) {
+            populate_vk_error(h, out_err, "umber_draw failed");
+        }
         umber_forget_record(h->vk_core, rec);
         return USH_ERR_UNAVAILABLE;
     }
@@ -2011,6 +2127,9 @@ static ush_status capture_vulkan_rgba_exec(ush_host *h, const umber_frame *frame
         return USH_ERR_UNAVAILABLE;
     }
     if (!umber_finish(h->vk_core, rec)) {
+        if (out_err != NULL) {
+            populate_vk_error(h, out_err, "umber_finish failed");
+        }
         umber_forget_record(h->vk_core, rec);
         return USH_ERR_UNAVAILABLE;
     }
@@ -2020,6 +2139,9 @@ static ush_status capture_vulkan_rgba_exec(ush_host *h, const umber_frame *frame
     int ch = 0;
     if (h->wsi_direct) {
         if (!umber_target_captured(h->vk_target, &cw, &ch)) {
+            if (out_err != NULL) {
+                populate_vk_target_error(h, out_err, "capturing Vulkan window pixels failed");
+            }
             return USH_ERR_UNAVAILABLE;
         }
     } else {
@@ -2035,6 +2157,9 @@ static ush_status capture_vulkan_rgba_exec(ush_host *h, const umber_frame *frame
         return USH_ERR_NO_MEMORY;
     }
     if (!umber_target_read(h->vk_target, rgba, bytes)) {
+        if (out_err != NULL) {
+            populate_vk_target_error(h, out_err, "reading Vulkan capture pixels failed");
+        }
         free(rgba);
         return USH_ERR_UNAVAILABLE;
     }
@@ -2050,17 +2175,23 @@ static ush_status capture_vulkan_rgba_exec(ush_host *h, const umber_frame *frame
 }
 
 ush_status ush_host_capture_exec(ush_host *h, const umber_frame *frame, int pixel_w, int pixel_h, uint8_t **out_rgba,
-                                 int *out_w, int *out_h) {
+                                 int *out_w, int *out_h, ush_draw_outcome *out_err) {
+    if (out_err != NULL) {
+        *out_err = (ush_draw_outcome){0};
+    }
     if (h == NULL || frame == NULL || pixel_w <= 0 || pixel_h <= 0) {
         return USH_ERR_INVALID_ARG;
     }
     if (h->draw_pixel_w != pixel_w || h->draw_pixel_h != pixel_h) {
         if (!ush_host_apply_resize_exec(h, pixel_w, pixel_h)) {
+            if (out_err != NULL) {
+                ush_host_populate_resize_error(h, out_err);
+            }
             return USH_ERR_UNAVAILABLE;
         }
     }
     if (h->vulkan_active && h->vk_core != NULL && h->vk_target != NULL) {
-        return capture_vulkan_rgba_exec(h, frame, out_rgba, out_w, out_h);
+        return capture_vulkan_rgba_exec(h, frame, out_rgba, out_w, out_h, out_err);
     }
     if (h->cpu != NULL) {
         if ((size_t)pixel_w > SIZE_MAX / 4U / (size_t)pixel_h) {
@@ -2084,6 +2215,9 @@ ush_status ush_host_capture_exec(ush_host *h, const umber_frame *frame, int pixe
 
 ush_status ush_host_capture_rgba_timeout(ush_host *h, const umber_frame *frame, uint64_t timeout_ns, uint8_t **out_rgba,
                                          int *out_w, int *out_h) {
+    struct timespec deadline = {0};
+    clock_gettime(CLOCK_MONOTONIC, &deadline);
+    ush_host_add_ns_to_timespec(&deadline, timeout_ns);
     if (h == NULL || frame == NULL || out_rgba == NULL || out_w == NULL || out_h == NULL) {
         return USH_ERR_INVALID_ARG;
     }
@@ -2096,9 +2230,7 @@ ush_status ush_host_capture_rgba_timeout(ush_host *h, const umber_frame *frame, 
     if (is_owner_thread(h)) {
         reconcile_live_visibility(h);
     }
-    int pw = atomic_load_explicit(&h->snap_pixel_w, memory_order_acquire);
-    int ph = atomic_load_explicit(&h->snap_pixel_h, memory_order_acquire);
-    return ush_rt_capture_rgba(h->rt, frame, pw, ph, ush_host_geometry_gen(h), timeout_ns, out_rgba, out_w, out_h);
+    return ush_rt_capture_rgba(h->rt, frame, timeout_ns, &deadline, out_rgba, out_w, out_h);
 }
 
 ush_status ush_host_capture_rgba(ush_host *h, const umber_frame *frame, uint8_t **out_rgba, int *out_w, int *out_h) {
@@ -2115,7 +2247,12 @@ ush_status ush_host_capture_rgba(ush_host *h, const umber_frame *frame, uint8_t 
     if (!h->drawable) {
         return USH_ERR_UNAVAILABLE;
     }
-    return ush_host_capture_exec(h, frame, h->pixel_w, h->pixel_h, out_rgba, out_w, out_h);
+    ush_draw_outcome cap_err = {0};
+    ush_status st = ush_host_capture_exec(h, frame, h->pixel_w, h->pixel_h, out_rgba, out_w, out_h, &cap_err);
+    if (st != USH_OK && (cap_err.backend_lost || cap_err.surface_lost)) {
+        record_sync_failure(h, cap_err.error, cap_err.backend_lost, cap_err.surface_lost);
+    }
+    return st;
 }
 
 static ush_status write_png_stream(FILE *fp, const uint8_t *rgba, int w, int h_px) {

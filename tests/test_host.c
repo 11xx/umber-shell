@@ -1145,9 +1145,9 @@ static void test_governor_default_off_and_precedence(const ush_font_set *fonts) 
         .lens_count = 1U,
         .clear = ush_rgba_pack(20U, 24U, 32U, 255U),
     };
-    memset(&h->scratch_record, 0, sizeof h->scratch_record);
-    assert(umber_draw(h->vk_core, h->vk_target, &ep_frame, &h->scratch_record));
-    assert(ush_host_enqueue_pending_record(h, &h->scratch_record, 1U, h->policy_epoch, h->device_generation));
+    memset(&h->draw_records[0], 0, sizeof h->draw_records[0]);
+    assert(umber_draw(h->vk_core, h->vk_target, &ep_frame, &h->draw_records[0]));
+    assert(ush_host_enqueue_pending_record(h, &h->draw_records[0], 1U, h->policy_epoch, h->device_generation));
     uint64_t old_epoch = h->policy_epoch;
     ush_host_set_governor_enabled(h, false);
     ush_host_set_governor_enabled(h, true);

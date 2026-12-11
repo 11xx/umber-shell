@@ -175,7 +175,8 @@ void ush_host_clear_glass_override(ush_host *h);
 
 /* Captures RGBA8 pixels (threaded hosts use default timeout; nonthreaded hosts run on owner thread). */
 ush_status ush_host_capture_rgba(ush_host *h, const umber_frame *frame, uint8_t **out_rgba, int *out_w, int *out_h);
-/* Bounded capture up to TIMEOUT_NS; requires use_render_thread (returns USH_ERR_UNAVAILABLE otherwise). */
+/* Bounded capture up to TIMEOUT_NS (including preparation); requires use_render_thread.
+ * Callers must keep H open until call entry; concurrent ush_host_close() cancels safely. */
 ush_status ush_host_capture_rgba_timeout(ush_host *h, const umber_frame *frame, uint64_t timeout_ns, uint8_t **out_rgba,
                                          int *out_w, int *out_h);
 ush_status ush_host_save_png(ush_host *h, const uint8_t *rgba, int width, int height, const char *path);

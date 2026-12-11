@@ -1,4 +1,4 @@
-#include <umber-shell/host.h>
+#include "ush_host_internal.h"
 
 static bool is_resize_event(Uint32 type) {
     return type == SDL_EVENT_WINDOW_RESIZED || type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED;
@@ -56,6 +56,7 @@ static void coalesce_window_resize(ush_event_queue *q, SDL_Event *out) {
 }
 
 bool ush_event_poll_coalesced(ush_event_queue *q, SDL_Event *out) {
+    ush_host_drain_pending_sdl_teardowns();
     if (q == NULL || out == NULL) {
         return false;
     }

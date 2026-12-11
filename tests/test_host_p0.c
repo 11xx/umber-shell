@@ -32,6 +32,7 @@ static _Atomic int g_fake_pw = 0;
 static _Atomic int g_fake_ph = 0;
 static _Atomic int g_fake_density_milli = 1000;
 static _Atomic bool g_fail_create_window = false;
+static _Atomic bool g_fail_run_on_main_thread = false;
 static _Atomic uint64_t g_order_seq = 0U;
 static _Atomic uint64_t g_last_target_close_seq = 0U;
 static _Atomic uint64_t g_target_close_calls = 0U;
@@ -183,6 +184,17 @@ SDL_Window *SDL_CreateWindow(const char *title, int w, int h, SDL_WindowFlags fl
         return NULL;
     }
     return real_create != NULL ? real_create(title, w, h, flags) : NULL;
+}
+
+bool SDL_RunOnMainThread(SDL_MainThreadCallback callback, void *userdata, bool wait_complete) {
+    typedef bool (*real_fn)(SDL_MainThreadCallback, void *, bool);
+    real_fn real_run = NULL;
+    void *sym = dlsym(RTLD_NEXT, "SDL_RunOnMainThread");
+    memcpy(&real_run, &sym, sizeof real_run);
+    if (atomic_load_explicit(&g_fail_run_on_main_thread, memory_order_acquire)) {
+        return false;
+    }
+    return real_run != NULL && real_run(callback, userdata, wait_complete);
 }
 
 void SDL_DestroyWindow(SDL_Window *window) {
@@ -1539,10 +1551,35 @@ static void test_p0_7_staging_deadlines_and_captures(const ush_font_set *fonts) 
     pthread_cond_destroy(&cgate.cv);
     pthread_mutex_destroy(&cgate.mu);
 
-    /* Close while a capture caller is actively blocked on cap_cv completes safely with zero UAF. */
+    /* 4b. Allowed order: capture completes successfully before host close. */
+    p0_stall_gate ok_gate;
+    p0_stall_gate_init(&ok_gate);
+    ush_host_set_present_wait_hook(h, on_p0_stall_wait, &ok_gate, UINT64_C(5000000000));
+    assert(ush_host_submit_frame(h, &frame) == USH_OK);
+    wait_gate_entered(&ok_gate);
+    ser = ush_rt_capture_serial(h->rt);
+    p0_cap_thread_args ok_cap = {.host = h, .frame = &frame, .timeout_ns = UINT64_C(2000000000)};
+    pthread_t ok_tid;
+    assert(pthread_create(&ok_tid, NULL, cap_thread_fn, &ok_cap) == 0);
+    assert(ush_rt_wait_capture_serial(h->rt, ser + 1U, UINT64_C(5000000000)));
+    assert(ush_rt_ref_count(h->rt) == 3U);
+    release_gate_and_wait_exit(&ok_gate);
+    ush_host_set_present_wait_hook(h, NULL, NULL, 0U);
+    assert(ush_host_wait_idle(h) == USH_OK);
+    assert(pthread_join(ok_tid, NULL) == 0);
+    assert(ok_cap.status == USH_OK && ok_cap.rgba != NULL);
+    free(ok_cap.rgba);
+    assert(ush_rt_ref_count(h->rt) == 2U);
+    p0_stall_gate_deinit(&ok_gate);
+
+    /* 4c. Deterministic cancellation: hold worker across close, verify cancel before release + destroy rendezvous. */
     p0_stall_gate cclose_gate;
     p0_stall_gate_init(&cclose_gate);
+    p0_destroyed_signal cclose_dsig;
+    p0_destroyed_signal_init(&cclose_dsig);
     ush_host_set_present_wait_hook(h, on_p0_stall_wait, &cclose_gate, UINT64_C(5000000000));
+    ush_host_set_destroyed_hook(h, on_p0_host_destroyed, &cclose_dsig);
+    ush_host_set_close_timeout(h, UINT64_C(15000000));
     assert(ush_host_submit_frame(h, &frame) == USH_OK);
     wait_gate_entered(&cclose_gate);
     ser = ush_rt_capture_serial(h->rt);
@@ -1550,10 +1587,12 @@ static void test_p0_7_staging_deadlines_and_captures(const ush_font_set *fonts) 
     pthread_t ccap_tid;
     assert(pthread_create(&ccap_tid, NULL, cap_thread_fn, &close_cap) == 0);
     assert(ush_rt_wait_capture_serial(h->rt, ser + 1U, UINT64_C(5000000000)));
-    release_gate_and_wait_exit(&cclose_gate);
     ush_host_close(h);
     assert(pthread_join(ccap_tid, NULL) == 0);
     assert(close_cap.status == USH_ERR_UNAVAILABLE && close_cap.rgba == NULL);
+    release_gate_and_wait_exit(&cclose_gate);
+    wait_host_destroyed(&cclose_dsig);
+    p0_destroyed_signal_deinit(&cclose_dsig);
     p0_stall_gate_deinit(&cclose_gate);
 
     /* 5. Nonthreaded capture_rgba_timeout rejects unsupported timed mode immediately. */
@@ -1762,6 +1801,236 @@ static void test_p0_8_fifo_reset_render_and_errors(const ush_font_set *fonts) {
     printf("OK: P0 #6-#8 teardown, staging, capture, FIFO, reset, and error regressions passed\n");
 }
 
+typedef struct p0_extent_race_args {
+    ush_host *host;
+    const umber_frame *frame;
+    _Atomic bool stop;
+    _Atomic uint64_t ok_count;
+} p0_extent_race_args;
+
+static void *extent_race_cap_fn(void *arg) {
+    p0_extent_race_args *a = arg;
+    while (!atomic_load_explicit(&a->stop, memory_order_acquire)) {
+        uint8_t *rgba = NULL;
+        int w = 0;
+        int h_px = 0;
+        ush_status st = ush_host_capture_rgba_timeout(a->host, a->frame, UINT64_C(200000000), &rgba, &w, &h_px);
+        if (st == USH_OK) {
+            assert((w == 64 && h_px == 48) || (w == 96 && h_px == 72));
+            free(rgba);
+            atomic_fetch_add_explicit(&a->ok_count, UINT64_C(1), memory_order_acq_rel);
+        }
+    }
+    return NULL;
+}
+
+static void test_p0_9_round2_regressions(const ush_font_set *fonts) {
+    assert(SDL_SetHintWithPriority(SDL_HINT_VIDEO_DRIVER, "dummy", SDL_HINT_OVERRIDE));
+    reset_sdl_overrides();
+    umber_frame frame = {.clear = ush_rgba_pack(40U, 140U, 200U, 255U)};
+
+    /* 1. Rejected SDL_RunOnMainThread retains abandoned WSI windows until owner-thread cleanup drains them. */
+    ush_host_config vk_cfg = ush_host_config_default();
+    vk_cfg.width = 64;
+    vk_cfg.height = 48;
+    vk_cfg.backend = USH_BACKEND_VULKAN;
+    vk_cfg.offscreen = true;
+    vk_cfg.use_render_thread = true;
+    vk_cfg.faces = fonts->faces;
+    vk_cfg.face_count = fonts->count;
+
+    ush_host *vh = NULL;
+    assert(ush_host_open(&vk_cfg, &vh) == USH_OK);
+    assert(SDL_InitSubSystem(SDL_INIT_VIDEO));
+    assert(SDL_InitSubSystem(SDL_INIT_VIDEO));
+    SDL_Window *host_win = SDL_CreateWindow("abandoned-host-wsi", 64, 48, 0);
+    SDL_Window *ext_win = SDL_CreateWindow("abandoned-studio-wsi", 64, 48, 0);
+    assert(host_win != NULL && ext_win != NULL);
+    SDL_WindowID host_wid = SDL_GetWindowID(host_win);
+    SDL_WindowID ext_wid = SDL_GetWindowID(ext_win);
+    vh->window = host_win;
+    vh->sdl_video_inited = true;
+    vh->wsi_direct = true;
+    vh->wsi_teardown = calloc(1U, sizeof *vh->wsi_teardown);
+    assert(vh->wsi_teardown != NULL);
+
+    p0_stall_gate rej_gate;
+    p0_stall_gate_init(&rej_gate);
+    p0_destroyed_signal rej_dsig;
+    p0_destroyed_signal_init(&rej_dsig);
+    ush_host_set_present_wait_hook(vh, on_p0_stall_wait, &rej_gate, UINT64_C(5000000000));
+    ush_host_set_destroyed_hook(vh, on_p0_host_destroyed, &rej_dsig);
+    ush_host_set_close_timeout(vh, UINT64_C(15000000));
+    assert(ush_host_submit_frame(vh, &frame) == USH_OK);
+    wait_gate_entered(&rej_gate);
+
+    char why[128] = "";
+    umber_target *ext_target = umber_offscreen_target(ush_host_vk_backend(vh), 64, 48, why, sizeof why);
+    assert(ext_target != NULL);
+    ush_rt_ext_vk_handle *prep = ush_rt_prepare_external_vk_close();
+    assert(prep != NULL);
+    bool handed_off = false;
+    assert(ush_rt_close_external_vk_bounded(vh->rt, prep, ext_target, NULL, ext_win, false, true, UINT64_C(15000000),
+                                            &handed_off));
+    assert(handed_off);
+
+    uint64_t tc0 = atomic_load_explicit(&g_target_close_calls, memory_order_acquire);
+    uint64_t dw0 = atomic_load_explicit(&g_sdl_destroy_win_calls, memory_order_acquire);
+    atomic_store_explicit(&g_fail_run_on_main_thread, true, memory_order_release);
+    ush_host_close(vh);
+    release_gate_and_wait_exit(&rej_gate);
+    wait_host_destroyed(&rej_dsig);
+    assert(atomic_load_explicit(&g_target_close_calls, memory_order_acquire) == tc0 + 2U);
+    assert(atomic_load_explicit(&g_sdl_destroy_win_calls, memory_order_acquire) == dw0);
+    assert(SDL_GetWindowFromID(host_wid) == host_win && SDL_GetWindowFromID(ext_wid) == ext_win);
+    assert(SDL_WasInit(SDL_INIT_VIDEO) != 0U);
+
+    /* Owner-thread event loop / host drain reclaims both retained windows and releases SDL video. */
+    atomic_store_explicit(&g_fail_run_on_main_thread, false, memory_order_release);
+    ush_event_queue drain_q = {0};
+    SDL_Event drain_ev = {0};
+    (void)ush_event_poll_coalesced(&drain_q, &drain_ev);
+    assert(atomic_load_explicit(&g_sdl_destroy_win_calls, memory_order_acquire) == dw0 + 2U);
+    assert(SDL_GetWindowFromID(host_wid) == NULL && SDL_GetWindowFromID(ext_wid) == NULL);
+    assert(SDL_WasInit(SDL_INIT_VIDEO) == 0U);
+    p0_destroyed_signal_deinit(&rej_dsig);
+    p0_stall_gate_deinit(&rej_gate);
+
+    /* 2. Tracked WSI frame enqueue preserves Umber's last visible record for umber_finish(core, NULL). */
+    vk_cfg.use_render_thread = false;
+    vk_cfg.enable_governor = false;
+    assert(ush_host_open(&vk_cfg, &vh) == USH_OK);
+    ush_host_set_gpu_timing_enabled(vh, true);
+    vh->wsi_direct = true;
+    atomic_store_explicit(&g_force_wsi_presented, true, memory_order_release);
+    ush_draw_outcome wout = {0};
+    ush_host_draw_frame_exec(vh, &frame, 0U, &wout);
+    assert(wout.ok && wout.presented);
+    assert(vh->pending_count == 1 && vh->pending_records[vh->pending_head].valid);
+    assert(umber_finish(ush_host_vk_core(vh), NULL) == 1);
+    atomic_store_explicit(&g_force_wsi_presented, false, memory_order_release);
+    vh->wsi_direct = false;
+    ush_host_close(vh);
+
+    /* 3. Coherent geometry snapshot prevents torn extents during concurrent resize and capture, and pre-expired
+     * capture deadline aborts before submitting work. */
+    ush_host_config cpu_cfg = ush_host_config_default();
+    cpu_cfg.width = 64;
+    cpu_cfg.height = 48;
+    cpu_cfg.backend = USH_BACKEND_CPU;
+    cpu_cfg.offscreen = true;
+    cpu_cfg.use_render_thread = true;
+    cpu_cfg.faces = fonts->faces;
+    cpu_cfg.face_count = fonts->count;
+
+    ush_host *ch = NULL;
+    assert(ush_host_open(&cpu_cfg, &ch) == USH_OK);
+    uint64_t ser0 = ush_rt_capture_serial(ch->rt);
+    uint8_t *exp_rgba = NULL;
+    int exp_w = 0;
+    int exp_h = 0;
+    assert(ush_host_capture_rgba_timeout(ch, &frame, 0U, &exp_rgba, &exp_w, &exp_h) == USH_ERR_TIMEOUT);
+    assert(exp_rgba == NULL && ush_rt_capture_serial(ch->rt) == ser0);
+    struct timespec past_dl = {0};
+    clock_gettime(CLOCK_MONOTONIC, &past_dl);
+    if (past_dl.tv_sec > 0) {
+        past_dl.tv_sec -= 1;
+    }
+    assert(ush_rt_capture_rgba(ch->rt, &frame, UINT64_C(10000000), &past_dl, &exp_rgba, &exp_w, &exp_h) ==
+           USH_ERR_TIMEOUT);
+    assert(exp_rgba == NULL && ush_rt_capture_serial(ch->rt) == ser0 && ush_rt_ref_count(ch->rt) == 2U);
+
+    p0_extent_race_args race = {.host = ch, .frame = &frame};
+    atomic_init(&race.stop, false);
+    atomic_init(&race.ok_count, 0U);
+    pthread_t race_tid;
+    assert(pthread_create(&race_tid, NULL, extent_race_cap_fn, &race) == 0);
+    for (int i = 0; i < 60; i++) {
+        assert(ush_host_resize(ch, (i % 2 == 0) ? 96 : 64, (i % 2 == 0) ? 72 : 48) == USH_OK);
+    }
+    atomic_store_explicit(&race.stop, true, memory_order_release);
+    assert(pthread_join(race_tid, NULL) == 0);
+    assert(ush_rt_ref_count(ch->rt) == 2U);
+    ush_host_close(ch);
+
+    /* 4. Capture-origin terminal Vulkan loss latches worker_failed + wake, reports resize diagnostic (not stale core
+     * error), rejects post-failure image uploads, and still drains external target close. */
+    vk_cfg.use_render_thread = true;
+    assert(ush_host_open(&vk_cfg, &vh) == USH_OK);
+    p0_wake_probe cap_wake = {0};
+    atomic_init(&cap_wake.calls, 0U);
+    ush_host_set_wake_callback(vh, on_p0_wake, &cap_wake);
+
+    umber_record bogus = {0};
+    assert(umber_finish(ush_host_vk_core(vh), &bogus) == 0);
+    assert(strstr(umber_error(ush_host_vk_core(vh)), "record") != NULL);
+
+    atomic_store_explicit(&g_fail_target_resize, true, memory_order_release);
+    atomic_store_explicit(&g_fake_backend_lost, true, memory_order_release);
+    atomic_store_explicit(&g_fake_dev_gen, 0U, memory_order_release);
+    atomic_store_explicit(&g_override_backend_info, true, memory_order_release);
+
+    assert(ush_host_resize(vh, 96, 72) == USH_OK);
+    uint8_t *lost_rgba = NULL;
+    int lw = 0;
+    int lh = 0;
+    assert(ush_host_capture_rgba_timeout(vh, &frame, UINT64_C(2000000000), &lost_rgba, &lw, &lh) ==
+           USH_ERR_UNAVAILABLE);
+    assert(lost_rgba == NULL);
+    assert(ush_host_wait_idle(vh) == USH_OK);
+
+    bool blost = false;
+    bool slost = false;
+    char errbuf[128] = "";
+    assert(ush_host_take_worker_failure(vh, errbuf, sizeof errbuf, &blost, &slost) && blost);
+    assert(strstr(errbuf, "resize") != NULL && strstr(errbuf, "record") == NULL);
+    assert(atomic_load_explicit(&cap_wake.calls, memory_order_acquire) == 1U);
+    assert(ush_host_submit_frame(vh, &frame) == USH_ERR_UNAVAILABLE);
+    assert(atomic_load_explicit(&cap_wake.calls, memory_order_acquire) == 1U);
+
+    uint8_t px[4] = {255U, 0U, 0U, 255U};
+    assert(ush_host_set_image(vh, 1U, 1, 1, px) == USH_ERR_UNAVAILABLE);
+
+    umber_target *post_fail_ext = umber_offscreen_target(ush_host_vk_backend(vh), 32, 32, why, sizeof why);
+    assert(post_fail_ext != NULL);
+    ush_rt_ext_vk_handle *pf_prep = ush_rt_prepare_external_vk_close();
+    assert(pf_prep != NULL);
+    uint64_t tc_pf = atomic_load_explicit(&g_target_close_calls, memory_order_acquire);
+    assert(ush_rt_close_external_vk_bounded(vh->rt, pf_prep, post_fail_ext, NULL, NULL, false, false,
+                                            UINT64_C(2000000000), NULL));
+    assert(ush_host_wait_idle(vh) == USH_OK);
+    assert(atomic_load_explicit(&g_target_close_calls, memory_order_acquire) == tc_pf + 1U);
+
+    atomic_store_explicit(&g_fail_target_resize, false, memory_order_release);
+    atomic_store_explicit(&g_override_backend_info, false, memory_order_release);
+    ush_host_close(vh);
+
+    /* 5. Offscreen host ignores foreign window SDL_EVENT_RENDER_DEVICE_RESET / TARGETS_RESET / DEVICE_LOST. */
+    ush_host_config off_cfg = cpu_cfg;
+    off_cfg.use_render_thread = false;
+    off_cfg.offscreen = true;
+    ush_host_config win_cfg = off_cfg;
+    win_cfg.offscreen = false;
+    ush_host *oh = NULL;
+    ush_host *wh = NULL;
+    assert(ush_host_open(&off_cfg, &oh) == USH_OK);
+    assert(ush_host_open(&win_cfg, &wh) == USH_OK);
+    SDL_WindowID foreign_wid = SDL_GetWindowID(ush_host_window(wh));
+    assert(foreign_wid != 0U);
+    Uint32 render_evs[3] = {SDL_EVENT_RENDER_DEVICE_RESET, SDL_EVENT_RENDER_TARGETS_RESET,
+                            SDL_EVENT_RENDER_DEVICE_LOST};
+    for (int i = 0; i < 3; i++) {
+        SDL_Event rev = {.render = {.type = render_evs[i], .windowID = foreign_wid}};
+        bool needs_redraw = true;
+        assert(!ush_host_observe_window_event(oh, &rev, &needs_redraw));
+        assert(!needs_redraw);
+    }
+    ush_host_close(wh);
+    ush_host_close(oh);
+
+    printf("OK: P0 #9 Round 2 regressions passed\n");
+}
+
 int main(void) {
     const char *pin_icd = getenv("USH_PIN_VK_ICD");
     if (pin_icd != NULL && pin_icd[0] != '\0') {
@@ -1783,6 +2052,7 @@ int main(void) {
     test_p0_6_teardown_ordering_and_abandonment(&fonts);
     test_p0_7_staging_deadlines_and_captures(&fonts);
     test_p0_8_fifo_reset_render_and_errors(&fonts);
+    test_p0_9_round2_regressions(&fonts);
 
     ush_font_set_deinit(&fonts);
     SDL_Quit();

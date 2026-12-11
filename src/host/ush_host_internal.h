@@ -25,12 +25,14 @@ enum {
 
 typedef struct ush_render_thread ush_render_thread;
 typedef struct ush_draw_outcome ush_draw_outcome;
+typedef struct ush_rt_ext_vk_handle ush_rt_ext_vk_handle;
 
 typedef int (*ush_present_wait_fn)(void *user_data, umber_target *target, uint32_t max_in_flight, uint64_t timeout_ns);
 typedef umber_poll_status (*ush_poll_record_fn)(void *user_data, umber *core, umber_record *record);
 typedef void (*ush_draw_exec_fn)(void *user_data, ush_host *h, const umber_frame *frame, uint64_t expected_geometry_gen,
                                  ush_draw_outcome *out);
 typedef bool (*ush_present_blit_fn)(void *user_data, SDL_Window *window, const uint8_t *rgba, int w, int h_px);
+typedef void (*ush_host_destroyed_fn)(void *user_data);
 
 struct ush_draw_outcome {
     bool ok;
@@ -61,6 +63,15 @@ typedef struct ush_pending_record {
     bool valid;
 } ush_pending_record;
 
+typedef struct ush_sdl_teardown {
+    struct ush_sdl_teardown *next;
+    SDL_Window *window;
+    SDL_Renderer *renderer;
+    SDL_Texture *texture;
+    bool sdl_vulkan_loaded;
+    bool sdl_video_inited;
+} ush_sdl_teardown;
+
 typedef struct ush_present_staging {
     pthread_mutex_t mu;
     bool mu_ready;
@@ -68,6 +79,7 @@ typedef struct ush_present_staging {
     size_t cap;
     int width;
     int height;
+    uint64_t geometry_gen;
     uint64_t present_gen;
     bool ready;
 } ush_present_staging;
@@ -90,13 +102,18 @@ struct ush_host {
     int sdl_tex_w;
     int sdl_tex_h;
     bool sdl_renderer_failed;
+    ush_sdl_teardown *wsi_teardown;
 
+    pthread_t owner_thread;
     int logical_w;
     int logical_h;
     int pixel_w;
     int pixel_h;
+    _Atomic int snap_pixel_w;
+    _Atomic int snap_pixel_h;
     int draw_pixel_w;
     int draw_pixel_h;
+    uint64_t draw_present_gen;
     float scale_x;
     float scale_y;
     float text_scale;
@@ -105,6 +122,7 @@ struct ush_host {
     float viewport_h;
     _Atomic uint64_t geometry_gen;
     _Atomic uint64_t present_gen;
+    _Atomic bool drawable_snapshot;
     bool drawable;
 
     ush_host_wake_fn wake_fn;
@@ -118,6 +136,8 @@ struct ush_host {
     void *draw_exec_user_data;
     ush_present_blit_fn present_blit_fn;
     void *present_blit_user_data;
+    ush_host_destroyed_fn destroyed_fn;
+    void *destroyed_user_data;
     uint64_t close_timeout_ns;
 
     umber *measure_core;
@@ -181,17 +201,22 @@ void ush_host_draw_frame_exec(ush_host *h, const umber_frame *frame, uint64_t ex
                               ush_draw_outcome *out);
 ush_status ush_host_capture_exec(ush_host *h, const umber_frame *frame, int pixel_w, int pixel_h, uint8_t **out_rgba,
                                  int *out_w, int *out_h);
+void ush_host_populate_resize_error(ush_host *h, ush_draw_outcome *out);
 void ush_host_record_stats_outcome(ush_host_stats *stats, const ush_draw_outcome *out);
-void ush_host_destroy_abandoned(ush_host *h);
+void ush_host_close_backend_on_worker(ush_host *h);
+void ush_host_destroy_abandoned(ush_host *h, ush_host_destroyed_fn *out_fn, void **out_ud);
+void ush_host_exec_sdl_teardown(ush_sdl_teardown *td);
+void ush_host_schedule_sdl_teardown(ush_sdl_teardown *td);
 
 void ush_host_set_present_wait_hook(ush_host *h, ush_present_wait_fn fn, void *user_data, uint64_t timeout_ns);
 void ush_host_set_poll_record_hook(ush_host *h, ush_poll_record_fn fn, void *user_data);
 void ush_host_set_draw_exec_hook(ush_host *h, ush_draw_exec_fn fn, void *user_data);
 void ush_host_set_present_blit_hook(ush_host *h, ush_present_blit_fn fn, void *user_data);
+void ush_host_set_destroyed_hook(ush_host *h, ush_host_destroyed_fn fn, void *user_data);
 void ush_host_set_close_timeout(ush_host *h, uint64_t timeout_ns);
 
 ush_status ush_rt_open(ush_host *h, ush_render_thread **out);
-bool ush_rt_close(ush_render_thread *rt, uint64_t timeout_ns);
+bool ush_rt_close(ush_render_thread *rt, uint64_t timeout_ns, ush_sdl_teardown *abandoned_wsi_td);
 bool ush_rt_is_worker_thread(const ush_render_thread *rt);
 ush_status ush_rt_submit_frame(ush_render_thread *rt, const umber_frame *frame, int pixel_w, int pixel_h,
                                uint64_t geometry_gen);
@@ -203,13 +228,22 @@ void ush_rt_drop_image(ush_render_thread *rt, uint32_t slot);
 void ush_rt_set_text_optics(ush_render_thread *rt, umber_text_optics optics);
 void ush_rt_set_glass_policy(ush_render_thread *rt, bool enable_governor, bool gpu_timing, bool manual_override,
                              umber_glass manual_mode, bool force_reset);
-void ush_rt_close_external_vk(ush_render_thread *rt, umber_target *target, umber *owned_core);
+ush_rt_ext_vk_handle *ush_rt_prepare_external_vk_close(void);
+void ush_rt_free_prepared_external_vk_close(ush_rt_ext_vk_handle *prep);
+bool ush_rt_close_external_vk_bounded(ush_render_thread *rt, ush_rt_ext_vk_handle *prep, umber_target *target,
+                                      umber *owned_core, SDL_Window *window, bool sdl_vulkan_loaded,
+                                      bool sdl_video_inited, uint64_t timeout_ns, bool *out_sdl_handed_off);
+void ush_rt_drain_retired_sdl(ush_render_thread *rt);
 void ush_rt_on_geometry_change(ush_render_thread *rt, uint64_t geometry_gen);
 void ush_rt_note_stale_drop(ush_render_thread *rt, uint64_t geometry_gen);
 void ush_rt_note_ui_present(ush_render_thread *rt, bool succeeded);
 void ush_rt_set_wake_callback(ush_render_thread *rt, ush_host_wake_fn fn, void *user_data);
 void ush_rt_set_present_wait_hook(ush_render_thread *rt, ush_present_wait_fn fn, void *user_data, uint64_t timeout_ns);
-void ush_rt_set_drawable(ush_render_thread *rt, bool drawable);
+void ush_rt_set_drawable(ush_render_thread *rt, bool drawable, uint64_t present_gen);
+uint64_t ush_rt_capture_serial(const ush_render_thread *rt);
+bool ush_rt_wait_capture_serial(ush_render_thread *rt, uint64_t min_serial, uint64_t timeout_ns);
+size_t ush_rt_live_capture_count(const ush_render_thread *rt);
+size_t ush_rt_queued_capture_count(const ush_render_thread *rt);
 bool ush_rt_has_pending_retry(const ush_render_thread *rt);
 bool ush_rt_take_redraw_needed(ush_render_thread *rt);
 bool ush_rt_has_worker_failure(const ush_render_thread *rt);

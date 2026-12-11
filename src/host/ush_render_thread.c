@@ -61,6 +61,16 @@ typedef struct rt_capture_req {
     int height;
 } rt_capture_req;
 
+struct ush_rt_ext_vk_handle {
+    struct rt_item *item;
+    umber_target *target;
+    umber *owned_core;
+    ush_sdl_teardown *sdl_td;
+    bool done;
+    bool caller_waiting;
+    bool sdl_handed_off;
+};
+
 typedef struct rt_item {
     struct rt_item *next;
     rt_item_kind kind;
@@ -83,10 +93,7 @@ typedef struct rt_item {
             umber_glass manual_mode;
             bool force_reset;
         } policy;
-        struct {
-            umber_target *target;
-            umber *owned_core;
-        } ext_vk;
+        ush_rt_ext_vk_handle *ext_vk;
         owned_frame *frame;
         rt_capture_req *cap;
     } data;
@@ -101,6 +108,7 @@ struct ush_render_thread {
     pthread_cond_t cap_cv;
     pthread_cond_t exit_cv;
     bool sync_ready;
+    uint32_t refs;
     pthread_t thread;
     bool thread_started;
 
@@ -128,6 +136,8 @@ struct ush_render_thread {
     rt_item *stream_head;
     rt_item *stream_tail;
     rt_capture_req *caps_head;
+    ush_sdl_teardown *retired_sdl_head;
+    ush_sdl_teardown *abandoned_sdl_td;
 
     ush_host_wake_fn wake_fn;
     void *wake_user_data;
@@ -404,16 +414,53 @@ static void free_item_list(rt_item *list) {
     }
 }
 
+static void rt_stream_remove_capture_locked(ush_render_thread *rt, rt_capture_req *req) {
+    rt_item *prev = NULL;
+    rt_item *cur = rt->stream_head;
+    while (cur != NULL) {
+        if (cur->kind == RT_ITEM_CAPTURE && cur->data.cap == req) {
+            if (prev != NULL) {
+                prev->next = cur->next;
+            } else {
+                rt->stream_head = cur->next;
+            }
+            if (rt->stream_tail == cur) {
+                rt->stream_tail = prev;
+            }
+            free(cur);
+            break;
+        }
+        prev = cur;
+        cur = cur->next;
+    }
+    owned_frame_free(req->frame);
+    req->frame = NULL;
+    req->worker_done = true;
+    if (rt_is_idle_locked(rt)) {
+        pthread_cond_broadcast(&rt->idle_cv);
+    }
+}
+
 static void cancel_live_captures_locked(ush_render_thread *rt, ush_status reason, bool pending_only) {
     bool any = false;
-    for (rt_capture_req *req = rt->caps_head; req != NULL; req = req->next_live) {
-        bool match = pending_only ? (req->state == RT_CAP_PENDING)
-                                  : (req->state == RT_CAP_PENDING || req->state == RT_CAP_RUNNING);
-        if (match) {
+    rt_capture_req *req = rt->caps_head;
+    while (req != NULL) {
+        rt_capture_req *next = req->next_live;
+        if (req->state == RT_CAP_PENDING) {
+            rt_stream_remove_capture_locked(rt, req);
+            req->state = RT_CAP_CANCELLED;
+            req->status = reason;
+            any = true;
+            if (!req->caller_waiting) {
+                rt_cap_unlink_locked(rt, req);
+                rt_capture_req_free(req);
+            }
+        } else if (!pending_only && req->state == RT_CAP_RUNNING) {
             req->state = RT_CAP_CANCELLED;
             req->status = reason;
             any = true;
         }
+        req = next;
     }
     if (any) {
         pthread_cond_broadcast(&rt->cap_cv);
@@ -434,9 +481,10 @@ static void invoke_wake_unlocked(ush_render_thread *rt, uint64_t geometry_gen) {
     pthread_cond_broadcast(&rt->wake_cv);
 }
 
-static void record_worker_failure_locked(ush_render_thread *rt, const char *err, bool backend_lost, bool surface_lost) {
+static bool record_worker_failure_locked(ush_render_thread *rt, const char *err, bool backend_lost, bool surface_lost,
+                                         rt_item **out_dropped) {
+    bool first = !rt->worker_failed;
     rt->worker_failed = true;
-    rt->worker_failure_pending = true;
     rt->stats.worker_failed = true;
     rt->worker_backend_lost = rt->worker_backend_lost || backend_lost;
     rt->worker_surface_lost = rt->worker_surface_lost || surface_lost;
@@ -444,6 +492,14 @@ static void record_worker_failure_locked(ush_render_thread *rt, const char *err,
         const char *msg = (err != NULL && err[0] != '\0') ? err : "render worker failed";
         (void)snprintf(rt->worker_error, sizeof rt->worker_error, "%s", msg);
     }
+    if (first) {
+        rt->worker_failure_pending = true;
+    }
+    if (out_dropped != NULL) {
+        *out_dropped = rt_stream_detach_frames_locked(rt, false, 0U);
+    }
+    cancel_live_captures_locked(rt, USH_ERR_UNAVAILABLE, false);
+    return first;
 }
 
 static void exec_op(ush_host *h, rt_item *it) {
@@ -463,17 +519,57 @@ static void exec_op(ush_host *h, rt_item *it) {
                                          it->data.policy.force_reset);
         break;
     case RT_OP_CLOSE_EXT_VK:
-        if (it->data.ext_vk.target != NULL) {
-            umber_target_close(it->data.ext_vk.target);
-        }
-        if (it->data.ext_vk.owned_core != NULL) {
-            umber_close(it->data.ext_vk.owned_core);
+        if (it->data.ext_vk != NULL) {
+            if (it->data.ext_vk->target != NULL) {
+                umber_target_close(it->data.ext_vk->target);
+            }
+            if (it->data.ext_vk->owned_core != NULL) {
+                umber_close(it->data.ext_vk->owned_core);
+            }
         }
         break;
     }
 }
 
+static void worker_run_close_ext_vk_locked(ush_render_thread *rt, rt_item *it) {
+    ush_rt_ext_vk_handle *op = it->data.ext_vk;
+    rt->inflight = true;
+    pthread_mutex_unlock(&rt->mu);
+    exec_op(rt->host, it);
+    free(it);
+    pthread_mutex_lock(&rt->mu);
+    if (op != NULL) {
+        op->item = NULL;
+        op->done = true;
+        pthread_cond_broadcast(&rt->cap_cv);
+        if (!op->caller_waiting) {
+            if (op->sdl_handed_off && op->sdl_td != NULL) {
+                op->sdl_td->next = rt->retired_sdl_head;
+                rt->retired_sdl_head = op->sdl_td;
+                op->sdl_td = NULL;
+            }
+            free(op->sdl_td);
+            free(op);
+        }
+    }
+    rt->inflight = false;
+    if (rt_is_idle_locked(rt)) {
+        pthread_cond_broadcast(&rt->idle_cv);
+    }
+}
+
 static void worker_run_op_locked(ush_render_thread *rt, rt_item *it) {
+    if (it->op_kind == RT_OP_CLOSE_EXT_VK) {
+        worker_run_close_ext_vk_locked(rt, it);
+        return;
+    }
+    if (rt->worker_failed) {
+        rt_item_free(it);
+        if (rt_is_idle_locked(rt)) {
+            pthread_cond_broadcast(&rt->idle_cv);
+        }
+        return;
+    }
     bool is_policy = it->op_kind == RT_OP_GLASS_POLICY;
     rt->inflight = true;
     pthread_mutex_unlock(&rt->mu);
@@ -546,10 +642,12 @@ static void handle_frame_outcome_locked(ush_render_thread *rt, rt_item *it, bool
     }
     ush_host_record_stats_outcome(&rt->stats, out);
     if (!resize_ok || !out->ok) {
-        const char *msg = !resize_ok ? "target resize failed" : out->error;
-        record_worker_failure_locked(rt, msg, out->backend_lost, out->surface_lost);
+        rt_item *dropped = NULL;
+        const char *msg = out->error[0] != '\0' ? out->error : (!resize_ok ? "target resize failed" : "draw failed");
+        bool first_fail = record_worker_failure_locked(rt, msg, out->backend_lost, out->surface_lost, &dropped);
         rt_item_free(it);
-        if (!rt->stop) {
+        free_item_list(dropped);
+        if (first_fail && !rt->stop) {
             invoke_wake_unlocked(rt, latest_gen);
         }
         rt->inflight = false;
@@ -603,7 +701,7 @@ static void worker_run_frame_locked(ush_render_thread *rt, rt_item *it) {
     if (it->is_retry) {
         rt->pending_is_retry = false;
     }
-    if (!rt->drawable || frame->present_gen != rt->present_gen) {
+    if (rt->worker_failed || !rt->drawable || frame->present_gen != rt->present_gen) {
         rt_item_free(it);
         if (rt_is_idle_locked(rt)) {
             pthread_cond_broadcast(&rt->idle_cv);
@@ -637,7 +735,10 @@ static void worker_run_frame_locked(ush_render_thread *rt, rt_item *it) {
 
     ush_draw_outcome out = {.glass_mode = (int)rt->host->active_glass_mode};
     if (resize_ok) {
+        rt->host->draw_present_gen = frame->present_gen;
         ush_host_draw_frame_exec(rt->host, &frame->view, frame->geometry_gen, &out);
+    } else {
+        ush_host_populate_resize_error(rt->host, &out);
     }
 
     pthread_mutex_lock(&rt->mu);
@@ -672,7 +773,7 @@ static void worker_finish_capture_locked(ush_render_thread *rt, rt_capture_req *
 static void worker_run_capture_locked(ush_render_thread *rt, rt_item *it) {
     rt_capture_req *req = it->data.cap;
     free(it);
-    bool cancelled = req->state == RT_CAP_CANCELLED || rt->stop || !rt->drawable ||
+    bool cancelled = req->state == RT_CAP_CANCELLED || rt->stop || rt->worker_failed || !rt->drawable ||
                      req->present_gen != rt->present_gen || req->serial != rt->active_capture_serial;
     if (cancelled) {
         worker_finish_capture_locked(rt, req, USH_ERR_UNAVAILABLE, NULL, 0, 0);
@@ -701,7 +802,7 @@ static void worker_run_capture_locked(ush_render_thread *rt, rt_item *it) {
 }
 
 static bool worker_should_pace_frame_locked(const ush_render_thread *rt, const rt_item *head) {
-    if (head == NULL || head->kind != RT_ITEM_FRAME || !rt->drawable) {
+    if (head == NULL || head->kind != RT_ITEM_FRAME || !rt->drawable || rt->worker_failed) {
         return false;
     }
     if (rt->present_wait_fn == NULL && (!rt->host->wsi_direct || rt->host->vk_target == NULL)) {
@@ -755,14 +856,20 @@ static void destroy_rt_sync_and_free(ush_render_thread *rt) {
     free(rt);
 }
 
+static void rt_release_unlocked(ush_render_thread *rt) {
+    pthread_mutex_lock(&rt->mu);
+    uint32_t rem = --rt->refs;
+    pthread_mutex_unlock(&rt->mu);
+    if (rem == 0U) {
+        destroy_rt_sync_and_free(rt);
+    }
+}
+
 static void worker_drain_on_exit_locked(ush_render_thread *rt) {
     while (rt->stream_head != NULL) {
         rt_item *it = rt_stream_pop_locked(rt);
         if (it->kind == RT_ITEM_OP && it->op_kind == RT_OP_CLOSE_EXT_VK) {
-            pthread_mutex_unlock(&rt->mu);
-            exec_op(rt->host, it);
-            rt_item_free(it);
-            pthread_mutex_lock(&rt->mu);
+            worker_run_close_ext_vk_locked(rt, it);
         } else if (it->kind == RT_ITEM_CAPTURE) {
             rt_capture_req *req = it->data.cap;
             free(it);
@@ -773,10 +880,15 @@ static void worker_drain_on_exit_locked(ush_render_thread *rt) {
     }
     rt->pending_is_retry = false;
     rt->inflight = false;
-    rt->worker_exited = true;
-    pthread_cond_broadcast(&rt->cap_cv);
-    pthread_cond_broadcast(&rt->idle_cv);
-    pthread_cond_broadcast(&rt->exit_cv);
+}
+
+static void schedule_sdl_teardown_list(ush_sdl_teardown *list) {
+    while (list != NULL) {
+        ush_sdl_teardown *next = list->next;
+        list->next = NULL;
+        ush_host_schedule_sdl_teardown(list);
+        list = next;
+    }
 }
 
 static void *worker_main(void *arg) {
@@ -812,14 +924,43 @@ static void *worker_main(void *arg) {
     }
 
     worker_drain_on_exit_locked(rt);
+    ush_host *host_for_close = rt->host;
+    pthread_mutex_unlock(&rt->mu);
+
+    /* Close blocking Vulkan/CPU backend objects on the worker within the close deadline. */
+    ush_host_close_backend_on_worker(host_for_close);
+
+    pthread_mutex_lock(&rt->mu);
+    rt->worker_exited = true;
+    pthread_cond_broadcast(&rt->cap_cv);
+    pthread_cond_broadcast(&rt->idle_cv);
+    pthread_cond_broadcast(&rt->exit_cv);
+
     bool was_abandoned = rt->abandoned;
-    ush_host *abandoned_host = was_abandoned ? rt->host : NULL;
+    ush_host *abandoned_host = NULL;
+    ush_sdl_teardown *retired_sdl = NULL;
+    ush_sdl_teardown *host_sdl = NULL;
+    if (was_abandoned) {
+        abandoned_host = rt->host;
+        rt->host = NULL;
+        retired_sdl = rt->retired_sdl_head;
+        rt->retired_sdl_head = NULL;
+        host_sdl = rt->abandoned_sdl_td;
+        rt->abandoned_sdl_td = NULL;
+    }
     pthread_mutex_unlock(&rt->mu);
 
     if (was_abandoned) {
-        ush_host_destroy_abandoned(abandoned_host);
-        destroy_rt_sync_and_free(rt);
+        ush_host_destroyed_fn dfn = NULL;
+        void *dud = NULL;
+        ush_host_destroy_abandoned(abandoned_host, &dfn, &dud);
+        schedule_sdl_teardown_list(retired_sdl);
+        ush_host_schedule_sdl_teardown(host_sdl);
+        if (dfn != NULL) {
+            dfn(dud);
+        }
     }
+    rt_release_unlocked(rt);
     return NULL;
 }
 
@@ -881,6 +1022,7 @@ ush_status ush_rt_open(ush_host *h, ush_render_thread **out) {
         free(rt);
         return USH_ERR_UNAVAILABLE;
     }
+    rt->refs = 2U;
     if (pthread_create(&rt->thread, NULL, worker_main, rt) != 0) {
         destroy_rt_sync_and_free(rt);
         return USH_ERR_UNAVAILABLE;
@@ -890,7 +1032,23 @@ ush_status ush_rt_open(ush_host *h, ush_render_thread **out) {
     return USH_OK;
 }
 
-bool ush_rt_close(ush_render_thread *rt, uint64_t timeout_ns) {
+void ush_rt_drain_retired_sdl(ush_render_thread *rt) {
+    if (rt == NULL) {
+        return;
+    }
+    pthread_mutex_lock(&rt->mu);
+    ush_sdl_teardown *list = rt->retired_sdl_head;
+    rt->retired_sdl_head = NULL;
+    pthread_mutex_unlock(&rt->mu);
+    while (list != NULL) {
+        ush_sdl_teardown *next = list->next;
+        list->next = NULL;
+        ush_host_exec_sdl_teardown(list);
+        list = next;
+    }
+}
+
+bool ush_rt_close(ush_render_thread *rt, uint64_t timeout_ns, ush_sdl_teardown *abandoned_wsi_td) {
     if (rt == NULL) {
         return true;
     }
@@ -916,17 +1074,23 @@ bool ush_rt_close(ush_render_thread *rt, uint64_t timeout_ns) {
     if (!exited) {
         /* Transfer host and render-thread ownership to the live detached worker to avoid UAF. */
         rt->abandoned = true;
+        rt->abandoned_sdl_td = abandoned_wsi_td;
         pthread_t th = rt->thread;
         rt->thread_started = false;
         (void)pthread_detach(th);
+        uint32_t rem = --rt->refs;
         pthread_mutex_unlock(&rt->mu);
+        if (rem == 0U) {
+            destroy_rt_sync_and_free(rt);
+        }
         return false;
     }
     pthread_mutex_unlock(&rt->mu);
 
     (void)pthread_join(rt->thread, NULL);
     rt->thread_started = false;
-    destroy_rt_sync_and_free(rt);
+    ush_rt_drain_retired_sdl(rt);
+    rt_release_unlocked(rt);
     return true;
 }
 
@@ -956,6 +1120,11 @@ ush_status ush_rt_submit_frame(ush_render_thread *rt, const umber_frame *frame, 
     rt_item *superseded = NULL;
 
     pthread_mutex_lock(&rt->mu);
+    if (rt->worker_failed) {
+        pthread_mutex_unlock(&rt->mu);
+        rt_item_free(it);
+        return USH_ERR_UNAVAILABLE;
+    }
     if (rt->stop || !rt->drawable) {
         pthread_mutex_unlock(&rt->mu);
         rt_item_free(it);
@@ -1011,13 +1180,14 @@ ush_status ush_rt_capture_rgba(ush_render_thread *rt, const umber_frame *frame, 
     it->data.cap = req;
 
     pthread_mutex_lock(&rt->mu);
-    if (rt->stop || !rt->drawable) {
+    if (rt->stop || rt->worker_failed || !rt->drawable) {
         pthread_mutex_unlock(&rt->mu);
         free(it);
         rt_capture_req_free(req);
         return USH_ERR_UNAVAILABLE;
     }
-    cancel_live_captures_locked(rt, USH_ERR_UNAVAILABLE, true);
+    rt->refs++;
+    cancel_live_captures_locked(rt, USH_ERR_UNAVAILABLE, false);
     req->serial = ++rt->next_capture_serial;
     req->seq = ++rt->next_frame_seq;
     req->present_gen = rt->present_gen;
@@ -1027,6 +1197,7 @@ ush_status ush_rt_capture_rgba(ush_render_thread *rt, const umber_frame *frame, 
     req->next_live = rt->caps_head;
     rt->caps_head = req;
     rt_stream_append_locked(rt, it);
+    pthread_cond_broadcast(&rt->cap_cv);
     pthread_cond_signal(&rt->cv);
 
     struct timespec deadline = {0};
@@ -1046,6 +1217,9 @@ ush_status ush_rt_capture_rgba(ush_render_thread *rt, const umber_frame *frame, 
     }
     ush_status st = req->status;
     if (timed_out) {
+        if (req->state == RT_CAP_PENDING) {
+            rt_stream_remove_capture_locked(rt, req);
+        }
         req->state = RT_CAP_CANCELLED;
         req->status = USH_ERR_TIMEOUT;
         st = USH_ERR_TIMEOUT;
@@ -1060,10 +1234,14 @@ ush_status ush_rt_capture_rgba(ush_render_thread *rt, const umber_frame *frame, 
     if (free_now) {
         rt_cap_unlink_locked(rt, req);
     }
+    uint32_t rem = --rt->refs;
     pthread_mutex_unlock(&rt->mu);
 
     if (free_now) {
         rt_capture_req_free(req);
+    }
+    if (rem == 0U) {
+        destroy_rt_sync_and_free(rt);
     }
     return st;
 }
@@ -1182,19 +1360,91 @@ void ush_rt_set_glass_policy(ush_render_thread *rt, bool enable_governor, bool g
     pthread_mutex_unlock(&rt->mu);
 }
 
-void ush_rt_close_external_vk(ush_render_thread *rt, umber_target *target, umber *owned_core) {
-    if (rt == NULL || (target == NULL && owned_core == NULL)) {
-        return;
-    }
+ush_rt_ext_vk_handle *ush_rt_prepare_external_vk_close(void) {
+    ush_rt_ext_vk_handle *prep = calloc(1U, sizeof *prep);
     rt_item *it = calloc(1U, sizeof *it);
-    if (it == NULL) {
-        return;
+    ush_sdl_teardown *td = calloc(1U, sizeof *td);
+    if (prep == NULL || it == NULL || td == NULL) {
+        free(prep);
+        free(it);
+        free(td);
+        return NULL;
     }
     it->kind = RT_ITEM_OP;
     it->op_kind = RT_OP_CLOSE_EXT_VK;
-    it->data.ext_vk.target = target;
-    it->data.ext_vk.owned_core = owned_core;
-    (void)push_op_item(rt, it);
+    it->data.ext_vk = prep;
+    prep->item = it;
+    prep->sdl_td = td;
+    return prep;
+}
+
+void ush_rt_free_prepared_external_vk_close(ush_rt_ext_vk_handle *prep) {
+    if (prep == NULL) {
+        return;
+    }
+    free(prep->item);
+    free(prep->sdl_td);
+    free(prep);
+}
+
+bool ush_rt_close_external_vk_bounded(ush_render_thread *rt, ush_rt_ext_vk_handle *prep, umber_target *target,
+                                      umber *owned_core, SDL_Window *window, bool sdl_vulkan_loaded,
+                                      bool sdl_video_inited, uint64_t timeout_ns, bool *out_sdl_handed_off) {
+    if (out_sdl_handed_off != NULL) {
+        *out_sdl_handed_off = false;
+    }
+    if (rt == NULL || prep == NULL || prep->item == NULL || (target == NULL && owned_core == NULL)) {
+        return false;
+    }
+    pthread_mutex_lock(&rt->mu);
+    if (rt->stop) {
+        pthread_mutex_unlock(&rt->mu);
+        return false;
+    }
+    prep->target = target;
+    prep->owned_core = owned_core;
+    prep->done = false;
+    prep->caller_waiting = true;
+    prep->sdl_handed_off = false;
+    if (prep->sdl_td != NULL) {
+        prep->sdl_td->window = window;
+        prep->sdl_td->sdl_vulkan_loaded = sdl_vulkan_loaded;
+        prep->sdl_td->sdl_video_inited = sdl_video_inited;
+    }
+    rt->refs++;
+    rt_stream_append_locked(rt, prep->item);
+    pthread_cond_signal(&rt->cv);
+
+    struct timespec deadline = {0};
+    clock_gettime(CLOCK_MONOTONIC, &deadline);
+    ush_host_add_ns_to_timespec(&deadline, timeout_ns);
+    while (!prep->done && !rt->worker_exited) {
+        if (timeout_ns == 0U) {
+            break;
+        }
+        int rc = pthread_cond_timedwait(&rt->cap_cv, &rt->mu, &deadline);
+        if (rc == ETIMEDOUT) {
+            break;
+        }
+    }
+    bool completed = prep->done;
+    bool handoff = !completed && (window != NULL || sdl_vulkan_loaded || sdl_video_inited);
+    prep->sdl_handed_off = handoff;
+    prep->caller_waiting = false;
+    uint32_t rem = --rt->refs;
+    pthread_mutex_unlock(&rt->mu);
+
+    if (out_sdl_handed_off != NULL) {
+        *out_sdl_handed_off = handoff;
+    }
+    if (completed) {
+        free(prep->sdl_td);
+        free(prep);
+    }
+    if (rem == 0U) {
+        destroy_rt_sync_and_free(rt);
+    }
+    return true;
 }
 
 void ush_rt_on_geometry_change(ush_render_thread *rt, uint64_t geometry_gen) {
@@ -1271,15 +1521,15 @@ void ush_rt_set_present_wait_hook(ush_render_thread *rt, ush_present_wait_fn fn,
     pthread_mutex_unlock(&rt->mu);
 }
 
-void ush_rt_set_drawable(ush_render_thread *rt, bool drawable) {
+void ush_rt_set_drawable(ush_render_thread *rt, bool drawable, uint64_t present_gen) {
     rt_item *dropped = NULL;
     pthread_mutex_lock(&rt->mu);
-    if (rt->drawable == drawable) {
+    if (rt->drawable == drawable && rt->present_gen == present_gen) {
         pthread_mutex_unlock(&rt->mu);
         return;
     }
     rt->drawable = drawable;
-    rt->present_gen++;
+    rt->present_gen = present_gen;
     if (!drawable) {
         dropped = rt_stream_detach_frames_locked(rt, false, 0U);
         cancel_live_captures_locked(rt, USH_ERR_UNAVAILABLE, false);
@@ -1290,6 +1540,66 @@ void ush_rt_set_drawable(ush_render_thread *rt, bool drawable) {
     pthread_cond_signal(&rt->cv);
     pthread_mutex_unlock(&rt->mu);
     free_item_list(dropped);
+}
+
+uint64_t ush_rt_capture_serial(const ush_render_thread *rt) {
+    if (rt == NULL) {
+        return 0U;
+    }
+    ush_render_thread *mut = rt->host->rt;
+    pthread_mutex_lock(&mut->mu);
+    uint64_t s = mut->next_capture_serial;
+    pthread_mutex_unlock(&mut->mu);
+    return s;
+}
+
+bool ush_rt_wait_capture_serial(ush_render_thread *rt, uint64_t min_serial, uint64_t timeout_ns) {
+    if (rt == NULL) {
+        return false;
+    }
+    pthread_mutex_lock(&rt->mu);
+    struct timespec deadline = {0};
+    clock_gettime(CLOCK_MONOTONIC, &deadline);
+    ush_host_add_ns_to_timespec(&deadline, timeout_ns);
+    while (!rt->stop && rt->next_capture_serial < min_serial) {
+        int rc = pthread_cond_timedwait(&rt->cap_cv, &rt->mu, &deadline);
+        if (rc == ETIMEDOUT) {
+            break;
+        }
+    }
+    bool reached = rt->next_capture_serial >= min_serial;
+    pthread_mutex_unlock(&rt->mu);
+    return reached;
+}
+
+size_t ush_rt_live_capture_count(const ush_render_thread *rt) {
+    if (rt == NULL) {
+        return 0U;
+    }
+    ush_render_thread *mut = rt->host->rt;
+    pthread_mutex_lock(&mut->mu);
+    size_t n = 0U;
+    for (const rt_capture_req *req = mut->caps_head; req != NULL; req = req->next_live) {
+        n++;
+    }
+    pthread_mutex_unlock(&mut->mu);
+    return n;
+}
+
+size_t ush_rt_queued_capture_count(const ush_render_thread *rt) {
+    if (rt == NULL) {
+        return 0U;
+    }
+    ush_render_thread *mut = rt->host->rt;
+    pthread_mutex_lock(&mut->mu);
+    size_t n = 0U;
+    for (const rt_item *it = mut->stream_head; it != NULL; it = it->next) {
+        if (it->kind == RT_ITEM_CAPTURE) {
+            n++;
+        }
+    }
+    pthread_mutex_unlock(&mut->mu);
+    return n;
 }
 
 bool ush_rt_has_pending_retry(const ush_render_thread *rt) {

@@ -37,6 +37,7 @@ struct ush_studio_window {
     umber_backend *vk_backend;
     umber *vk_core;
     umber_target *vk_target;
+    ush_rt_ext_vk_handle *ext_vk_close_prep;
     bool owns_vk_core;
     bool vulkan_active;
     bool wsi_direct;
@@ -218,6 +219,10 @@ static SDL_Window *create_studio_sdl_window(const ush_studio_window_config *cfg,
 }
 
 static void drop_partial_vulkan(ush_studio_window *win) {
+    if (win->ext_vk_close_prep != NULL) {
+        ush_rt_free_prepared_external_vk_close(win->ext_vk_close_prep);
+        win->ext_vk_close_prep = NULL;
+    }
     if (win->vk_target != NULL) {
         umber_target_close(win->vk_target);
         win->vk_target = NULL;
@@ -277,6 +282,13 @@ static bool open_studio_vulkan(ush_studio_window *win, const ush_studio_window_c
             drop_partial_vulkan(win);
             return false;
         }
+        if (win->host != NULL && win->host->rt != NULL) {
+            win->ext_vk_close_prep = ush_rt_prepare_external_vk_close();
+            if (win->ext_vk_close_prep == NULL) {
+                drop_partial_vulkan(win);
+                return false;
+            }
+        }
         win->vk_backend = vk_backend;
         win->vulkan_active = true;
         win->wsi_direct = false;
@@ -317,6 +329,13 @@ static bool open_studio_vulkan(ush_studio_window *win, const ush_studio_window_c
     if (win->vk_target == NULL) {
         drop_partial_vulkan(win);
         return false;
+    }
+    if (win->host != NULL && win->host->rt != NULL) {
+        win->ext_vk_close_prep = ush_rt_prepare_external_vk_close();
+        if (win->ext_vk_close_prep == NULL) {
+            drop_partial_vulkan(win);
+            return false;
+        }
     }
     win->vk_backend = vk_backend;
     win->vulkan_active = true;
@@ -436,18 +455,40 @@ void ush_studio_window_close(ush_studio_window *win) {
     if (win == NULL) {
         return;
     }
-    bool defer_vk_close = false;
-    if (win->vk_core != NULL || win->vk_target != NULL) {
-        if (!sync_host_idle_bounded(win, USH_STUDIO_CLOSE_SYNC_NS)) {
-            defer_vk_close = true;
+    bool closed_on_worker = false;
+    bool sdl_handed_off = false;
+    bool has_vk_owned = win->vk_target != NULL || (win->owns_vk_core && win->vk_core != NULL);
+    if (has_vk_owned && win->host != NULL && win->host->rt != NULL) {
+        if (win->window != NULL) {
+            SDL_HideWindow(win->window);
+        }
+        uint64_t close_ns = USH_STUDIO_CLOSE_SYNC_NS;
+        if (win->host->close_timeout_ns > 0U && win->host->close_timeout_ns < close_ns) {
+            close_ns = win->host->close_timeout_ns;
+        }
+        if (win->ext_vk_close_prep == NULL) {
+            win->ext_vk_close_prep = ush_rt_prepare_external_vk_close();
+        }
+        if (ush_rt_close_external_vk_bounded(
+                win->host->rt, win->ext_vk_close_prep, win->vk_target, win->owns_vk_core ? win->vk_core : NULL,
+                win->window, win->sdl_vulkan_loaded, win->sdl_video_inited, close_ns, &sdl_handed_off)) {
+            closed_on_worker = true;
+            win->ext_vk_close_prep = NULL;
+            win->vk_target = NULL;
+            win->vk_core = NULL;
+            win->owns_vk_core = false;
+            if (sdl_handed_off) {
+                win->window = NULL;
+                win->sdl_vulkan_loaded = false;
+                win->sdl_video_inited = false;
+            }
         }
     }
-    if (defer_vk_close && win->host != NULL && win->host->rt != NULL) {
-        ush_rt_close_external_vk(win->host->rt, win->vk_target, win->owns_vk_core ? win->vk_core : NULL);
-        win->vk_target = NULL;
-        win->vk_core = NULL;
-        win->owns_vk_core = false;
-    } else {
+    if (win->ext_vk_close_prep != NULL) {
+        ush_rt_free_prepared_external_vk_close(win->ext_vk_close_prep);
+        win->ext_vk_close_prep = NULL;
+    }
+    if (!closed_on_worker) {
         if (win->vk_core != NULL) {
             umber_forget_record(win->vk_core, &win->record);
         }
@@ -639,6 +680,8 @@ ush_status ush_studio_window_present(ush_studio_window *win, const umber_frame *
         if (win->resize_pending && win->pending_resize_w > 0 && win->pending_resize_h > 0) {
             if (umber_target_resize(win->vk_target, win->pending_resize_w, win->pending_resize_h)) {
                 win->resize_pending = false;
+            } else {
+                return USH_ERR_UNAVAILABLE;
             }
         }
         return present_studio_vulkan(win, frame);

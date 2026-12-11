@@ -172,6 +172,11 @@ install: $(ARCHIVES) $(BUILD_DIR)/umber-shell.pc $(BUILD_DIR)/umber-shell-host.p
 	install -m 644 $(BUILD_DIR)/umber-shell.pc "$(DESTDIR)$(PKGCONFIGDIR)/umber-shell.pc"
 	install -m 644 $(BUILD_DIR)/umber-shell-host.pc "$(DESTDIR)$(PKGCONFIGDIR)/umber-shell-host.pc"
 
+P0_WRAP_FLAGS := -Wl,--wrap=umber_finish -Wl,--wrap=umber_draw \
+	-Wl,--wrap=umber_target_close -Wl,--wrap=umber_target_resize \
+	-Wl,--wrap=umber_query_backend_info -Wl,--wrap=umber_vulkan_window_presented \
+	-Wl,--wrap=umber_cpu_draw
+
 test: $(ARCHIVES) | $(BUILD_DIR)
 	$(CC_GCC) $(C11_GCC_FLAGS) -O2 $(CONTROLS_CFLAGS) tests/test_controls.c $(BUILD_DIR)/libush_controls.a $(UMBER_LIBS) $(GISHUR_LIBS) -lm -pthread -o $(BUILD_DIR)/test_controls
 	$(BUILD_DIR)/test_controls
@@ -183,7 +188,7 @@ test: $(ARCHIVES) | $(BUILD_DIR)
 	$(BUILD_DIR)/test_dsl
 	$(CC_GCC) $(C11_GCC_FLAGS) -O2 $(HOST_CFLAGS) $(PLAT_CFLAGS) $(MEDIA_CFLAGS) tests/test_host.c $(BUILD_DIR)/libush_host.a $(BUILD_DIR)/libush_plat.a $(BUILD_DIR)/libush_media.a $(UMBER_HOST_LIBS) $(SDL3_LIBS) $(FONTCONFIG_LIBS) $(SDBUS_LIBS) $(PNG_LIBS) $(JPEG_LIBS) $(WEBP_LIBS) $(JXL_LIBS) -lm -pthread -ldl -o $(BUILD_DIR)/test_host
 	$(BUILD_DIR)/test_host
-	$(CC_GCC) $(C11_GCC_FLAGS) -O2 $(HOST_CFLAGS) $(PLAT_CFLAGS) $(MEDIA_CFLAGS) tests/test_host_p0.c $(BUILD_DIR)/libush_host.a $(BUILD_DIR)/libush_plat.a $(BUILD_DIR)/libush_media.a $(UMBER_HOST_LIBS) $(SDL3_LIBS) $(FONTCONFIG_LIBS) $(SDBUS_LIBS) $(PNG_LIBS) $(JPEG_LIBS) $(WEBP_LIBS) $(JXL_LIBS) -Wl,--wrap=umber_finish -Wl,--wrap=umber_draw -lm -pthread -ldl -o $(BUILD_DIR)/test_host_p0
+	$(CC_GCC) $(C11_GCC_FLAGS) -O2 $(HOST_CFLAGS) $(PLAT_CFLAGS) $(MEDIA_CFLAGS) tests/test_host_p0.c $(BUILD_DIR)/libush_host.a $(BUILD_DIR)/libush_plat.a $(BUILD_DIR)/libush_media.a $(UMBER_HOST_LIBS) $(SDL3_LIBS) $(FONTCONFIG_LIBS) $(SDBUS_LIBS) $(PNG_LIBS) $(JPEG_LIBS) $(WEBP_LIBS) $(JXL_LIBS) $(P0_WRAP_FLAGS) -lm -pthread -ldl -o $(BUILD_DIR)/test_host_p0
 	$(BUILD_DIR)/test_host_p0
 
 SAN_FLAGS := -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer
@@ -198,13 +203,14 @@ sanitized: | $(BUILD_DIR)
 	$(CC_CLANG) $(C11_CLANG_FLAGS) $(SAN_FLAGS) $(DSL_CFLAGS) $(DSL_SRCS) tests/test_dsl.c -lm -o $(BUILD_DIR)/test_dsl_asan
 	$(BUILD_DIR)/test_dsl_asan
 	$(CC_CLANG) $(C11_CLANG_FLAGS) $(SAN_FLAGS) $(HOST_CFLAGS) $(PLAT_CFLAGS) $(MEDIA_CFLAGS) $(HOST_SRCS) $(PLAT_SRCS) $(MEDIA_SRCS) tests/test_host.c $(UMBER_HOST_LIBS) $(SDL3_LIBS) $(FONTCONFIG_LIBS) $(SDBUS_LIBS) $(PNG_LIBS) $(JPEG_LIBS) $(WEBP_LIBS) $(JXL_LIBS) -lm -pthread -ldl -o $(BUILD_DIR)/test_host_asan
-	$(CC_CLANG) $(C11_CLANG_FLAGS) $(SAN_FLAGS) $(HOST_CFLAGS) $(PLAT_CFLAGS) $(MEDIA_CFLAGS) $(HOST_SRCS) $(PLAT_SRCS) $(MEDIA_SRCS) tests/test_host_p0.c $(UMBER_HOST_LIBS) $(SDL3_LIBS) $(FONTCONFIG_LIBS) $(SDBUS_LIBS) $(PNG_LIBS) $(JPEG_LIBS) $(WEBP_LIBS) $(JXL_LIBS) -Wl,--wrap=umber_finish -Wl,--wrap=umber_draw -lm -pthread -ldl -o $(BUILD_DIR)/test_host_p0_asan
-	@lvp_icd="$$(ls /usr/share/vulkan/icd.d/lvp_icd*.json 2>/dev/null | head -n 1)"; \
+	$(CC_CLANG) $(C11_CLANG_FLAGS) $(SAN_FLAGS) $(HOST_CFLAGS) $(PLAT_CFLAGS) $(MEDIA_CFLAGS) $(HOST_SRCS) $(PLAT_SRCS) $(MEDIA_SRCS) tests/test_host_p0.c $(UMBER_HOST_LIBS) $(SDL3_LIBS) $(FONTCONFIG_LIBS) $(SDBUS_LIBS) $(PNG_LIBS) $(JPEG_LIBS) $(WEBP_LIBS) $(JXL_LIBS) $(P0_WRAP_FLAGS) -lm -pthread -ldl -o $(BUILD_DIR)/test_host_p0_asan
+	@set -e; \
+	lvp_icd="$$(ls /usr/share/vulkan/icd.d/lvp_icd*.json 2>/dev/null | head -n 1)"; \
 	if [ -n "$$lvp_icd" ]; then \
-		VK_DRIVER_FILES="$$lvp_icd" USH_PIN_VK_ICD="libvulkan_lvp.so" ASAN_OPTIONS="detect_leaks=1" $(BUILD_DIR)/test_host_asan; \
+		VK_DRIVER_FILES="$$lvp_icd" USH_PIN_VK_ICD="libvulkan_lvp.so" ASAN_OPTIONS="detect_leaks=1" $(BUILD_DIR)/test_host_asan && \
 		VK_DRIVER_FILES="$$lvp_icd" USH_PIN_VK_ICD="libvulkan_lvp.so" ASAN_OPTIONS="detect_leaks=1" $(BUILD_DIR)/test_host_p0_asan; \
 	else \
-		ASAN_OPTIONS="detect_leaks=1" $(BUILD_DIR)/test_host_asan; \
+		ASAN_OPTIONS="detect_leaks=1" $(BUILD_DIR)/test_host_asan && \
 		ASAN_OPTIONS="detect_leaks=1" $(BUILD_DIR)/test_host_p0_asan; \
 	fi
 
@@ -221,14 +227,15 @@ check-clang: | $(BUILD_DIR)
 	$(BUILD_DIR)/clang/test_dsl
 	$(CC_CLANG) $(C11_CLANG_FLAGS) -O2 $(HOST_CFLAGS) $(PLAT_CFLAGS) $(MEDIA_CFLAGS) tests/test_host.c $(BUILD_DIR)/clang/libush_host.a $(BUILD_DIR)/clang/libush_plat.a $(BUILD_DIR)/clang/libush_media.a $(UMBER_HOST_LIBS) $(SDL3_LIBS) $(FONTCONFIG_LIBS) $(SDBUS_LIBS) $(PNG_LIBS) $(JPEG_LIBS) $(WEBP_LIBS) $(JXL_LIBS) -lm -pthread -ldl -o $(BUILD_DIR)/clang/test_host
 	$(BUILD_DIR)/clang/test_host
-	$(CC_CLANG) $(C11_CLANG_FLAGS) -O2 $(HOST_CFLAGS) $(PLAT_CFLAGS) $(MEDIA_CFLAGS) tests/test_host_p0.c $(BUILD_DIR)/clang/libush_host.a $(BUILD_DIR)/clang/libush_plat.a $(BUILD_DIR)/clang/libush_media.a $(UMBER_HOST_LIBS) $(SDL3_LIBS) $(FONTCONFIG_LIBS) $(SDBUS_LIBS) $(PNG_LIBS) $(JPEG_LIBS) $(WEBP_LIBS) $(JXL_LIBS) -Wl,--wrap=umber_finish -Wl,--wrap=umber_draw -lm -pthread -ldl -o $(BUILD_DIR)/clang/test_host_p0
+	$(CC_CLANG) $(C11_CLANG_FLAGS) -O2 $(HOST_CFLAGS) $(PLAT_CFLAGS) $(MEDIA_CFLAGS) tests/test_host_p0.c $(BUILD_DIR)/clang/libush_host.a $(BUILD_DIR)/clang/libush_plat.a $(BUILD_DIR)/clang/libush_media.a $(UMBER_HOST_LIBS) $(SDL3_LIBS) $(FONTCONFIG_LIBS) $(SDBUS_LIBS) $(PNG_LIBS) $(JPEG_LIBS) $(WEBP_LIBS) $(JXL_LIBS) $(P0_WRAP_FLAGS) -lm -pthread -ldl -o $(BUILD_DIR)/clang/test_host_p0
 	$(BUILD_DIR)/clang/test_host_p0
 
 check-cpp26: $(ARCHIVES) | $(BUILD_DIR)
 	$(CXX_GXX) $(CPP26_FLAGS) -O2 $(INC_FLAGS) $(UMBER_CFLAGS) $(GISHUR_CFLAGS) $(SDL3_CFLAGS) tests/test_cpp26.cpp $(ARCHIVES) $(ALL_LIBS_LDFLAGS) -o $(BUILD_DIR)/test_cpp26_gxx
 	$(BUILD_DIR)/test_cpp26_gxx
-	@if command -v $(CXX_CLANGXX) >/dev/null 2>&1; then \
-		$(CXX_CLANGXX) $(CPP26_FLAGS) -O2 $(INC_FLAGS) $(UMBER_CFLAGS) $(GISHUR_CFLAGS) $(SDL3_CFLAGS) tests/test_cpp26.cpp $(ARCHIVES) $(ALL_LIBS_LDFLAGS) -o $(BUILD_DIR)/test_cpp26_clangxx; \
+	@set -e; \
+	if command -v $(CXX_CLANGXX) >/dev/null 2>&1; then \
+		$(CXX_CLANGXX) $(CPP26_FLAGS) -O2 $(INC_FLAGS) $(UMBER_CFLAGS) $(GISHUR_CFLAGS) $(SDL3_CFLAGS) tests/test_cpp26.cpp $(ARCHIVES) $(ALL_LIBS_LDFLAGS) -o $(BUILD_DIR)/test_cpp26_clangxx && \
 		$(BUILD_DIR)/test_cpp26_clangxx; \
 	fi
 

@@ -177,6 +177,7 @@ P0_WRAP_FLAGS := -Wl,--wrap=umber_finish -Wl,--wrap=umber_draw \
 	-Wl,--wrap=umber_query_backend_info -Wl,--wrap=umber_vulkan_window_presented \
 	-Wl,--wrap=umber_cpu_draw
 P1_WRAP_FLAGS := -Wl,--wrap=umber_draw -Wl,--wrap=umber_target_resize \
+	-Wl,--wrap=umber_query_backend_info \
 	-Wl,--wrap=umber_vulkan_window_presented -Wl,--wrap=umber_vulkan_window_busy \
 	-Wl,--wrap=umber_cpu_draw -Wl,--wrap=umber_cpu_set_image \
 	-Wl,--wrap=umber_cpu_drop_image -Wl,--wrap=umber_image \

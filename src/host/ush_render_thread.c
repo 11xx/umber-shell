@@ -22,10 +22,15 @@ typedef enum rt_op_kind {
     RT_OP_CLOSE_EXT_VK,
 } rt_op_kind;
 
-typedef struct rt_retire_entry {
-    uint64_t order;
-    uint32_t slot;
-} rt_retire_entry;
+enum {
+    USH_IMAGE_BIT_WORDS = (UMBER_MAX_IMAGES + 63) / 64,
+};
+
+typedef struct rt_retire_batch {
+    uint64_t count;
+    bool purge;
+    uint64_t drop_bits[USH_IMAGE_BIT_WORDS];
+} rt_retire_batch;
 
 typedef enum rt_cap_state {
     RT_CAP_PENDING = 0,
@@ -77,11 +82,11 @@ struct ush_rt_ext_vk_handle {
 
 typedef struct rt_item {
     struct rt_item *next;
-    uint64_t order;
     rt_item_kind kind;
     rt_op_kind op_kind;
     bool is_retry;
     uint32_t skip_retries;
+    rt_retire_batch after_retire;
     union {
         struct {
             uint32_t slot;
@@ -122,7 +127,8 @@ struct ush_render_thread {
     bool abandoned;
     bool drawable;
     bool inflight;
-    bool wake_running;
+    bool wake_typed_running;
+    bool wake_legacy_running;
     bool present_wait_running;
     bool pending_is_retry;
     bool redraw_needed;
@@ -136,19 +142,13 @@ struct ush_render_thread {
     uint32_t image_error_slot;
     char image_error[USH_HOST_ERROR_SIZE];
 
-    uint64_t stream_order;
     uint32_t max_pending_uploads;
     size_t max_pending_upload_bytes;
     uint32_t pending_upload_count;
     size_t pending_upload_bytes;
 
     bool worker_slot_live[UMBER_MAX_IMAGES + 1];
-    rt_retire_entry retire_ring[USH_RT_RETIRE_RING_CAP];
-    uint32_t retire_head;
-    uint32_t retire_count;
-    uint64_t overflow_drop_order[UMBER_MAX_IMAGES + 1];
-    uint64_t overflow_purge_order;
-    uint64_t overflow_first_order;
+    rt_retire_batch head_retire;
 
     uint64_t next_frame_seq;
     uint64_t next_capture_serial;
@@ -161,7 +161,6 @@ struct ush_render_thread {
     rt_item *stream_head;
     rt_item *stream_tail;
     rt_capture_req *caps_head;
-    ush_sdl_teardown *retired_sdl_head;
     ush_sdl_teardown *abandoned_sdl_td;
 
     ush_host_wake_fn wake_fn;
@@ -360,30 +359,42 @@ static uint64_t load_latest_geometry_gen(const ush_render_thread *rt) {
     return atomic_load_explicit(&rt->host->geometry_gen, memory_order_acquire);
 }
 
-static bool rt_has_pending_retire_locked(const ush_render_thread *rt) {
-    return rt->retire_count > 0U || rt->overflow_first_order != UINT64_C(0);
+static void rt_retire_batch_set_slot(rt_retire_batch *b, uint32_t slot) {
+    if (slot < 1U || slot > (uint32_t)UMBER_MAX_IMAGES) {
+        return;
+    }
+    uint32_t bit = slot - 1U;
+    b->drop_bits[bit / 64U] |= UINT64_C(1) << (bit % 64U);
 }
 
-static uint64_t rt_next_retire_order_locked(const ush_render_thread *rt) {
-    uint64_t ring_order = rt->retire_count > 0U ? rt->retire_ring[rt->retire_head].order : UINT64_C(0);
-    uint64_t ov_order = rt->overflow_first_order;
-    if (ring_order == UINT64_C(0)) {
-        return ov_order;
+static bool rt_retire_batch_has_slot(const rt_retire_batch *b, uint32_t slot) {
+    if (slot < 1U || slot > (uint32_t)UMBER_MAX_IMAGES) {
+        return false;
     }
-    if (ov_order == UINT64_C(0) || ring_order <= ov_order) {
-        return ring_order;
+    uint32_t bit = slot - 1U;
+    return (b->drop_bits[bit / 64U] & (UINT64_C(1) << (bit % 64U))) != UINT64_C(0);
+}
+
+static void rt_retire_batch_clear(rt_retire_batch *b) {
+    memset(b, 0, sizeof *b);
+}
+
+static void rt_retire_batch_merge(rt_retire_batch *dst, const rt_retire_batch *src) {
+    if (src->count == UINT64_C(0)) {
+        return;
     }
-    return ov_order;
+    dst->count += src->count;
+    dst->purge = dst->purge || src->purge;
+    for (int w = 0; w < USH_IMAGE_BIT_WORDS; w++) {
+        dst->drop_bits[w] |= src->drop_bits[w];
+    }
 }
 
 static bool rt_is_idle_locked(const ush_render_thread *rt) {
-    return !rt->inflight && rt->stream_head == NULL && !rt_has_pending_retire_locked(rt);
+    return !rt->inflight && rt->stream_head == NULL && rt->head_retire.count == UINT64_C(0);
 }
 
 static void rt_stream_append_locked(ush_render_thread *rt, rt_item *it) {
-    if (it->order == UINT64_C(0)) {
-        it->order = ++rt->stream_order;
-    }
     it->next = NULL;
     if (rt->stream_tail != NULL) {
         rt->stream_tail->next = it;
@@ -394,6 +405,8 @@ static void rt_stream_append_locked(ush_render_thread *rt, rt_item *it) {
 }
 
 static void rt_stream_prepend_locked(ush_render_thread *rt, rt_item *it) {
+    rt_retire_batch_merge(&it->after_retire, &rt->head_retire);
+    rt_retire_batch_clear(&rt->head_retire);
     it->next = rt->stream_head;
     rt->stream_head = it;
     if (rt->stream_tail == NULL) {
@@ -431,6 +444,9 @@ static rt_item *rt_stream_detach_frames_locked(ush_render_thread *rt, bool stale
         rt_item *next = cur->next;
         bool match = cur->kind == RT_ITEM_FRAME && (!stale_only || cur->data.frame->geometry_gen != expected_gen);
         if (match) {
+            rt_retire_batch *target = prev != NULL ? &prev->after_retire : &rt->head_retire;
+            rt_retire_batch_merge(target, &cur->after_retire);
+            rt_retire_batch_clear(&cur->after_retire);
             if (prev != NULL) {
                 prev->next = next;
             } else {
@@ -465,6 +481,9 @@ static void rt_stream_remove_capture_locked(ush_render_thread *rt, rt_capture_re
     rt_item *cur = rt->stream_head;
     while (cur != NULL) {
         if (cur->kind == RT_ITEM_CAPTURE && cur->data.cap == req) {
+            rt_retire_batch *target = prev != NULL ? &prev->after_retire : &rt->head_retire;
+            rt_retire_batch_merge(target, &cur->after_retire);
+            rt_retire_batch_clear(&cur->after_retire);
             if (prev != NULL) {
                 prev->next = cur->next;
             } else {
@@ -513,18 +532,31 @@ static void cancel_live_captures_locked(ush_render_thread *rt, ush_status reason
     }
 }
 
-static void invoke_caller_wake(ush_host *h, ush_host_wake_fn fn, void *ud, ush_host_wake_typed_fn tfn, void *tud,
-                               uint32_t flags, uint64_t geometry_gen) {
-    if (flags == (uint32_t)USH_WAKE_NONE) {
+static void invoke_caller_wake(ush_render_thread *rt, uint32_t flags, uint64_t geometry_gen) {
+    if (rt == NULL || flags == (uint32_t)USH_WAKE_NONE) {
         return;
     }
-    ush_host_raise_wake_flags(h, flags);
-    if (tfn != NULL) {
-        tfn(tud, flags, geometry_gen);
-    }
+    uint32_t typed_flags = ush_host_raise_wake_flags(rt->host, flags);
     uint32_t legacy_mask = (uint32_t)(USH_WAKE_PRESENT | USH_WAKE_REDRAW | USH_WAKE_FAILURE);
-    if (fn != NULL && (flags & legacy_mask) != 0U) {
-        fn(ud, geometry_gen);
+    bool want_legacy = (flags & legacy_mask) != 0U;
+
+    if (typed_flags != 0U) {
+        pthread_mutex_lock(&rt->mu);
+        ush_host_wake_typed_fn tfn = rt->wake_typed_fn;
+        void *tud = rt->wake_typed_user_data;
+        pthread_mutex_unlock(&rt->mu);
+        if (tfn != NULL) {
+            tfn(tud, typed_flags, geometry_gen);
+        }
+    }
+    if (want_legacy) {
+        pthread_mutex_lock(&rt->mu);
+        ush_host_wake_fn fn = rt->wake_fn;
+        void *ud = rt->wake_user_data;
+        pthread_mutex_unlock(&rt->mu);
+        if (fn != NULL) {
+            fn(ud, geometry_gen);
+        }
     }
 }
 
@@ -532,28 +564,30 @@ static void invoke_wake_unlocked(ush_render_thread *rt, uint32_t flags, uint64_t
     if (flags == (uint32_t)USH_WAKE_NONE) {
         return;
     }
-    ush_host_raise_wake_flags(rt->host, flags);
-    ush_host_wake_fn fn = rt->wake_fn;
-    void *ud = rt->wake_user_data;
-    ush_host_wake_typed_fn tfn = rt->wake_typed_fn;
-    void *tud = rt->wake_typed_user_data;
+    uint32_t typed_flags = ush_host_raise_wake_flags(rt->host, flags);
     uint32_t legacy_mask = (uint32_t)(USH_WAKE_PRESENT | USH_WAKE_REDRAW | USH_WAKE_FAILURE);
-    bool run_legacy = fn != NULL && (flags & legacy_mask) != 0U;
-    bool run_typed = tfn != NULL;
-    if (!run_legacy && !run_typed) {
-        return;
+    bool want_legacy = (flags & legacy_mask) != 0U;
+
+    if (typed_flags != 0U && rt->wake_typed_fn != NULL) {
+        ush_host_wake_typed_fn tfn = rt->wake_typed_fn;
+        void *tud = rt->wake_typed_user_data;
+        rt->wake_typed_running = true;
+        pthread_mutex_unlock(&rt->mu);
+        tfn(tud, typed_flags, geometry_gen);
+        pthread_mutex_lock(&rt->mu);
+        rt->wake_typed_running = false;
+        pthread_cond_broadcast(&rt->wake_cv);
     }
-    rt->wake_running = true;
-    pthread_mutex_unlock(&rt->mu);
-    if (run_typed) {
-        tfn(tud, flags, geometry_gen);
-    }
-    if (run_legacy) {
+    if (want_legacy && !rt->stop && rt->wake_fn != NULL) {
+        ush_host_wake_fn fn = rt->wake_fn;
+        void *ud = rt->wake_user_data;
+        rt->wake_legacy_running = true;
+        pthread_mutex_unlock(&rt->mu);
         fn(ud, geometry_gen);
+        pthread_mutex_lock(&rt->mu);
+        rt->wake_legacy_running = false;
+        pthread_cond_broadcast(&rt->wake_cv);
     }
-    pthread_mutex_lock(&rt->mu);
-    rt->wake_running = false;
-    pthread_cond_broadcast(&rt->wake_cv);
 }
 
 static bool record_worker_failure_locked(ush_render_thread *rt, const char *err, bool backend_lost, bool surface_lost,
@@ -602,9 +636,12 @@ static void exec_op(ush_host *h, rt_item *it) {
     }
 }
 
-static void rt_note_image_retired_locked(ush_render_thread *rt, uint32_t wake_flags) {
-    atomic_fetch_add_explicit(&rt->host->image_retire_seq, UINT64_C(1), memory_order_acq_rel);
-    rt->stats.retired_image_ops++;
+static void rt_note_image_retired_locked(ush_render_thread *rt, uint64_t count, uint32_t wake_flags) {
+    if (count == UINT64_C(0)) {
+        return;
+    }
+    atomic_fetch_add_explicit(&rt->host->image_retire_seq, count, memory_order_acq_rel);
+    rt->stats.retired_image_ops += count;
     if (!rt->stop) {
         invoke_wake_unlocked(rt, wake_flags, load_latest_geometry_gen(rt));
     }
@@ -627,6 +664,9 @@ static void worker_run_set_image_locked(ush_render_thread *rt, rt_item *it) {
     if (rt->worker_failed) {
         rt_release_pending_upload_locked(rt, bytes);
         rt_item_free(it);
+        rt->inflight = true;
+        rt_note_image_retired_locked(rt, UINT64_C(1), (uint32_t)USH_WAKE_RETIREMENT);
+        rt->inflight = false;
         if (rt_is_idle_locked(rt)) {
             pthread_cond_broadcast(&rt->idle_cv);
         }
@@ -646,7 +686,7 @@ static void worker_run_set_image_locked(ush_render_thread *rt, rt_item *it) {
     rt_release_pending_upload_locked(rt, bytes);
     if (ok) {
         rt->worker_slot_live[slot] = true;
-        rt_note_image_retired_locked(rt, (uint32_t)USH_WAKE_RETIREMENT);
+        rt_note_image_retired_locked(rt, UINT64_C(1), (uint32_t)USH_WAKE_RETIREMENT);
     } else {
         rt->worker_slot_live[slot] = false;
         rt->stats.image_upload_errors++;
@@ -659,7 +699,7 @@ static void worker_run_set_image_locked(ush_render_thread *rt, rt_item *it) {
             (void)record_worker_failure_locked(rt, rt->image_error, backend_lost, surface_lost, &dropped);
             free_item_list(dropped);
         }
-        rt_note_image_retired_locked(rt, (uint32_t)(USH_WAKE_FAILURE | USH_WAKE_RETIREMENT));
+        rt_note_image_retired_locked(rt, UINT64_C(1), (uint32_t)(USH_WAKE_FAILURE | USH_WAKE_RETIREMENT));
     }
     rt->inflight = false;
     if (rt_is_idle_locked(rt)) {
@@ -667,70 +707,56 @@ static void worker_run_set_image_locked(ush_render_thread *rt, rt_item *it) {
     }
 }
 
-static void worker_exec_retire_slots_locked(ush_render_thread *rt, const bool live_mask[UMBER_MAX_IMAGES + 1],
-                                            uint32_t single_slot, bool is_purge) {
+static void worker_run_retire_locked(ush_render_thread *rt) {
+    rt_retire_batch batch = rt->head_retire;
+    rt_retire_batch_clear(&rt->head_retire);
+    if (batch.count == UINT64_C(0)) {
+        return;
+    }
     if (rt->worker_failed) {
+        rt->inflight = true;
+        rt_note_image_retired_locked(rt, batch.count, (uint32_t)USH_WAKE_RETIREMENT);
+        rt->inflight = false;
         if (rt_is_idle_locked(rt)) {
             pthread_cond_broadcast(&rt->idle_cv);
         }
         return;
     }
-    rt->inflight = true;
-    pthread_mutex_unlock(&rt->mu);
-    if (is_purge) {
+    bool drop_mask[UMBER_MAX_IMAGES + 1] = {false};
+    if (batch.purge) {
         for (uint32_t s = 1U; s <= (uint32_t)UMBER_MAX_IMAGES; s++) {
-            if (live_mask[s]) {
-                ush_host_drop_image_exec(rt->host, s);
+            if (rt->worker_slot_live[s] || rt_retire_batch_has_slot(&batch, s)) {
+                drop_mask[s] = true;
+                rt->worker_slot_live[s] = false;
             }
         }
-    } else if (single_slot >= 1U && single_slot <= (uint32_t)UMBER_MAX_IMAGES) {
-        ush_host_drop_image_exec(rt->host, single_slot);
+    } else {
+        for (int w = 0; w < USH_IMAGE_BIT_WORDS; w++) {
+            uint64_t word = batch.drop_bits[w];
+            while (word != UINT64_C(0)) {
+                uint32_t bit = (uint32_t)__builtin_ctzll(word);
+                uint32_t s = (uint32_t)w * 64U + bit + 1U;
+                if (s <= (uint32_t)UMBER_MAX_IMAGES) {
+                    drop_mask[s] = true;
+                    rt->worker_slot_live[s] = false;
+                }
+                word &= word - UINT64_C(1);
+            }
+        }
+    }
+    rt->inflight = true;
+    pthread_mutex_unlock(&rt->mu);
+    for (uint32_t s = 1U; s <= (uint32_t)UMBER_MAX_IMAGES; s++) {
+        if (drop_mask[s]) {
+            ush_host_drop_image_exec(rt->host, s);
+        }
     }
     pthread_mutex_lock(&rt->mu);
-    rt_note_image_retired_locked(rt, (uint32_t)USH_WAKE_RETIREMENT);
+    rt_note_image_retired_locked(rt, batch.count, (uint32_t)USH_WAKE_RETIREMENT);
     rt->inflight = false;
     if (rt_is_idle_locked(rt)) {
         pthread_cond_broadcast(&rt->idle_cv);
     }
-}
-
-static void worker_run_retire_locked(ush_render_thread *rt, uint64_t order) {
-    bool live_mask[UMBER_MAX_IMAGES + 1] = {false};
-    if (rt->retire_count > 0U && rt->retire_ring[rt->retire_head].order == order) {
-        rt_retire_entry ent = rt->retire_ring[rt->retire_head];
-        rt->retire_head = (rt->retire_head + 1U) % (uint32_t)USH_RT_RETIRE_RING_CAP;
-        rt->retire_count--;
-        if (ent.slot == 0U) {
-            memcpy(live_mask, rt->worker_slot_live, sizeof live_mask);
-            memset(rt->worker_slot_live, 0, sizeof rt->worker_slot_live);
-            worker_exec_retire_slots_locked(rt, live_mask, 0U, true);
-        } else {
-            rt->worker_slot_live[ent.slot] = false;
-            worker_exec_retire_slots_locked(rt, live_mask, ent.slot, false);
-        }
-        return;
-    }
-    bool do_purge = rt->overflow_purge_order == order;
-    if (do_purge) {
-        rt->overflow_purge_order = UINT64_C(0);
-    }
-    uint64_t next_ov = rt->overflow_purge_order;
-    for (uint32_t s = 1U; s <= (uint32_t)UMBER_MAX_IMAGES; s++) {
-        uint64_t mark = rt->overflow_drop_order[s];
-        if (mark == order) {
-            rt->overflow_drop_order[s] = UINT64_C(0);
-            live_mask[s] = true;
-            rt->worker_slot_live[s] = false;
-        } else if (mark != UINT64_C(0) && (next_ov == UINT64_C(0) || mark < next_ov)) {
-            next_ov = mark;
-        }
-        if (do_purge && rt->worker_slot_live[s]) {
-            live_mask[s] = true;
-            rt->worker_slot_live[s] = false;
-        }
-    }
-    rt->overflow_first_order = next_ov;
-    worker_exec_retire_slots_locked(rt, live_mask, 0U, true);
 }
 
 static void worker_run_close_ext_vk_locked(ush_render_thread *rt, rt_item *it) {
@@ -740,19 +766,24 @@ static void worker_run_close_ext_vk_locked(ush_render_thread *rt, rt_item *it) {
     exec_op(rt->host, it);
     free(it);
     pthread_mutex_lock(&rt->mu);
+    ush_sdl_teardown *td_to_schedule = NULL;
     if (op != NULL) {
         op->item = NULL;
         op->done = true;
         pthread_cond_broadcast(&rt->cap_cv);
         if (!op->caller_waiting) {
             if (op->sdl_handed_off && op->sdl_td != NULL) {
-                op->sdl_td->next = rt->retired_sdl_head;
-                rt->retired_sdl_head = op->sdl_td;
+                td_to_schedule = op->sdl_td;
                 op->sdl_td = NULL;
             }
             free(op->sdl_td);
             free(op);
         }
+    }
+    if (td_to_schedule != NULL) {
+        pthread_mutex_unlock(&rt->mu);
+        ush_host_schedule_sdl_teardown(td_to_schedule);
+        pthread_mutex_lock(&rt->mu);
     }
     rt->inflight = false;
     if (rt_is_idle_locked(rt)) {
@@ -761,6 +792,8 @@ static void worker_run_close_ext_vk_locked(ush_render_thread *rt, rt_item *it) {
 }
 
 static void worker_run_op_locked(ush_render_thread *rt, rt_item *it) {
+    rt_retire_batch_merge(&rt->head_retire, &it->after_retire);
+    rt_retire_batch_clear(&it->after_retire);
     if (it->op_kind == RT_OP_CLOSE_EXT_VK) {
         worker_run_close_ext_vk_locked(rt, it);
         return;
@@ -792,6 +825,7 @@ static void worker_run_op_locked(ush_render_thread *rt, rt_item *it) {
 }
 
 static void worker_finish_stale_drop_locked(ush_render_thread *rt, rt_item *it, uint64_t latest_gen) {
+    rt_retire_batch_merge(&rt->head_retire, &it->after_retire);
     rt_item_free(it);
     rt->stats.stale_frame_drops++;
     rt->inflight = true;
@@ -811,6 +845,7 @@ static void handle_frame_retry_locked(ush_render_thread *rt, rt_item *it, uint64
     bool drop =
         rt->stop || !rt->drawable || frame->present_gen != rt->present_gen || stale || rt_stream_has_frame_locked(rt);
     if (drop) {
+        rt_retire_batch_merge(&rt->head_retire, &it->after_retire);
         rt_item_free(it);
         if (stale) {
             rt->stats.stale_frame_drops++;
@@ -850,6 +885,7 @@ static void handle_frame_outcome_locked(ush_render_thread *rt, rt_item *it, bool
     if (!resize_ok || !out->ok) {
         rt_item *dropped = NULL;
         const char *msg = out->error[0] != '\0' ? out->error : (!resize_ok ? "target resize failed" : "draw failed");
+        rt_retire_batch_merge(&rt->head_retire, &it->after_retire);
         bool first_fail = record_worker_failure_locked(rt, msg, out->backend_lost, out->surface_lost, &dropped);
         rt_item_free(it);
         free_item_list(dropped);
@@ -867,6 +903,7 @@ static void handle_frame_outcome_locked(ush_render_thread *rt, rt_item *it, bool
         return;
     }
     if (out->staged_present) {
+        rt_retire_batch_merge(&rt->head_retire, &it->after_retire);
         rt_item_free(it);
         if (!rt->stop) {
             invoke_wake_unlocked(rt, (uint32_t)USH_WAKE_PRESENT, latest_gen);
@@ -884,6 +921,7 @@ static void handle_frame_outcome_locked(ush_render_thread *rt, rt_item *it, bool
             return;
         }
         rt->redraw_needed = true;
+        rt_retire_batch_merge(&rt->head_retire, &it->after_retire);
         rt_item_free(it);
         if (!rt->stop) {
             invoke_wake_unlocked(rt, (uint32_t)USH_WAKE_REDRAW, latest_gen);
@@ -895,6 +933,7 @@ static void handle_frame_outcome_locked(ush_render_thread *rt, rt_item *it, bool
         return;
     }
     rt->redraw_needed = false;
+    rt_retire_batch_merge(&rt->head_retire, &it->after_retire);
     rt_item_free(it);
     rt->inflight = false;
     if (rt_is_idle_locked(rt)) {
@@ -908,6 +947,7 @@ static void worker_run_frame_locked(ush_render_thread *rt, rt_item *it) {
         rt->pending_is_retry = false;
     }
     if (rt->worker_failed || !rt->drawable || frame->present_gen != rt->present_gen) {
+        rt_retire_batch_merge(&rt->head_retire, &it->after_retire);
         rt_item_free(it);
         if (rt_is_idle_locked(rt)) {
             pthread_cond_broadcast(&rt->idle_cv);
@@ -977,6 +1017,8 @@ static void worker_finish_capture_locked(ush_render_thread *rt, rt_capture_req *
 }
 
 static void worker_run_capture_locked(ush_render_thread *rt, rt_item *it) {
+    rt_retire_batch_merge(&rt->head_retire, &it->after_retire);
+    rt_retire_batch_clear(&it->after_retire);
     rt_capture_req *req = it->data.cap;
     free(it);
     bool cancelled = req->state == RT_CAP_CANCELLED || rt->stop || rt->worker_failed || !rt->drawable ||
@@ -1097,21 +1139,9 @@ static void worker_drain_on_exit_locked(ush_render_thread *rt) {
             rt_item_free(it);
         }
     }
-    rt->retire_count = 0U;
-    rt->overflow_first_order = UINT64_C(0);
-    rt->overflow_purge_order = UINT64_C(0);
-    memset(rt->overflow_drop_order, 0, sizeof rt->overflow_drop_order);
+    rt_retire_batch_clear(&rt->head_retire);
     rt->pending_is_retry = false;
     rt->inflight = false;
-}
-
-static void schedule_sdl_teardown_list(ush_sdl_teardown *list) {
-    while (list != NULL) {
-        ush_sdl_teardown *next = list->next;
-        list->next = NULL;
-        ush_host_schedule_sdl_teardown(list);
-        list = next;
-    }
 }
 
 static void *worker_main(void *arg) {
@@ -1122,13 +1152,12 @@ static void *worker_main(void *arg) {
         if (rt->stop) {
             break;
         }
-        uint64_t retire_order = rt_next_retire_order_locked(rt);
-        rt_item *head = rt->stream_head;
-        if (retire_order != UINT64_C(0) && (head == NULL || retire_order < head->order)) {
+        if (rt->head_retire.count > UINT64_C(0)) {
             present_paced = false;
-            worker_run_retire_locked(rt, retire_order);
+            worker_run_retire_locked(rt);
             continue;
         }
+        rt_item *head = rt->stream_head;
         if (head == NULL) {
             present_paced = false;
             pthread_cond_wait(&rt->cv, &rt->mu);
@@ -1167,13 +1196,10 @@ static void *worker_main(void *arg) {
 
     bool was_abandoned = rt->abandoned;
     ush_host *abandoned_host = NULL;
-    ush_sdl_teardown *retired_sdl = NULL;
     ush_sdl_teardown *host_sdl = NULL;
     if (was_abandoned) {
         abandoned_host = rt->host;
         rt->host = NULL;
-        retired_sdl = rt->retired_sdl_head;
-        rt->retired_sdl_head = NULL;
         host_sdl = rt->abandoned_sdl_td;
         rt->abandoned_sdl_td = NULL;
     }
@@ -1183,7 +1209,6 @@ static void *worker_main(void *arg) {
         ush_host_destroyed_fn dfn = NULL;
         void *dud = NULL;
         ush_host_destroy_abandoned(abandoned_host, &dfn, &dud);
-        schedule_sdl_teardown_list(retired_sdl);
         ush_host_schedule_sdl_teardown(host_sdl);
         if (dfn != NULL) {
             dfn(dud);
@@ -1270,22 +1295,6 @@ ush_status ush_rt_open(ush_host *h, ush_render_thread **out) {
     return USH_OK;
 }
 
-void ush_rt_drain_retired_sdl(ush_render_thread *rt) {
-    if (rt == NULL) {
-        return;
-    }
-    pthread_mutex_lock(&rt->mu);
-    ush_sdl_teardown *list = rt->retired_sdl_head;
-    rt->retired_sdl_head = NULL;
-    pthread_mutex_unlock(&rt->mu);
-    while (list != NULL) {
-        ush_sdl_teardown *next = list->next;
-        list->next = NULL;
-        ush_host_exec_sdl_teardown(list);
-        list = next;
-    }
-}
-
 bool ush_rt_close(ush_render_thread *rt, uint64_t timeout_ns, ush_sdl_teardown *abandoned_wsi_td) {
     if (rt == NULL) {
         return true;
@@ -1327,7 +1336,7 @@ bool ush_rt_close(ush_render_thread *rt, uint64_t timeout_ns, ush_sdl_teardown *
 
     (void)pthread_join(rt->thread, NULL);
     rt->thread_started = false;
-    ush_rt_drain_retired_sdl(rt);
+    ush_host_drain_pending_sdl_teardowns();
     rt_release_unlocked(rt);
     return true;
 }
@@ -1352,11 +1361,6 @@ ush_status ush_rt_submit_frame(ush_render_thread *rt, const umber_frame *frame, 
     it->kind = RT_ITEM_FRAME;
     it->data.frame = copy;
 
-    ush_host_wake_fn wake_fn = NULL;
-    void *wake_ud = NULL;
-    ush_host_wake_typed_fn wake_tfn = NULL;
-    void *wake_tud = NULL;
-    uint64_t wake_gen = 0U;
     rt_item *superseded = NULL;
 
     pthread_mutex_lock(&rt->mu);
@@ -1373,14 +1377,9 @@ ush_status ush_rt_submit_frame(ush_render_thread *rt, const umber_frame *frame, 
     latest_gen = load_latest_geometry_gen(rt);
     if (geometry_gen != latest_gen) {
         rt->stats.stale_frame_drops++;
-        wake_fn = rt->wake_fn;
-        wake_ud = rt->wake_user_data;
-        wake_tfn = rt->wake_typed_fn;
-        wake_tud = rt->wake_typed_user_data;
-        wake_gen = latest_gen;
         pthread_mutex_unlock(&rt->mu);
         rt_item_free(it);
-        invoke_caller_wake(rt->host, wake_fn, wake_ud, wake_tfn, wake_tud, (uint32_t)USH_WAKE_REDRAW, wake_gen);
+        invoke_caller_wake(rt, (uint32_t)USH_WAKE_REDRAW, latest_gen);
         return USH_OK;
     }
     superseded = rt_stream_detach_frames_locked(rt, false, 0U);
@@ -1571,15 +1570,12 @@ static ush_status push_op_item(ush_render_thread *rt, rt_item *it) {
     return USH_OK;
 }
 
-static bool rt_upload_would_exceed_locked(const ush_render_thread *rt, uint32_t slot, size_t bytes) {
+static bool rt_upload_would_exceed_locked(const ush_render_thread *rt, size_t bytes) {
     if (rt->pending_upload_count >= rt->max_pending_uploads) {
         return true;
     }
     if (rt->pending_upload_bytes > rt->max_pending_upload_bytes ||
         bytes > rt->max_pending_upload_bytes - rt->pending_upload_bytes) {
-        return true;
-    }
-    if (rt->overflow_purge_order != UINT64_C(0) || rt->overflow_drop_order[slot] != UINT64_C(0)) {
         return true;
     }
     return false;
@@ -1592,7 +1588,7 @@ ush_status ush_rt_set_image(ush_render_thread *rt, uint32_t slot, int w, int h_p
         pthread_mutex_unlock(&rt->mu);
         return USH_ERR_UNAVAILABLE;
     }
-    if (rt_upload_would_exceed_locked(rt, slot, bytes)) {
+    if (rt_upload_would_exceed_locked(rt, bytes)) {
         pthread_mutex_unlock(&rt->mu);
         return USH_ERR_BUSY;
     }
@@ -1620,7 +1616,7 @@ ush_status ush_rt_set_image(ush_render_thread *rt, uint32_t slot, int w, int h_p
         rt_item_free(it);
         return USH_ERR_UNAVAILABLE;
     }
-    if (rt_upload_would_exceed_locked(rt, slot, bytes)) {
+    if (rt_upload_would_exceed_locked(rt, bytes)) {
         pthread_mutex_unlock(&rt->mu);
         rt_item_free(it);
         return USH_ERR_BUSY;
@@ -1639,24 +1635,12 @@ static void rt_enqueue_retire_boundary(ush_render_thread *rt, uint32_t slot) {
         pthread_mutex_unlock(&rt->mu);
         return;
     }
-    uint64_t order = ++rt->stream_order;
-    if (rt->retire_count < (uint32_t)USH_RT_RETIRE_RING_CAP) {
-        uint32_t idx = (rt->retire_head + rt->retire_count) % (uint32_t)USH_RT_RETIRE_RING_CAP;
-        rt->retire_ring[idx].order = order;
-        rt->retire_ring[idx].slot = slot;
-        rt->retire_count++;
-    } else if (slot == 0U) {
-        if (rt->overflow_purge_order == UINT64_C(0)) {
-            rt->overflow_purge_order = order;
-            if (rt->overflow_first_order == UINT64_C(0) || order < rt->overflow_first_order) {
-                rt->overflow_first_order = order;
-            }
-        }
-    } else if (rt->overflow_drop_order[slot] == UINT64_C(0)) {
-        rt->overflow_drop_order[slot] = order;
-        if (rt->overflow_first_order == UINT64_C(0) || order < rt->overflow_first_order) {
-            rt->overflow_first_order = order;
-        }
+    rt_retire_batch *target = rt->stream_tail != NULL ? &rt->stream_tail->after_retire : &rt->head_retire;
+    target->count++;
+    if (slot == 0U) {
+        target->purge = true;
+    } else {
+        rt_retire_batch_set_slot(target, slot);
     }
     pthread_cond_signal(&rt->cv);
     pthread_mutex_unlock(&rt->mu);
@@ -1689,7 +1673,7 @@ void ush_rt_set_glass_policy(ush_render_thread *rt, bool enable_governor, bool g
         return;
     }
     if (rt->stream_tail != NULL && rt->stream_tail->kind == RT_ITEM_OP &&
-        rt->stream_tail->op_kind == RT_OP_GLASS_POLICY) {
+        rt->stream_tail->op_kind == RT_OP_GLASS_POLICY && rt->stream_tail->after_retire.count == UINT64_C(0)) {
         rt_item *tail = rt->stream_tail;
         tail->data.policy.enable_governor = enable_governor;
         tail->data.policy.gpu_timing = gpu_timing;
@@ -1805,10 +1789,6 @@ bool ush_rt_close_external_vk_bounded(ush_render_thread *rt, ush_rt_ext_vk_handl
 }
 
 void ush_rt_on_geometry_change(ush_render_thread *rt, int pixel_w, int pixel_h, uint64_t geometry_gen) {
-    ush_host_wake_fn wake_fn = NULL;
-    void *wake_ud = NULL;
-    ush_host_wake_typed_fn wake_tfn = NULL;
-    void *wake_tud = NULL;
     rt_item *dropped = NULL;
 
     pthread_mutex_lock(&rt->mu);
@@ -1818,10 +1798,6 @@ void ush_rt_on_geometry_change(ush_render_thread *rt, int pixel_w, int pixel_h, 
     dropped = rt_stream_detach_frames_locked(rt, true, geometry_gen);
     if (dropped != NULL) {
         rt->stats.stale_frame_drops++;
-        wake_fn = rt->wake_fn;
-        wake_ud = rt->wake_user_data;
-        wake_tfn = rt->wake_typed_fn;
-        wake_tud = rt->wake_typed_user_data;
         if (rt_is_idle_locked(rt)) {
             pthread_cond_broadcast(&rt->idle_cv);
         }
@@ -1830,25 +1806,16 @@ void ush_rt_on_geometry_change(ush_render_thread *rt, int pixel_w, int pixel_h, 
 
     if (dropped != NULL) {
         free_item_list(dropped);
-        invoke_caller_wake(rt->host, wake_fn, wake_ud, wake_tfn, wake_tud, (uint32_t)USH_WAKE_REDRAW, geometry_gen);
+        invoke_caller_wake(rt, (uint32_t)USH_WAKE_REDRAW, geometry_gen);
     }
 }
 
 void ush_rt_note_stale_drop(ush_render_thread *rt, uint64_t geometry_gen) {
-    ush_host_wake_fn wake_fn = NULL;
-    void *wake_ud = NULL;
-    ush_host_wake_typed_fn wake_tfn = NULL;
-    void *wake_tud = NULL;
-
     pthread_mutex_lock(&rt->mu);
     rt->stats.stale_frame_drops++;
-    wake_fn = rt->wake_fn;
-    wake_ud = rt->wake_user_data;
-    wake_tfn = rt->wake_typed_fn;
-    wake_tud = rt->wake_typed_user_data;
     pthread_mutex_unlock(&rt->mu);
 
-    invoke_caller_wake(rt->host, wake_fn, wake_ud, wake_tfn, wake_tud, (uint32_t)USH_WAKE_REDRAW, geometry_gen);
+    invoke_caller_wake(rt, (uint32_t)USH_WAKE_REDRAW, geometry_gen);
 }
 
 void ush_rt_note_ui_present(ush_render_thread *rt, bool succeeded) {
@@ -1866,7 +1833,7 @@ void ush_rt_set_wake_callback(ush_render_thread *rt, ush_host_wake_fn fn, void *
     rt->wake_fn = fn;
     rt->wake_user_data = user_data;
     if (!on_worker) {
-        while (rt->wake_running) {
+        while (rt->wake_legacy_running) {
             pthread_cond_wait(&rt->wake_cv, &rt->mu);
         }
     }
@@ -1879,7 +1846,7 @@ void ush_rt_set_typed_wake_callback(ush_render_thread *rt, ush_host_wake_typed_f
     rt->wake_typed_fn = fn;
     rt->wake_typed_user_data = user_data;
     if (!on_worker) {
-        while (rt->wake_running) {
+        while (rt->wake_typed_running) {
             pthread_cond_wait(&rt->wake_cv, &rt->mu);
         }
     }

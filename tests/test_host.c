@@ -788,7 +788,7 @@ static void test_event_coalescing_and_see_through(void) {
         w.wheel.windowID = 1U;
         w.wheel.which = 1U;
         w.wheel.direction = SDL_MOUSEWHEEL_NORMAL;
-        w.wheel.x = 0.5f;
+        w.wheel.x = 1.5f;
         w.wheel.y = -1.25f;
         w.wheel.integer_x = 1;
         w.wheel.integer_y = -2;
@@ -836,7 +836,7 @@ static void test_event_coalescing_and_see_through(void) {
 
     assert(ush_event_poll_coalesced(&q, &ev));
     assert(ev.type == SDL_EVENT_MOUSE_WHEEL);
-    assert(fabsf(ev.wheel.x - 1.5f) < 1e-4f && fabsf(ev.wheel.y + 3.75f) < 1e-4f);
+    assert(fabsf(ev.wheel.x - 4.5f) < 1e-4f && fabsf(ev.wheel.y + 3.75f) < 1e-4f);
     assert(ev.wheel.integer_x == 3 && ev.wheel.integer_y == -6);
     assert(fabsf(ev.wheel.mouse_x - 102.0f) < 1e-4f && fabsf(ev.wheel.mouse_y - 202.0f) < 1e-4f);
 

@@ -1,5 +1,6 @@
 #include "ush_host_internal.h"
 
+#include <limits.h>
 #include <math.h>
 
 static bool is_resize_event(Uint32 type) {
@@ -52,7 +53,6 @@ bool ush_event_cancels_interaction(const SDL_Event *ev, SDL_WindowID window_id) 
 }
 
 static bool peek_next_event(SDL_Event *next) {
-    SDL_FlushEvent(SDL_EVENT_POLL_SENTINEL);
     return SDL_PeepEvents(next, 1, SDL_PEEKEVENT, SDL_EVENT_FIRST, SDL_EVENT_LAST) == 1;
 }
 
@@ -81,28 +81,86 @@ static void coalesce_mouse_motion(SDL_Event *out) {
     }
 }
 
+static int wheel_float_sign(float v) {
+    if (!isfinite(v) || v == 0.0f) {
+        return 0;
+    }
+    return v > 0.0f ? 1 : -1;
+}
+
+static bool wheel_s32_compatible_dir(Sint32 a, Sint32 b) {
+    return !((a > 0 && b < 0) || (a < 0 && b > 0));
+}
+
+static bool wheel_add_s32_checked(Sint32 a, Sint32 b, Sint32 *out) {
+    int64_t sum = (int64_t)a + (int64_t)b;
+    if (sum < (int64_t)INT32_MIN || sum > (int64_t)INT32_MAX) {
+        return false;
+    }
+    *out = (Sint32)sum;
+    return true;
+}
+
+static bool wheel_can_merge(const SDL_MouseWheelEvent *acc, const SDL_MouseWheelEvent *next, ush_wheel_kind kind,
+                            SDL_MouseWheelEvent *out_merged) {
+    if (next->windowID != acc->windowID || next->which != acc->which || next->direction != acc->direction) {
+        return false;
+    }
+    if (!isfinite(acc->x) || !isfinite(acc->y) || !isfinite(next->x) || !isfinite(next->y)) {
+        return false;
+    }
+    if (ush_event_classify_wheel(next) != kind) {
+        return false;
+    }
+    if (wheel_float_sign(acc->x) != wheel_float_sign(next->x) ||
+        wheel_float_sign(acc->y) != wheel_float_sign(next->y)) {
+        return false;
+    }
+    if (!wheel_s32_compatible_dir(acc->integer_x, next->integer_x) ||
+        !wheel_s32_compatible_dir(acc->integer_y, next->integer_y)) {
+        return false;
+    }
+    Sint32 sum_ix = 0;
+    Sint32 sum_iy = 0;
+    if (!wheel_add_s32_checked(acc->integer_x, next->integer_x, &sum_ix) ||
+        !wheel_add_s32_checked(acc->integer_y, next->integer_y, &sum_iy)) {
+        return false;
+    }
+    float sum_x = acc->x + next->x;
+    float sum_y = acc->y + next->y;
+    if (!isfinite(sum_x) || !isfinite(sum_y)) {
+        return false;
+    }
+    SDL_MouseWheelEvent merged = *acc;
+    merged.x = sum_x;
+    merged.y = sum_y;
+    merged.integer_x = sum_ix;
+    merged.integer_y = sum_iy;
+    merged.mouse_x = next->mouse_x;
+    merged.mouse_y = next->mouse_y;
+    merged.timestamp = next->timestamp;
+    if (ush_event_classify_wheel(&merged) != kind) {
+        return false;
+    }
+    *out_merged = merged;
+    return true;
+}
+
 static void coalesce_mouse_wheel(SDL_Event *out) {
     ush_wheel_kind kind = ush_event_classify_wheel(&out->wheel);
     for (int count = 1; count < USH_EVENT_MAX_COALESCE; count++) {
         SDL_Event next = {0};
-        if (!peek_next_event(&next)) {
+        if (!peek_next_event(&next) || next.type != SDL_EVENT_MOUSE_WHEEL) {
             break;
         }
-        if (next.type != SDL_EVENT_MOUSE_WHEEL || next.wheel.windowID != out->wheel.windowID ||
-            next.wheel.which != out->wheel.which || next.wheel.direction != out->wheel.direction ||
-            ush_event_classify_wheel(&next.wheel) != kind) {
+        SDL_MouseWheelEvent merged = {0};
+        if (!wheel_can_merge(&out->wheel, &next.wheel, kind, &merged)) {
             break;
         }
         if (!consume_peeked_event(&next)) {
             break;
         }
-        out->wheel.x += next.wheel.x;
-        out->wheel.y += next.wheel.y;
-        out->wheel.integer_x += next.wheel.integer_x;
-        out->wheel.integer_y += next.wheel.integer_y;
-        out->wheel.mouse_x = next.wheel.mouse_x;
-        out->wheel.mouse_y = next.wheel.mouse_y;
-        out->wheel.timestamp = next.wheel.timestamp;
+        out->wheel = merged;
     }
 }
 

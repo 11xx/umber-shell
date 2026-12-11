@@ -16,7 +16,6 @@ enum {
     USH_HOST_SKIP_RETRY_LIMIT = 3,
     USH_HOST_ERROR_SIZE = 256,
     USH_EVENT_MAX_COALESCE = 64,
-    USH_RT_RETIRE_RING_CAP = 512,
 };
 
 #define USH_HOST_DEFAULT_BUDGET_NS UINT64_C(1000000)
@@ -166,6 +165,7 @@ struct ush_host {
     int pending_head;
     int pending_count;
     umber_record draw_records[2];
+    bool sync_untracked_valid[2];
     int draw_record_idx;
     umber_record capture_record;
     uint64_t device_generation;
@@ -208,7 +208,7 @@ void ush_host_apply_glass_policy_exec(ush_host *h, bool enable_governor, bool gp
 bool ush_host_set_image_exec(ush_host *h, uint32_t slot, int width, int height, const uint8_t *rgba, char *out_err,
                              size_t err_cap, bool *out_backend_lost, bool *out_surface_lost);
 void ush_host_drop_image_exec(ush_host *h, uint32_t slot);
-void ush_host_raise_wake_flags(ush_host *h, uint32_t flags);
+uint32_t ush_host_raise_wake_flags(ush_host *h, uint32_t flags);
 void ush_host_poll_pending_records(ush_host *h, uint64_t *out_gpu_ns, bool *out_overrun);
 void ush_host_discard_pending_records(ush_host *h);
 bool ush_host_enqueue_pending_record(ush_host *h, const umber_record *rec, uint32_t lenses, uint64_t policy_epoch,
@@ -252,7 +252,6 @@ void ush_rt_free_prepared_external_vk_close(ush_rt_ext_vk_handle *prep);
 bool ush_rt_close_external_vk_bounded(ush_render_thread *rt, ush_rt_ext_vk_handle *prep, umber_target *target,
                                       umber *owned_core, SDL_Window *window, bool sdl_vulkan_loaded,
                                       bool sdl_video_inited, uint64_t timeout_ns, bool *out_sdl_handed_off);
-void ush_rt_drain_retired_sdl(ush_render_thread *rt);
 void ush_rt_on_geometry_change(ush_render_thread *rt, int pixel_w, int pixel_h, uint64_t geometry_gen);
 void ush_rt_note_stale_drop(ush_render_thread *rt, uint64_t geometry_gen);
 void ush_rt_note_ui_present(ush_render_thread *rt, bool succeeded);

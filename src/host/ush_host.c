@@ -224,6 +224,8 @@ static void close_vulkan_objects(ush_host *h) {
         umber_forget_record(h->vk_core, &h->draw_records[1]);
         umber_forget_record(h->vk_core, &h->capture_record);
     }
+    h->sync_untracked_valid[0] = false;
+    h->sync_untracked_valid[1] = false;
     h->draw_record_idx = -1;
     if (h->vk_target != NULL) {
         umber_target_close(h->vk_target);
@@ -935,20 +937,21 @@ bool ush_host_note_geometry_change(ush_host *h, int logical_w, int logical_h, in
     return publish_geometry_if_changed(h, &prev, reset_was_pending);
 }
 
-void ush_host_raise_wake_flags(ush_host *h, uint32_t flags) {
+uint32_t ush_host_raise_wake_flags(ush_host *h, uint32_t flags) {
     if (h == NULL || flags == (uint32_t)USH_WAKE_NONE) {
-        return;
+        return (uint32_t)USH_WAKE_NONE;
     }
-    atomic_fetch_or_explicit(&h->wake_flags, flags, memory_order_acq_rel);
+    uint32_t prev = atomic_fetch_or_explicit(&h->wake_flags, flags, memory_order_acq_rel);
+    return flags & ~prev;
 }
 
 static void notify_sync_wake(ush_host *h, uint32_t flags, uint64_t geometry_gen) {
     if (h == NULL || flags == (uint32_t)USH_WAKE_NONE) {
         return;
     }
-    ush_host_raise_wake_flags(h, flags);
-    if (h->wake_typed_fn != NULL) {
-        h->wake_typed_fn(h->wake_typed_user_data, flags, geometry_gen);
+    uint32_t typed_flags = ush_host_raise_wake_flags(h, flags);
+    if (typed_flags != 0U && h->wake_typed_fn != NULL) {
+        h->wake_typed_fn(h->wake_typed_user_data, typed_flags, geometry_gen);
     }
     uint32_t legacy_mask = (uint32_t)(USH_WAKE_PRESENT | USH_WAKE_REDRAW | USH_WAKE_FAILURE);
     if (h->wake_fn != NULL && (flags & legacy_mask) != 0U) {
@@ -960,22 +963,24 @@ void ush_host_set_wake_callback(ush_host *h, ush_host_wake_fn fn, void *user_dat
     if (h == NULL) {
         return;
     }
-    h->wake_fn = fn;
-    h->wake_user_data = user_data;
     if (h->rt != NULL) {
         ush_rt_set_wake_callback(h->rt, fn, user_data);
+        return;
     }
+    h->wake_fn = fn;
+    h->wake_user_data = user_data;
 }
 
 void ush_host_set_typed_wake_callback(ush_host *h, ush_host_wake_typed_fn fn, void *user_data) {
     if (h == NULL) {
         return;
     }
-    h->wake_typed_fn = fn;
-    h->wake_typed_user_data = user_data;
     if (h->rt != NULL) {
         ush_rt_set_typed_wake_callback(h->rt, fn, user_data);
+        return;
     }
+    h->wake_typed_fn = fn;
+    h->wake_typed_user_data = user_data;
 }
 
 uint32_t ush_host_take_wake_flags(ush_host *h) {
@@ -1114,9 +1119,6 @@ static void reconcile_live_visibility(ush_host *h) {
 
 static void drain_retired_sdl_owner(ush_host *h) {
     if (h != NULL && is_owner_thread(h)) {
-        if (h->rt != NULL) {
-            ush_rt_drain_retired_sdl(h->rt);
-        }
         ush_host_drain_pending_sdl_teardowns();
     }
 }
@@ -1797,6 +1799,9 @@ static void handle_wsi_draw_result(ush_host *h, umber_record *rec, int rec_idx, 
     } else if (tracking) {
         (void)ush_host_enqueue_pending_record(h, rec, rec->lenses, h->policy_epoch, cur_gen);
         h->draw_record_idx = rec_idx;
+    } else if (h->rt == NULL) {
+        h->sync_untracked_valid[rec_idx] = true;
+        h->draw_record_idx = rec_idx;
     } else {
         umber_forget_record(h->vk_core, rec);
     }
@@ -1884,6 +1889,10 @@ static void draw_vulkan_exec(ush_host *h, const umber_frame *frame, uint64_t exp
 
     int rec_idx = h->draw_record_idx == 0 ? 1 : 0;
     umber_record *rec = &h->draw_records[rec_idx];
+    if (h->sync_untracked_valid[rec_idx]) {
+        umber_forget_record(h->vk_core, rec);
+        h->sync_untracked_valid[rec_idx] = false;
+    }
     memset(rec, 0, sizeof *rec);
     if (!h->wsi_direct && !h->offscreen) {
         umber_target_capture(h->vk_target);
@@ -2005,13 +2014,14 @@ void ush_host_record_stats_outcome(ush_host_stats *stats, const ush_draw_outcome
     }
 }
 
-static void record_sync_failure(ush_host *h, const char *err, bool backend_lost, bool surface_lost) {
+static void record_sync_failure(ush_host *h, const char *err, bool backend_lost, bool surface_lost,
+                                uint32_t extra_wake_flags) {
     h->stats.worker_failed = true;
     h->sync_failure_pending = true;
     h->sync_backend_lost = backend_lost;
     h->sync_surface_lost = surface_lost;
     copy_error_str(h->sync_error, sizeof h->sync_error, err, "host draw failed");
-    notify_sync_wake(h, (uint32_t)USH_WAKE_FAILURE, ush_host_geometry_gen(h));
+    notify_sync_wake(h, (uint32_t)USH_WAKE_FAILURE | extra_wake_flags, ush_host_geometry_gen(h));
 }
 
 ush_status ush_host_submit_frame_for_geometry(ush_host *h, const umber_frame *frame,
@@ -2042,7 +2052,7 @@ ush_status ush_host_submit_frame_for_geometry(ush_host *h, const umber_frame *fr
         if (!ush_host_apply_resize_exec(h, geom->pixel_w, geom->pixel_h)) {
             ush_draw_outcome rerr = {0};
             ush_host_populate_resize_error(h, &rerr);
-            record_sync_failure(h, rerr.error, rerr.backend_lost, rerr.surface_lost);
+            record_sync_failure(h, rerr.error, rerr.backend_lost, rerr.surface_lost, (uint32_t)USH_WAKE_NONE);
             return USH_ERR_UNAVAILABLE;
         }
     }
@@ -2064,7 +2074,7 @@ ush_status ush_host_submit_frame_for_geometry(ush_host *h, const umber_frame *fr
         h->sync_redraw_needed = false;
     }
     if (!out.ok) {
-        record_sync_failure(h, out.error, out.backend_lost, out.surface_lost);
+        record_sync_failure(h, out.error, out.backend_lost, out.surface_lost, (uint32_t)USH_WAKE_NONE);
         return USH_ERR_UNAVAILABLE;
     }
     return USH_OK;
@@ -2155,6 +2165,32 @@ void ush_host_apply_optics_exec(ush_host *h, umber_text_optics optics) {
     }
 }
 
+static void settle_sync_vulkan_for_image_retire(ush_host *h) {
+    if (h == NULL || h->rt != NULL || !h->vulkan_active || h->vk_core == NULL) {
+        return;
+    }
+    uint64_t cur_gen = refresh_device_generation(h);
+    while (h->pending_count > 0) {
+        ush_pending_record *slot = &h->pending_records[h->pending_head];
+        if (slot->valid && umber_finish(h->vk_core, &slot->record) != 0 &&
+            (slot->record.flags & UMBER_RECORD_GPU_TIMED) != 0U && slot->record.gpu_ns > 0U &&
+            slot->policy_epoch == h->policy_epoch && (cur_gen == 0U || slot->device_generation == cur_gen)) {
+            observe_gpu_governor(h, slot->record.gpu_ns, slot->lenses);
+        }
+        pop_pending_record(h, true);
+    }
+    for (int i = 0; i < 2; i++) {
+        if (h->sync_untracked_valid[i]) {
+            (void)umber_finish(h->vk_core, &h->draw_records[i]);
+            umber_forget_record(h->vk_core, &h->draw_records[i]);
+            h->sync_untracked_valid[i] = false;
+        }
+    }
+    umber_forget_record(h->vk_core, &h->draw_records[0]);
+    umber_forget_record(h->vk_core, &h->draw_records[1]);
+    (void)umber_finish(h->vk_core, NULL);
+}
+
 ush_status ush_host_set_image(ush_host *h, uint32_t slot, int w, int h_px, const uint8_t *rgba) {
     if (h == NULL || rgba == NULL || slot < 1U || slot > (uint32_t)UMBER_MAX_IMAGES || w <= 0 || h_px <= 0) {
         return USH_ERR_INVALID_ARG;
@@ -2182,8 +2218,7 @@ ush_status ush_host_set_image(ush_host *h, uint32_t slot, int w, int h_px, const
     h->sync_image_error_slot = slot;
     copy_error_str(h->sync_image_error, sizeof h->sync_image_error, err, "image upload failed");
     if (backend_lost || surface_lost) {
-        ush_host_raise_wake_flags(h, (uint32_t)USH_WAKE_RETIREMENT);
-        record_sync_failure(h, err, backend_lost, surface_lost);
+        record_sync_failure(h, err, backend_lost, surface_lost, (uint32_t)USH_WAKE_RETIREMENT);
     } else {
         notify_sync_wake(h, (uint32_t)(USH_WAKE_FAILURE | USH_WAKE_RETIREMENT), ush_host_geometry_gen(h));
     }
@@ -2198,6 +2233,7 @@ void ush_host_drop_image(ush_host *h, uint32_t slot) {
         ush_rt_drop_image(h->rt, slot);
         return;
     }
+    settle_sync_vulkan_for_image_retire(h);
     ush_host_drop_image_exec(h, slot);
     h->sync_slot_live[slot] = false;
     atomic_fetch_add_explicit(&h->image_retire_seq, UINT64_C(1), memory_order_acq_rel);
@@ -2213,10 +2249,20 @@ void ush_host_purge_images(ush_host *h) {
         ush_rt_purge_images(h->rt);
         return;
     }
+    bool any_live = false;
     for (uint32_t s = 1U; s <= (uint32_t)UMBER_MAX_IMAGES; s++) {
         if (h->sync_slot_live[s]) {
-            ush_host_drop_image_exec(h, s);
-            h->sync_slot_live[s] = false;
+            any_live = true;
+            break;
+        }
+    }
+    if (any_live) {
+        settle_sync_vulkan_for_image_retire(h);
+        for (uint32_t s = 1U; s <= (uint32_t)UMBER_MAX_IMAGES; s++) {
+            if (h->sync_slot_live[s]) {
+                ush_host_drop_image_exec(h, s);
+                h->sync_slot_live[s] = false;
+            }
         }
     }
     atomic_fetch_add_explicit(&h->image_retire_seq, UINT64_C(1), memory_order_acq_rel);
@@ -2452,7 +2498,7 @@ ush_status ush_host_capture_rgba(ush_host *h, const umber_frame *frame, uint8_t 
     ush_draw_outcome cap_err = {0};
     ush_status st = ush_host_capture_exec(h, frame, h->pixel_w, h->pixel_h, out_rgba, out_w, out_h, &cap_err);
     if (st != USH_OK && (cap_err.backend_lost || cap_err.surface_lost)) {
-        record_sync_failure(h, cap_err.error, cap_err.backend_lost, cap_err.surface_lost);
+        record_sync_failure(h, cap_err.error, cap_err.backend_lost, cap_err.surface_lost, (uint32_t)USH_WAKE_NONE);
     }
     return st;
 }

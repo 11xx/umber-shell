@@ -625,8 +625,8 @@ bool ush_studio_window_handle_event(ush_studio_window *win, const SDL_Event *ev,
             if (win->metrics.pixel_w != prev_pw || win->metrics.pixel_h != prev_ph) {
                 apply_studio_resize(win, win->metrics.pixel_w, win->metrics.pixel_h);
             }
+            win->drawable = !ush_host_window_is_hidden(win->window);
         }
-        win->drawable = !ush_host_window_is_hidden(win->window);
         if (win->drawable && out_needs_redraw != NULL) {
             *out_needs_redraw = true;
         }
@@ -651,7 +651,12 @@ bool ush_studio_window_handle_event(ush_studio_window *win, const SDL_Event *ev,
         if (win->metrics.pixel_w != prev_pw || win->metrics.pixel_h != prev_ph) {
             apply_studio_resize(win, win->metrics.pixel_w, win->metrics.pixel_h);
         }
-        win->drawable = !ush_host_window_is_hidden(win->window);
+        if (win->window != NULL) {
+            win->drawable = !ush_host_window_is_hidden(win->window);
+        } else if (ev->type == SDL_EVENT_WINDOW_SHOWN || ev->type == SDL_EVENT_WINDOW_RESTORED ||
+                   ev->type == SDL_EVENT_WINDOW_EXPOSED) {
+            win->drawable = true;
+        }
         if (win->drawable && out_needs_redraw != NULL) {
             *out_needs_redraw = true;
         }

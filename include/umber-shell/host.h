@@ -55,6 +55,25 @@ enum {
     USH_PRESENT_MODE_COUNT = USH_PRESENT_MAILBOX + 1,
 };
 
+enum {
+    USH_RT_MAX_PENDING_UPLOADS = 32,
+};
+
+#define USH_RT_MAX_PENDING_UPLOAD_BYTES (UINT64_C(64) * UINT64_C(1024) * UINT64_C(1024))
+
+typedef enum ush_wake_flags {
+    USH_WAKE_NONE = 0U,
+    USH_WAKE_PRESENT = 1U << 0U,
+    USH_WAKE_REDRAW = 1U << 1U,
+    USH_WAKE_FAILURE = 1U << 2U,
+    USH_WAKE_RETIREMENT = 1U << 3U,
+} ush_wake_flags;
+
+typedef enum ush_wheel_kind {
+    USH_WHEEL_DISCRETE = 0,
+    USH_WHEEL_PRECISE,
+} ush_wheel_kind;
+
 typedef struct ush_host_config {
     const char *title;
     int width;
@@ -69,6 +88,8 @@ typedef struct ush_host_config {
     const umber_face *faces;
     size_t face_count;
     umber_text_optics text_optics;
+    uint32_t max_pending_uploads;
+    size_t max_pending_upload_bytes;
 } ush_host_config;
 
 typedef struct ush_host_stats {
@@ -91,6 +112,8 @@ typedef struct ush_host_stats {
     uint64_t present_wait_timeouts;
     uint64_t transient_skips;
     bool worker_failed;
+    uint64_t image_upload_errors;
+    uint64_t retired_image_ops;
 } ush_host_stats;
 
 /* Immutable window geometry snapshot paired with a monotonic generation. */
@@ -111,6 +134,8 @@ typedef struct ush_geometry_snapshot {
  * Worker-thread wait/capture calls return USH_ERR_DENIED; ush_host_set_wake_callback()
  * waits for any in-flight worker callback before returning so user_data can be retired. */
 typedef void (*ush_host_wake_fn)(void *user_data, uint64_t geometry_gen);
+/* Typed wake callback carrying USH_WAKE_* bits; same threading and retirement rules as wake_fn. */
+typedef void (*ush_host_wake_typed_fn)(void *user_data, uint32_t wake_flags, uint64_t geometry_gen);
 
 /* Snaps a logical font pixel size to whole device pixels (>= 1.0f). */
 static inline float ush_snap_font_px(float logical_px, float density) {
@@ -141,6 +166,9 @@ ush_geometry_snapshot ush_host_geometry(const ush_host *h);
 uint64_t ush_host_geometry_gen(const ush_host *h);
 bool ush_host_note_geometry_change(ush_host *h, int logical_w, int logical_h, int pixel_w, int pixel_h);
 void ush_host_set_wake_callback(ush_host *h, ush_host_wake_fn fn, void *user_data);
+void ush_host_set_typed_wake_callback(ush_host *h, ush_host_wake_typed_fn fn, void *user_data);
+uint32_t ush_host_take_wake_flags(ush_host *h);
+uint32_t ush_host_peek_wake_flags(const ush_host *h);
 double ush_host_refresh_hz(const ush_host *h);
 ush_status ush_host_resize(ush_host *h, int width, int height);
 
@@ -149,12 +177,16 @@ bool ush_host_observe_window_event(ush_host *h, const SDL_Event *ev, bool *out_n
  * staged UI-thread present and retired SDL teardowns. Returns true when drawable. */
 bool ush_host_begin_frame(ush_host *h, ush_geometry_snapshot *out_geom);
 bool ush_host_is_drawable(const ush_host *h);
+bool ush_host_is_focused(const ush_host *h);
+bool ush_host_take_cancel_interaction(ush_host *h);
 bool ush_host_has_pending_retry(const ush_host *h);
 bool ush_host_take_redraw_needed(ush_host *h);
 bool ush_host_present_pending(ush_host *h);
 bool ush_host_has_worker_failure(const ush_host *h);
 bool ush_host_take_worker_failure(ush_host *h, char *out_error, size_t error_cap, bool *out_backend_lost,
                                   bool *out_surface_lost);
+bool ush_host_has_image_error(const ush_host *h);
+bool ush_host_take_image_error(ush_host *h, uint32_t *out_slot, char *out_error, size_t error_cap);
 
 ush_status ush_host_submit_frame(ush_host *h, const umber_frame *frame);
 ush_status ush_host_submit_frame_for_geometry(ush_host *h, const umber_frame *frame, const ush_geometry_snapshot *geom);
@@ -165,6 +197,8 @@ ush_status ush_host_wait_idle_timeout(ush_host *h, uint64_t timeout_ns);
 ush_status ush_host_wait_idle(ush_host *h);
 ush_status ush_host_set_image(ush_host *h, uint32_t slot, int width, int height, const uint8_t *rgba);
 void ush_host_drop_image(ush_host *h, uint32_t slot);
+void ush_host_purge_images(ush_host *h);
+uint64_t ush_host_image_retire_seq(const ush_host *h);
 void ush_host_set_text_optics(ush_host *h, umber_text_optics optics);
 void ush_host_set_governor_enabled(ush_host *h, bool enabled);
 bool ush_host_governor_enabled(const ush_host *h);
@@ -195,6 +229,10 @@ typedef struct ush_event_queue {
 } ush_event_queue;
 
 bool ush_event_poll_coalesced(ush_event_queue *q, SDL_Event *out);
+/* Waits up to TIMEOUT_MS ms (<0 indefinite, 0 poll), drains pending teardowns, and coalesces. */
+bool ush_event_wait_coalesced(SDL_Event *out, int timeout_ms);
+ush_wheel_kind ush_event_classify_wheel(const SDL_MouseWheelEvent *wheel);
+bool ush_event_cancels_interaction(const SDL_Event *ev, SDL_WindowID window_id);
 
 /* Optional Wayland ext_background_effect_v1 background blur handle. */
 typedef enum ush_see_through_state {
@@ -260,12 +298,16 @@ ush_status ush_studio_window_open(const ush_studio_window_config *cfg, ush_studi
 void ush_studio_window_close(ush_studio_window *win);
 SDL_WindowID ush_studio_window_id(const ush_studio_window *win);
 void ush_studio_window_metrics(const ush_studio_window *win, ush_window_metrics *out);
+/* Reconciles live visibility and complete-only SDL metrics on the owner thread. */
+bool ush_studio_window_begin_frame(ush_studio_window *win, ush_window_metrics *out_metrics);
 /* Handles window events for WIN without consuming other windows' events.
- * OUT_CLOSE_REQUESTED and OUT_RESIZED are nullable; returns true if handled. */
+ * OUT_CLOSE_REQUESTED and OUT_NEEDS_REDRAW are nullable; returns true if handled. */
 bool ush_studio_window_handle_event(ush_studio_window *win, const SDL_Event *ev, bool *out_close_requested,
-                                    bool *out_resized);
+                                    bool *out_needs_redraw);
 ush_status ush_studio_window_present(ush_studio_window *win, const umber_frame *frame);
 bool ush_studio_window_is_drawable(const ush_studio_window *win);
+bool ush_studio_window_needs_retry(const ush_studio_window *win);
+bool ush_studio_window_take_retry_needed(ush_studio_window *win);
 bool ush_studio_window_is_vulkan(const ush_studio_window *win);
 uint64_t ush_studio_window_presented_frames(const ush_studio_window *win);
 SDL_Window *ush_studio_window_sdl(ush_studio_window *win);

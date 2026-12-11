@@ -29,6 +29,7 @@ struct ush_studio_window {
     bool text_scale_reset_pending;
     bool drawable;
     bool focused;
+    bool retry_needed;
     bool resize_pending;
     int pending_resize_w;
     int pending_resize_h;
@@ -540,6 +541,29 @@ void ush_studio_window_metrics(const ush_studio_window *win, ush_window_metrics 
     *out = win->metrics;
 }
 
+bool ush_studio_window_begin_frame(ush_studio_window *win, ush_window_metrics *out_metrics) {
+    ush_host_drain_pending_sdl_teardowns();
+    if (win == NULL) {
+        if (out_metrics != NULL) {
+            *out_metrics = (ush_window_metrics){0};
+        }
+        return false;
+    }
+    if (win->window != NULL) {
+        win->drawable = !ush_host_window_is_hidden(win->window);
+        int prev_pw = win->metrics.pixel_w;
+        int prev_ph = win->metrics.pixel_h;
+        refresh_studio_metrics(win);
+        if (win->metrics.pixel_w != prev_pw || win->metrics.pixel_h != prev_ph) {
+            apply_studio_resize(win, win->metrics.pixel_w, win->metrics.pixel_h);
+        }
+    }
+    if (out_metrics != NULL) {
+        *out_metrics = win->metrics;
+    }
+    return win->drawable && win->metrics.pixel_w > 0 && win->metrics.pixel_h > 0;
+}
+
 static void apply_offscreen_geometry_event(ush_studio_window *win, const SDL_Event *ev) {
     if (ev->type == SDL_EVENT_WINDOW_RESIZED) {
         int w = ev->window.data1 > 0 ? ev->window.data1 : 0;
@@ -552,17 +576,18 @@ static void apply_offscreen_geometry_event(ush_studio_window *win, const SDL_Eve
         win->metrics.pixel_w = ev->window.data1 > 0 ? ev->window.data1 : 0;
         win->metrics.pixel_h = ev->window.data2 > 0 ? ev->window.data2 : 0;
     }
-    compute_offscreen_scales(win, ev->type == SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED);
+    bool reset = ev->type == SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED || ev->type == SDL_EVENT_WINDOW_DISPLAY_CHANGED;
+    compute_offscreen_scales(win, reset);
 }
 
 bool ush_studio_window_handle_event(ush_studio_window *win, const SDL_Event *ev, bool *out_close_requested,
-                                    bool *out_resized) {
+                                    bool *out_needs_redraw) {
     ush_host_drain_pending_sdl_teardowns();
     if (out_close_requested != NULL) {
         *out_close_requested = false;
     }
-    if (out_resized != NULL) {
-        *out_resized = false;
+    if (out_needs_redraw != NULL) {
+        *out_needs_redraw = false;
     }
     if (win == NULL || ev == NULL) {
         return false;
@@ -593,7 +618,18 @@ bool ush_studio_window_handle_event(ush_studio_window *win, const SDL_Event *ev,
 
     case SDL_EVENT_WINDOW_FOCUS_GAINED:
         win->focused = true;
+        if (win->window != NULL) {
+            int prev_pw = win->metrics.pixel_w;
+            int prev_ph = win->metrics.pixel_h;
+            refresh_studio_metrics(win);
+            if (win->metrics.pixel_w != prev_pw || win->metrics.pixel_h != prev_ph) {
+                apply_studio_resize(win, win->metrics.pixel_w, win->metrics.pixel_h);
+            }
+        }
         win->drawable = !ush_host_window_is_hidden(win->window);
+        if (win->drawable && out_needs_redraw != NULL) {
+            *out_needs_redraw = true;
+        }
         return true;
 
     case SDL_EVENT_WINDOW_SHOWN:
@@ -601,28 +637,23 @@ bool ush_studio_window_handle_event(ush_studio_window *win, const SDL_Event *ev,
     case SDL_EVENT_WINDOW_EXPOSED:
     case SDL_EVENT_WINDOW_RESIZED:
     case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
-    case SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED: {
+    case SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED:
+    case SDL_EVENT_WINDOW_DISPLAY_CHANGED: {
         int prev_pw = win->metrics.pixel_w;
         int prev_ph = win->metrics.pixel_h;
-        float prev_sx = win->metrics.scale_x;
-        float prev_sy = win->metrics.scale_y;
-        float prev_ts = win->metrics.text_scale;
+        bool reset_scale =
+            ev->type == SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED || ev->type == SDL_EVENT_WINDOW_DISPLAY_CHANGED;
         if (win->window != NULL) {
-            refresh_studio_metrics_opts(win, ev->type == SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED);
+            refresh_studio_metrics_opts(win, reset_scale);
         } else {
             apply_offscreen_geometry_event(win, ev);
         }
-        bool size_changed = win->metrics.pixel_w != prev_pw || win->metrics.pixel_h != prev_ph;
-        bool scale_changed =
-            win->metrics.scale_x != prev_sx || win->metrics.scale_y != prev_sy || win->metrics.text_scale != prev_ts;
-        if (size_changed) {
+        if (win->metrics.pixel_w != prev_pw || win->metrics.pixel_h != prev_ph) {
             apply_studio_resize(win, win->metrics.pixel_w, win->metrics.pixel_h);
         }
         win->drawable = !ush_host_window_is_hidden(win->window);
-        bool is_geom_event = ev->type == SDL_EVENT_WINDOW_RESIZED || ev->type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED ||
-                             ev->type == SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED;
-        if ((is_geom_event || size_changed || scale_changed) && out_resized != NULL) {
-            *out_resized = true;
+        if (win->drawable && out_needs_redraw != NULL) {
+            *out_needs_redraw = true;
         }
         return true;
     }
@@ -638,21 +669,33 @@ static ush_status present_studio_vulkan(ush_studio_window *win, const umber_fram
         umber_forget_record(win->vk_core, &win->record);
         return USH_ERR_UNAVAILABLE;
     }
+    bool flag_busy = (win->record.flags & UMBER_RECORD_BUSY) != 0U;
+    bool flag_skip = (win->record.flags & UMBER_RECORD_SKIPPED) != 0U;
+    bool flag_ood = (win->record.flags & UMBER_RECORD_OUT_OF_DATE) != 0U;
     if (win->wsi_direct) {
-        bool skipped =
-            (win->record.flags & (UMBER_RECORD_SKIPPED | UMBER_RECORD_BUSY | UMBER_RECORD_OUT_OF_DATE)) != 0U;
-        bool presented = !skipped && umber_vulkan_window_presented(win->vk_target) != 0;
+        bool win_pres = umber_vulkan_window_presented(win->vk_target) != 0;
+        bool busy = flag_busy || (!win_pres && umber_vulkan_window_busy(win->vk_target) != 0);
+        bool presented = !busy && !flag_skip && !flag_ood && win_pres;
         umber_forget_record(win->vk_core, &win->record);
-        if (presented) {
-            win->presented_frames++;
+        if (!presented) {
+            win->retry_needed = true;
+            return USH_ERR_BUSY;
         }
+        win->retry_needed = false;
+        win->presented_frames++;
         return USH_OK;
+    }
+    if (flag_busy || flag_skip || flag_ood) {
+        umber_forget_record(win->vk_core, &win->record);
+        win->retry_needed = true;
+        return USH_ERR_BUSY;
     }
     if (!umber_finish(win->vk_core, &win->record)) {
         umber_forget_record(win->vk_core, &win->record);
         return USH_ERR_UNAVAILABLE;
     }
     umber_forget_record(win->vk_core, &win->record);
+    win->retry_needed = false;
     win->presented_frames++;
     return USH_OK;
 }
@@ -660,6 +703,9 @@ static ush_status present_studio_vulkan(ush_studio_window *win, const umber_fram
 ush_status ush_studio_window_present(ush_studio_window *win, const umber_frame *frame) {
     if (win == NULL || frame == NULL) {
         return USH_ERR_INVALID_ARG;
+    }
+    if (win->window != NULL) {
+        win->drawable = !ush_host_window_is_hidden(win->window);
     }
     if (!win->drawable || ush_host_window_is_hidden(win->window)) {
         return USH_OK;
@@ -703,6 +749,7 @@ ush_status ush_studio_window_present(ush_studio_window *win, const umber_frame *
             !ush_host_blit_rgba_to_window(win->window, win->cpu_rgba, win->metrics.pixel_w, win->metrics.pixel_h)) {
             return USH_ERR_UNAVAILABLE;
         }
+        win->retry_needed = false;
         win->presented_frames++;
         return USH_OK;
     }
@@ -711,6 +758,19 @@ ush_status ush_studio_window_present(ush_studio_window *win, const umber_frame *
 
 bool ush_studio_window_is_drawable(const ush_studio_window *win) {
     return win != NULL && win->drawable && !ush_host_window_is_hidden(win->window);
+}
+
+bool ush_studio_window_needs_retry(const ush_studio_window *win) {
+    return win != NULL && win->retry_needed;
+}
+
+bool ush_studio_window_take_retry_needed(ush_studio_window *win) {
+    if (win == NULL) {
+        return false;
+    }
+    bool needed = win->retry_needed;
+    win->retry_needed = false;
+    return needed;
 }
 
 bool ush_studio_window_is_vulkan(const ush_studio_window *win) {
@@ -723,4 +783,10 @@ uint64_t ush_studio_window_presented_frames(const ush_studio_window *win) {
 
 SDL_Window *ush_studio_window_sdl(ush_studio_window *win) {
     return win != NULL ? win->window : NULL;
+}
+
+void ush_studio_window_set_wsi_direct_for_test(ush_studio_window *win, bool wsi_direct) {
+    if (win != NULL) {
+        win->wsi_direct = wsi_direct;
+    }
 }

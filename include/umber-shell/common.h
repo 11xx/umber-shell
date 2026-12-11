@@ -48,10 +48,11 @@ typedef enum ush_status {
     USH_ERR_UNAVAILABLE,
     USH_ERR_DENIED,
     USH_ERR_TIMEOUT,
+    USH_ERR_BUSY,
 } ush_status;
 
 enum {
-    USH_STATUS_COUNT = USH_ERR_TIMEOUT + 1,
+    USH_STATUS_COUNT = USH_ERR_BUSY + 1,
 };
 
 typedef struct ush_rect {
@@ -95,6 +96,8 @@ static inline const char *ush_status_name(ush_status s) {
         return "denied";
     case USH_ERR_TIMEOUT:
         return "timeout";
+    case USH_ERR_BUSY:
+        return "busy";
     }
     return "unknown";
 }

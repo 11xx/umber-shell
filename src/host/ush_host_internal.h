@@ -15,6 +15,8 @@ enum {
     USH_HOST_RETRY_BACKOFF_NS = 4000000,
     USH_HOST_SKIP_RETRY_LIMIT = 3,
     USH_HOST_ERROR_SIZE = 256,
+    USH_EVENT_MAX_COALESCE = 64,
+    USH_RT_RETIRE_RING_CAP = 512,
 };
 
 #define USH_HOST_DEFAULT_BUDGET_NS UINT64_C(1000000)
@@ -93,6 +95,8 @@ struct ush_host {
     bool enable_governor;
     bool gpu_timing_enabled;
     uint64_t frame_budget_ns;
+    uint32_t max_pending_uploads;
+    size_t max_pending_upload_bytes;
 
     bool sdl_video_inited;
     bool sdl_vulkan_loaded;
@@ -121,10 +125,17 @@ struct ush_host {
     _Atomic uint64_t geometry_gen;
     _Atomic uint64_t present_gen;
     _Atomic bool drawable_snapshot;
+    _Atomic uint32_t wake_flags;
+    _Atomic uint64_t image_retire_seq;
     bool drawable;
+    bool focused;
+    bool cancel_interaction_pending;
+    double refresh_hz;
 
     ush_host_wake_fn wake_fn;
     void *wake_user_data;
+    ush_host_wake_typed_fn wake_typed_fn;
+    void *wake_typed_user_data;
     ush_present_wait_fn present_wait_fn;
     void *present_wait_user_data;
     uint64_t present_wait_timeout_ns;
@@ -176,6 +187,10 @@ struct ush_host {
     bool sync_backend_lost;
     bool sync_surface_lost;
     char sync_error[USH_HOST_ERROR_SIZE];
+    bool sync_slot_live[UMBER_MAX_IMAGES + 1];
+    bool sync_image_error_pending;
+    uint32_t sync_image_error_slot;
+    char sync_image_error[USH_HOST_ERROR_SIZE];
     ush_render_thread *rt;
 };
 
@@ -190,8 +205,10 @@ bool ush_host_apply_resize_exec(ush_host *h, int pixel_w, int pixel_h);
 void ush_host_apply_optics_exec(ush_host *h, umber_text_optics optics);
 void ush_host_apply_glass_policy_exec(ush_host *h, bool enable_governor, bool gpu_timing, bool manual_override,
                                       umber_glass manual_mode, bool force_reset);
-bool ush_host_set_image_exec(ush_host *h, uint32_t slot, int width, int height, const uint8_t *rgba);
+bool ush_host_set_image_exec(ush_host *h, uint32_t slot, int width, int height, const uint8_t *rgba, char *out_err,
+                             size_t err_cap, bool *out_backend_lost, bool *out_surface_lost);
 void ush_host_drop_image_exec(ush_host *h, uint32_t slot);
+void ush_host_raise_wake_flags(ush_host *h, uint32_t flags);
 void ush_host_poll_pending_records(ush_host *h, uint64_t *out_gpu_ns, bool *out_overrun);
 void ush_host_discard_pending_records(ush_host *h);
 bool ush_host_enqueue_pending_record(ush_host *h, const umber_record *rec, uint32_t lenses, uint64_t policy_epoch,
@@ -214,6 +231,7 @@ void ush_host_set_draw_exec_hook(ush_host *h, ush_draw_exec_fn fn, void *user_da
 void ush_host_set_present_blit_hook(ush_host *h, ush_present_blit_fn fn, void *user_data);
 void ush_host_set_destroyed_hook(ush_host *h, ush_host_destroyed_fn fn, void *user_data);
 void ush_host_set_close_timeout(ush_host *h, uint64_t timeout_ns);
+void ush_studio_window_set_wsi_direct_for_test(ush_studio_window *win, bool wsi_direct);
 
 ush_status ush_rt_open(ush_host *h, ush_render_thread **out);
 bool ush_rt_close(ush_render_thread *rt, uint64_t timeout_ns, ush_sdl_teardown *abandoned_wsi_td);
@@ -225,6 +243,7 @@ ush_status ush_rt_capture_rgba(ush_render_thread *rt, const umber_frame *frame, 
 ush_status ush_rt_wait_idle_timeout(ush_render_thread *rt, uint64_t timeout_ns);
 ush_status ush_rt_set_image(ush_render_thread *rt, uint32_t slot, int width, int height, const uint8_t *rgba);
 void ush_rt_drop_image(ush_render_thread *rt, uint32_t slot);
+void ush_rt_purge_images(ush_render_thread *rt);
 void ush_rt_set_text_optics(ush_render_thread *rt, umber_text_optics optics);
 void ush_rt_set_glass_policy(ush_render_thread *rt, bool enable_governor, bool gpu_timing, bool manual_override,
                              umber_glass manual_mode, bool force_reset);
@@ -238,6 +257,7 @@ void ush_rt_on_geometry_change(ush_render_thread *rt, int pixel_w, int pixel_h, 
 void ush_rt_note_stale_drop(ush_render_thread *rt, uint64_t geometry_gen);
 void ush_rt_note_ui_present(ush_render_thread *rt, bool succeeded);
 void ush_rt_set_wake_callback(ush_render_thread *rt, ush_host_wake_fn fn, void *user_data);
+void ush_rt_set_typed_wake_callback(ush_render_thread *rt, ush_host_wake_typed_fn fn, void *user_data);
 void ush_rt_set_present_wait_hook(ush_render_thread *rt, ush_present_wait_fn fn, void *user_data, uint64_t timeout_ns);
 void ush_rt_set_drawable(ush_render_thread *rt, bool drawable, uint64_t present_gen);
 uint64_t ush_rt_capture_serial(const ush_render_thread *rt);
@@ -250,6 +270,8 @@ bool ush_rt_take_redraw_needed(ush_render_thread *rt);
 bool ush_rt_has_worker_failure(const ush_render_thread *rt);
 bool ush_rt_take_worker_failure(ush_render_thread *rt, char *out_error, size_t error_cap, bool *out_backend_lost,
                                 bool *out_surface_lost);
+bool ush_rt_has_image_error(const ush_render_thread *rt);
+bool ush_rt_take_image_error(ush_render_thread *rt, uint32_t *out_slot, char *out_error, size_t error_cap);
 void ush_rt_stats_get(const ush_render_thread *rt, ush_host_stats *out);
 
 #endif

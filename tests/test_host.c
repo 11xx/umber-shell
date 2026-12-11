@@ -844,6 +844,10 @@ static void test_event_coalescing_and_see_through(void) {
     assert(ev.type == SDL_EVENT_MOUSE_BUTTON_DOWN && ev.button.button == SDL_BUTTON_LEFT);
 
     assert(ush_event_poll_coalesced(&q, &ev));
+    assert(ev.type == SDL_EVENT_WINDOW_RESIZED);
+    assert(ev.window.data1 == 800 && ev.window.data2 == 600);
+
+    assert(ush_event_poll_coalesced(&q, &ev));
     assert(ev.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED);
     assert(ev.window.data1 == 1600 && ev.window.data2 == 1200);
 

@@ -1,0 +1,1070 @@
+#define _GNU_SOURCE
+
+#include "../src/host/ush_host_internal.h"
+
+#include <umber-shell/host.h>
+#include <umber-shell/plat.h>
+
+#include <assert.h>
+#include <dlfcn.h>
+#include <math.h>
+#include <pthread.h>
+#include <stdatomic.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <umber_vulkan.h>
+
+/* SDL interposition state for display refresh rates, visibility, and transactional metrics. */
+static _Atomic bool g_override_flags = false;
+static _Atomic uint64_t g_fake_flags = 0U;
+static _Atomic bool g_override_metrics = false;
+static _Atomic bool g_fake_size_ok = true;
+static _Atomic int g_fake_lw = 0;
+static _Atomic int g_fake_lh = 0;
+static _Atomic bool g_fake_px_ok = true;
+static _Atomic int g_fake_pw = 0;
+static _Atomic int g_fake_ph = 0;
+static _Atomic int g_fake_density_milli = 1000;
+static _Atomic bool g_override_display = false;
+static _Atomic SDL_DisplayID g_fake_display_id = 0U;
+static SDL_DisplayMode g_fake_display_mode = {0};
+
+/* Umber linker-wrap state for image upload/drop order, errors, resize, and busy acquire. */
+static _Atomic bool g_fail_cpu_set_image = false;
+static _Atomic bool g_fail_vk_set_image = false;
+static _Atomic bool g_fail_target_resize = false;
+static _Atomic bool g_inject_draw_flags = false;
+static _Atomic uint32_t g_injected_flags = 0U;
+static _Atomic bool g_override_wsi_busy = false;
+static _Atomic int g_fake_wsi_presented = 0;
+static _Atomic int g_fake_wsi_busy = 0;
+
+enum {
+    P1_TRACE_CAP = 128,
+};
+
+typedef struct p1_trace_log {
+    pthread_mutex_t mu;
+    int ops[P1_TRACE_CAP];
+    uint32_t args[P1_TRACE_CAP];
+    size_t count;
+} p1_trace_log;
+
+enum {
+    P1_OP_SET_IMG = 1,
+    P1_OP_DROP_IMG = 2,
+    P1_OP_DRAW = 3,
+};
+
+static p1_trace_log *g_trace_log = NULL;
+
+typedef struct p1_draw_gate {
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    bool active;
+    bool entered;
+    bool release;
+} p1_draw_gate;
+
+static p1_draw_gate *g_draw_gate = NULL;
+
+#ifdef USH_TEST_WRAP_ALLOC
+static _Thread_local bool tls_fail_alloc = false;
+static _Thread_local uint64_t tls_alloc_calls = 0U;
+
+void *__real_malloc(size_t size);
+void *__wrap_malloc(size_t size);
+void *__real_calloc(size_t nmemb, size_t size);
+void *__wrap_calloc(size_t nmemb, size_t size);
+void *__real_realloc(void *ptr, size_t size);
+void *__wrap_realloc(void *ptr, size_t size);
+
+void *__wrap_malloc(size_t size) {
+    if (tls_fail_alloc) {
+        tls_alloc_calls++;
+        return NULL;
+    }
+    return __real_malloc(size);
+}
+
+void *__wrap_calloc(size_t nmemb, size_t size) {
+    if (tls_fail_alloc) {
+        tls_alloc_calls++;
+        return NULL;
+    }
+    return __real_calloc(nmemb, size);
+}
+
+void *__wrap_realloc(void *ptr, size_t size) {
+    if (tls_fail_alloc) {
+        tls_alloc_calls++;
+        return NULL;
+    }
+    return __real_realloc(ptr, size);
+}
+#endif
+
+static void record_trace(int op, uint32_t arg) {
+    p1_trace_log *log = g_trace_log;
+    if (log == NULL) {
+        return;
+    }
+    pthread_mutex_lock(&log->mu);
+    if (log->count < (size_t)P1_TRACE_CAP) {
+        log->ops[log->count] = op;
+        log->args[log->count] = arg;
+        log->count++;
+    }
+    pthread_mutex_unlock(&log->mu);
+}
+
+int __real_umber_draw(umber *g, umber_target *target, const umber_frame *frame, umber_record *record);
+int __wrap_umber_draw(umber *g, umber_target *target, const umber_frame *frame, umber_record *record);
+int __real_umber_target_resize(umber_target *target, int width, int height);
+int __wrap_umber_target_resize(umber_target *target, int width, int height);
+int __real_umber_vulkan_window_presented(const umber_target *target);
+int __wrap_umber_vulkan_window_presented(const umber_target *target);
+int __real_umber_vulkan_window_busy(const umber_target *target);
+int __wrap_umber_vulkan_window_busy(const umber_target *target);
+bool __real_umber_cpu_draw(umber_cpu *cpu, const umber_frame *frame, uint8_t *rgba, int width, int height);
+bool __wrap_umber_cpu_draw(umber_cpu *cpu, const umber_frame *frame, uint8_t *rgba, int width, int height);
+bool __real_umber_cpu_set_image(umber_cpu *c, uint32_t slot, int w, int h, const uint8_t *rgba);
+bool __wrap_umber_cpu_set_image(umber_cpu *c, uint32_t slot, int w, int h, const uint8_t *rgba);
+void __real_umber_cpu_drop_image(umber_cpu *c, uint32_t slot);
+void __wrap_umber_cpu_drop_image(umber_cpu *c, uint32_t slot);
+int __real_umber_image(umber *g, uint32_t ref, int w, int h, const uint8_t *rgba);
+int __wrap_umber_image(umber *g, uint32_t ref, int w, int h, const uint8_t *rgba);
+void __real_umber_image_drop(umber *g, uint32_t ref);
+void __wrap_umber_image_drop(umber *g, uint32_t ref);
+
+int __wrap_umber_draw(umber *g, umber_target *target, const umber_frame *frame, umber_record *record) {
+    if (atomic_load_explicit(&g_inject_draw_flags, memory_order_acquire)) {
+        if (record != NULL) {
+            record->flags = atomic_load_explicit(&g_injected_flags, memory_order_acquire);
+        }
+        return 1;
+    }
+    return __real_umber_draw(g, target, frame, record);
+}
+
+int __wrap_umber_target_resize(umber_target *target, int width, int height) {
+    if (atomic_load_explicit(&g_fail_target_resize, memory_order_acquire)) {
+        return 0;
+    }
+    return __real_umber_target_resize(target, width, height);
+}
+
+int __wrap_umber_vulkan_window_presented(const umber_target *target) {
+    if (atomic_load_explicit(&g_override_wsi_busy, memory_order_acquire)) {
+        return atomic_load_explicit(&g_fake_wsi_presented, memory_order_acquire);
+    }
+    return __real_umber_vulkan_window_presented(target);
+}
+
+int __wrap_umber_vulkan_window_busy(const umber_target *target) {
+    if (atomic_load_explicit(&g_override_wsi_busy, memory_order_acquire)) {
+        return atomic_load_explicit(&g_fake_wsi_busy, memory_order_acquire);
+    }
+    return __real_umber_vulkan_window_busy(target);
+}
+
+bool __wrap_umber_cpu_draw(umber_cpu *cpu, const umber_frame *frame, uint8_t *rgba, int width, int height) {
+    record_trace(P1_OP_DRAW, frame != NULL ? frame->clear : 0U);
+    p1_draw_gate *gate = g_draw_gate;
+    if (gate != NULL) {
+        pthread_mutex_lock(&gate->mu);
+        if (gate->active) {
+            gate->entered = true;
+            pthread_cond_broadcast(&gate->cv);
+            struct timespec dl = {0};
+            clock_gettime(CLOCK_MONOTONIC, &dl);
+            ush_host_add_ns_to_timespec(&dl, UINT64_C(5000000000));
+            while (!gate->release) {
+                if (pthread_cond_timedwait(&gate->cv, &gate->mu, &dl) != 0) {
+                    break;
+                }
+            }
+        }
+        pthread_mutex_unlock(&gate->mu);
+    }
+    return __real_umber_cpu_draw(cpu, frame, rgba, width, height);
+}
+
+bool __wrap_umber_cpu_set_image(umber_cpu *c, uint32_t slot, int w, int h, const uint8_t *rgba) {
+    record_trace(P1_OP_SET_IMG, slot);
+    if (atomic_load_explicit(&g_fail_cpu_set_image, memory_order_acquire)) {
+        return false;
+    }
+    return __real_umber_cpu_set_image(c, slot, w, h, rgba);
+}
+
+void __wrap_umber_cpu_drop_image(umber_cpu *c, uint32_t slot) {
+    record_trace(P1_OP_DROP_IMG, slot);
+    __real_umber_cpu_drop_image(c, slot);
+}
+
+int __wrap_umber_image(umber *g, uint32_t ref, int w, int h, const uint8_t *rgba) {
+    if (atomic_load_explicit(&g_fail_vk_set_image, memory_order_acquire)) {
+        return 0;
+    }
+    return __real_umber_image(g, ref, w, h, rgba);
+}
+
+void __wrap_umber_image_drop(umber *g, uint32_t ref) {
+    __real_umber_image_drop(g, ref);
+}
+
+SDL_WindowFlags SDL_GetWindowFlags(SDL_Window *window) {
+    typedef SDL_WindowFlags (*real_fn)(SDL_Window *);
+    real_fn real_get = NULL;
+    void *sym = dlsym(RTLD_NEXT, "SDL_GetWindowFlags");
+    memcpy(&real_get, &sym, sizeof real_get);
+    if (atomic_load_explicit(&g_override_flags, memory_order_acquire)) {
+        return (SDL_WindowFlags)atomic_load_explicit(&g_fake_flags, memory_order_acquire);
+    }
+    return real_get != NULL ? real_get(window) : 0U;
+}
+
+bool SDL_GetWindowSize(SDL_Window *window, int *w, int *h) {
+    typedef bool (*real_fn)(SDL_Window *, int *, int *);
+    real_fn real_get = NULL;
+    void *sym = dlsym(RTLD_NEXT, "SDL_GetWindowSize");
+    memcpy(&real_get, &sym, sizeof real_get);
+    if (atomic_load_explicit(&g_override_metrics, memory_order_acquire)) {
+        if (!atomic_load_explicit(&g_fake_size_ok, memory_order_acquire)) {
+            return false;
+        }
+        if (w != NULL) {
+            *w = atomic_load_explicit(&g_fake_lw, memory_order_acquire);
+        }
+        if (h != NULL) {
+            *h = atomic_load_explicit(&g_fake_lh, memory_order_acquire);
+        }
+        return true;
+    }
+    return real_get != NULL && real_get(window, w, h);
+}
+
+bool SDL_GetWindowSizeInPixels(SDL_Window *window, int *w, int *h) {
+    typedef bool (*real_fn)(SDL_Window *, int *, int *);
+    real_fn real_get = NULL;
+    void *sym = dlsym(RTLD_NEXT, "SDL_GetWindowSizeInPixels");
+    memcpy(&real_get, &sym, sizeof real_get);
+    if (atomic_load_explicit(&g_override_metrics, memory_order_acquire)) {
+        if (!atomic_load_explicit(&g_fake_px_ok, memory_order_acquire)) {
+            return false;
+        }
+        if (w != NULL) {
+            *w = atomic_load_explicit(&g_fake_pw, memory_order_acquire);
+        }
+        if (h != NULL) {
+            *h = atomic_load_explicit(&g_fake_ph, memory_order_acquire);
+        }
+        return true;
+    }
+    return real_get != NULL && real_get(window, w, h);
+}
+
+float SDL_GetWindowPixelDensity(SDL_Window *window) {
+    typedef float (*real_fn)(SDL_Window *);
+    real_fn real_get = NULL;
+    void *sym = dlsym(RTLD_NEXT, "SDL_GetWindowPixelDensity");
+    memcpy(&real_get, &sym, sizeof real_get);
+    if (atomic_load_explicit(&g_override_metrics, memory_order_acquire)) {
+        return (float)atomic_load_explicit(&g_fake_density_milli, memory_order_acquire) / 1000.0f;
+    }
+    return real_get != NULL ? real_get(window) : 1.0f;
+}
+
+SDL_DisplayID SDL_GetDisplayForWindow(SDL_Window *window) {
+    typedef SDL_DisplayID (*real_fn)(SDL_Window *);
+    real_fn real_get = NULL;
+    void *sym = dlsym(RTLD_NEXT, "SDL_GetDisplayForWindow");
+    memcpy(&real_get, &sym, sizeof real_get);
+    if (atomic_load_explicit(&g_override_display, memory_order_acquire)) {
+        return atomic_load_explicit(&g_fake_display_id, memory_order_acquire);
+    }
+    return real_get != NULL ? real_get(window) : 0U;
+}
+
+const SDL_DisplayMode *SDL_GetCurrentDisplayMode(SDL_DisplayID displayID) {
+    typedef const SDL_DisplayMode *(*real_fn)(SDL_DisplayID);
+    real_fn real_get = NULL;
+    void *sym = dlsym(RTLD_NEXT, "SDL_GetCurrentDisplayMode");
+    memcpy(&real_get, &sym, sizeof real_get);
+    if (atomic_load_explicit(&g_override_display, memory_order_acquire)) {
+        return &g_fake_display_mode;
+    }
+    return real_get != NULL ? real_get(displayID) : NULL;
+}
+
+typedef struct delayed_push_args {
+    int delay_ms;
+    int count;
+    SDL_Event events[4];
+} delayed_push_args;
+
+static void *delayed_push_thread(void *arg) {
+    const delayed_push_args *a = arg;
+    struct timespec ts = {
+        .tv_sec = a->delay_ms / 1000,
+        .tv_nsec = (long)(a->delay_ms % 1000) * 1000000L,
+    };
+    nanosleep(&ts, NULL);
+    for (int i = 0; i < a->count; i++) {
+        SDL_Event ev = a->events[i];
+        (void)SDL_PushEvent(&ev);
+    }
+    return NULL;
+}
+
+static void drain_sdl_events(void) {
+    SDL_Event ev = {0};
+    while (SDL_PollEvent(&ev)) {
+    }
+}
+
+static void test_p1_events_wait_and_coalescing(void) {
+    assert(setenv("SDL_VIDEODRIVER", "dummy", 1) == 0);
+    assert(SDL_InitSubSystem(SDL_INIT_EVENTS));
+    drain_sdl_events();
+
+    SDL_Event ev = {0};
+    assert(!ush_event_wait_coalesced(NULL, 0));
+    assert(!ush_event_wait_coalesced(&ev, 0));
+
+    /* Timeout expires cleanly without spurious event. */
+    uint64_t t0 = ush_host_now_ns();
+    assert(!ush_event_wait_coalesced(&ev, 15));
+    uint64_t elapsed_ms = (ush_host_now_ns() - t0) / UINT64_C(1000000);
+    assert(elapsed_ms >= 8U);
+
+    /* Timed wait wakes promptly when another thread pushes an event. */
+    delayed_push_args timed_args = {.delay_ms = 15, .count = 1};
+    timed_args.events[0].type = SDL_EVENT_KEY_DOWN;
+    timed_args.events[0].key.key = SDLK_K;
+    pthread_t th;
+    assert(pthread_create(&th, NULL, delayed_push_thread, &timed_args) == 0);
+    t0 = ush_host_now_ns();
+    assert(ush_event_wait_coalesced(&ev, 500));
+    elapsed_ms = (ush_host_now_ns() - t0) / UINT64_C(1000000);
+    assert(ev.type == SDL_EVENT_KEY_DOWN && ev.key.key == SDLK_K);
+    assert(elapsed_ms < 400U);
+    assert(pthread_join(th, NULL) == 0);
+
+    /* Indefinite wait (<0) wakes on pushed burst and coalesces immediately. */
+    delayed_push_args inf_args = {.delay_ms = 15, .count = 2};
+    inf_args.events[0] = (SDL_Event){.motion = {.type = SDL_EVENT_MOUSE_MOTION,
+                                                .windowID = 1U,
+                                                .which = 1U,
+                                                .state = 1U,
+                                                .x = 10.0f,
+                                                .y = 20.0f,
+                                                .xrel = 2.0f,
+                                                .yrel = 3.0f}};
+    inf_args.events[1] = (SDL_Event){.motion = {.type = SDL_EVENT_MOUSE_MOTION,
+                                                .windowID = 1U,
+                                                .which = 1U,
+                                                .state = 1U,
+                                                .x = 15.0f,
+                                                .y = 25.0f,
+                                                .xrel = 5.0f,
+                                                .yrel = 5.0f}};
+    assert(pthread_create(&th, NULL, delayed_push_thread, &inf_args) == 0);
+    assert(ush_event_wait_coalesced(&ev, -1));
+    assert(ev.type == SDL_EVENT_MOUSE_MOTION);
+    assert(pthread_join(th, NULL) == 0);
+    drain_sdl_events();
+
+    /* Bounded motion coalescing caps at USH_EVENT_MAX_COALESCE and stops before BUTTON_UP. */
+    for (int i = 0; i < 100; i++) {
+        SDL_Event m = {0};
+        m.type = SDL_EVENT_MOUSE_MOTION;
+        m.motion.windowID = 2U;
+        m.motion.which = 1U;
+        m.motion.state = SDL_BUTTON_LMASK;
+        m.motion.x = (float)(i + 1);
+        m.motion.y = (float)(i + 101);
+        m.motion.xrel = 1.0f;
+        m.motion.yrel = 2.0f;
+        m.motion.timestamp = (Uint64)(1000 + i);
+        assert(SDL_PushEvent(&m));
+    }
+    SDL_Event up = {.button = {.type = SDL_EVENT_MOUSE_BUTTON_UP,
+                               .windowID = 2U,
+                               .which = 1U,
+                               .button = SDL_BUTTON_LEFT,
+                               .x = 100.0f,
+                               .y = 200.0f}};
+    assert(SDL_PushEvent(&up));
+
+    assert(ush_event_wait_coalesced(&ev, 0));
+    assert(ev.type == SDL_EVENT_MOUSE_MOTION);
+    assert(fabsf(ev.motion.x - (float)USH_EVENT_MAX_COALESCE) < 1e-4f);
+    assert(fabsf(ev.motion.xrel - (float)USH_EVENT_MAX_COALESCE) < 1e-4f);
+
+    assert(ush_event_wait_coalesced(&ev, 0));
+    assert(ev.type == SDL_EVENT_MOUSE_MOTION);
+    assert(fabsf(ev.motion.x - 100.0f) < 1e-4f);
+    assert(fabsf(ev.motion.xrel - (float)(100 - USH_EVENT_MAX_COALESCE)) < 1e-4f);
+
+    assert(ush_event_wait_coalesced(&ev, 0));
+    assert(ev.type == SDL_EVENT_MOUSE_BUTTON_UP && ev.button.button == SDL_BUTTON_LEFT);
+    assert(!ush_event_wait_coalesced(&ev, 0));
+
+    /* Wheel classification: integral + value120 scaled discrete vs fractional precise trackpad. */
+    SDL_MouseWheelEvent w_int = {.y = 1.0f, .integer_y = 1};
+    SDL_MouseWheelEvent w_v120 = {.y = 1.5f, .integer_y = 1};
+    SDL_MouseWheelEvent w_v120_neg = {.y = -1.25f, .integer_y = -1};
+    SDL_MouseWheelEvent w_tp_small = {.y = 0.25f, .integer_y = 0};
+    SDL_MouseWheelEvent w_tp_offgrid = {.y = 1.13f, .integer_y = 1};
+    SDL_MouseWheelEvent w_tp_large = {.y = 12.5f, .integer_y = 12};
+    assert(ush_event_classify_wheel(&w_int) == USH_WHEEL_DISCRETE);
+    assert(ush_event_classify_wheel(&w_v120) == USH_WHEEL_DISCRETE);
+    assert(ush_event_classify_wheel(&w_v120_neg) == USH_WHEEL_DISCRETE);
+    assert(ush_event_classify_wheel(&w_tp_small) == USH_WHEEL_PRECISE);
+    assert(ush_event_classify_wheel(&w_tp_offgrid) == USH_WHEEL_PRECISE);
+    assert(ush_event_classify_wheel(&w_tp_large) == USH_WHEEL_PRECISE);
+
+    SDL_Event wseq[5] = {
+        {.wheel = {.type = SDL_EVENT_MOUSE_WHEEL,
+                   .windowID = 3U,
+                   .which = 1U,
+                   .direction = SDL_MOUSEWHEEL_NORMAL,
+                   .y = 1.0f,
+                   .integer_y = 1}},
+        {.wheel = {.type = SDL_EVENT_MOUSE_WHEEL,
+                   .windowID = 3U,
+                   .which = 1U,
+                   .direction = SDL_MOUSEWHEEL_NORMAL,
+                   .y = 1.5f,
+                   .integer_y = 1}},
+        {.wheel = {.type = SDL_EVENT_MOUSE_WHEEL,
+                   .windowID = 3U,
+                   .which = 1U,
+                   .direction = SDL_MOUSEWHEEL_NORMAL,
+                   .y = 0.25f,
+                   .integer_y = 0}},
+        {.wheel = {.type = SDL_EVENT_MOUSE_WHEEL,
+                   .windowID = 3U,
+                   .which = 1U,
+                   .direction = SDL_MOUSEWHEEL_NORMAL,
+                   .y = 0.35f,
+                   .integer_y = 0}},
+        {.wheel = {.type = SDL_EVENT_MOUSE_WHEEL,
+                   .windowID = 3U,
+                   .which = 1U,
+                   .direction = SDL_MOUSEWHEEL_NORMAL,
+                   .y = -1.0f,
+                   .integer_y = -1}},
+    };
+    for (int i = 0; i < 5; i++) {
+        assert(SDL_PushEvent(&wseq[i]));
+    }
+    assert(ush_event_wait_coalesced(&ev, 0));
+    assert(ev.type == SDL_EVENT_MOUSE_WHEEL && fabsf(ev.wheel.y - 2.5f) < 1e-4f && ev.wheel.integer_y == 2);
+    assert(ush_event_wait_coalesced(&ev, 0));
+    assert(ev.type == SDL_EVENT_MOUSE_WHEEL && fabsf(ev.wheel.y - 0.6f) < 1e-4f && ev.wheel.integer_y == 0);
+    assert(ush_event_wait_coalesced(&ev, 0));
+    assert(ev.type == SDL_EVENT_MOUSE_WHEEL && fabsf(ev.wheel.y + 1.0f) < 1e-4f && ev.wheel.integer_y == -1);
+    assert(!ush_event_wait_coalesced(&ev, 0));
+
+    /* Separate logical WINDOW_RESIZED vs WINDOW_PIXEL_SIZE_CHANGED coalescing. */
+    SDL_Event rseq[5] = {
+        {.window = {.type = SDL_EVENT_WINDOW_RESIZED, .windowID = 4U, .data1 = 400, .data2 = 300}},
+        {.window = {.type = SDL_EVENT_WINDOW_RESIZED, .windowID = 4U, .data1 = 500, .data2 = 400}},
+        {.window = {.type = SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED, .windowID = 4U, .data1 = 750, .data2 = 600}},
+        {.window = {.type = SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED, .windowID = 4U, .data1 = 1000, .data2 = 800}},
+        {.window = {.type = SDL_EVENT_WINDOW_RESIZED, .windowID = 4U, .data1 = 600, .data2 = 500}},
+    };
+    for (int i = 0; i < 5; i++) {
+        assert(SDL_PushEvent(&rseq[i]));
+    }
+    assert(ush_event_wait_coalesced(&ev, 0));
+    assert(ev.type == SDL_EVENT_WINDOW_RESIZED && ev.window.data1 == 500 && ev.window.data2 == 400);
+    assert(ush_event_wait_coalesced(&ev, 0));
+    assert(ev.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED && ev.window.data1 == 1000 && ev.window.data2 == 800);
+    assert(ush_event_wait_coalesced(&ev, 0));
+    assert(ev.type == SDL_EVENT_WINDOW_RESIZED && ev.window.data1 == 600 && ev.window.data2 == 500);
+    assert(!ush_event_wait_coalesced(&ev, 0));
+
+    SDL_QuitSubSystem(SDL_INIT_EVENTS);
+    printf("OK: P1 #7a wait-capable dispatcher, bounded motion, wheel classification, separate resizes passed\n");
+}
+
+static void test_p1_focus_display_and_refresh_hz(void) {
+    assert(setenv("SDL_VIDEODRIVER", "dummy", 1) == 0);
+    ush_host_config cfg = ush_host_config_default();
+    cfg.width = 400;
+    cfg.height = 300;
+    cfg.backend = USH_BACKEND_CPU;
+    cfg.offscreen = false;
+    cfg.use_render_thread = false;
+
+    ush_host *h = NULL;
+    assert(ush_host_open(&cfg, &h) == USH_OK);
+    SDL_WindowID wid = SDL_GetWindowID(ush_host_window(h));
+    assert(wid != 0U);
+
+    /* Focus-loss and hide cancellation routing. */
+    SDL_Event flost = {.window = {.type = SDL_EVENT_WINDOW_FOCUS_LOST, .windowID = wid}};
+    SDL_Event fgain = {.window = {.type = SDL_EVENT_WINDOW_FOCUS_GAINED, .windowID = wid}};
+    SDL_Event other_flost = {.window = {.type = SDL_EVENT_WINDOW_FOCUS_LOST, .windowID = wid + 99U}};
+    assert(ush_event_cancels_interaction(&flost, wid));
+    assert(!ush_event_cancels_interaction(&other_flost, wid));
+    assert(!ush_event_cancels_interaction(&fgain, wid));
+
+    bool redraw = true;
+    assert(ush_host_observe_window_event(h, &flost, &redraw));
+    assert(!redraw);
+    assert(!ush_host_is_focused(h));
+    assert(ush_host_is_drawable(h));
+    assert(ush_host_take_cancel_interaction(h));
+    assert(!ush_host_take_cancel_interaction(h));
+
+    assert(ush_host_observe_window_event(h, &fgain, &redraw));
+    assert(redraw);
+    assert(ush_host_is_focused(h));
+    assert(!ush_host_take_cancel_interaction(h));
+
+    SDL_Event min_ev = {.window = {.type = SDL_EVENT_WINDOW_MINIMIZED, .windowID = wid}};
+    assert(ush_host_observe_window_event(h, &min_ev, &redraw));
+    assert(!redraw);
+    assert(ush_host_take_cancel_interaction(h));
+
+    /* Sub-60 Hz native refresh rate preservation and invalid-rate rejection. */
+    atomic_store_explicit(&g_fake_display_id, 1U, memory_order_release);
+    atomic_store_explicit(&g_override_display, true, memory_order_release);
+
+    const float valid_rates[] = {30.0f, 48.0f, 50.0f, 59.95f, 144.0f};
+    for (size_t i = 0U; i < sizeof valid_rates / sizeof valid_rates[0]; i++) {
+        g_fake_display_mode.refresh_rate = valid_rates[i];
+        assert(fabs(ush_host_refresh_hz(h) - (double)valid_rates[i]) < 1e-3);
+    }
+    const float bad_rates[] = {0.0f, -60.0f, NAN, INFINITY};
+    for (size_t i = 0U; i < sizeof bad_rates / sizeof bad_rates[0]; i++) {
+        g_fake_display_mode.refresh_rate = bad_rates[i];
+        assert(fabs(ush_host_refresh_hz(h) - 60.0) < 1e-6);
+    }
+
+    /* WINDOW_DISPLAY_CHANGED refreshes display metrics, scale, and refresh rate. */
+    g_fake_display_mode.refresh_rate = 48.0f;
+    atomic_store_explicit(&g_fake_size_ok, true, memory_order_release);
+    atomic_store_explicit(&g_fake_px_ok, true, memory_order_release);
+    atomic_store_explicit(&g_fake_lw, 800, memory_order_release);
+    atomic_store_explicit(&g_fake_lh, 600, memory_order_release);
+    atomic_store_explicit(&g_fake_pw, 1200, memory_order_release);
+    atomic_store_explicit(&g_fake_ph, 900, memory_order_release);
+    atomic_store_explicit(&g_fake_density_milli, 1500, memory_order_release);
+    atomic_store_explicit(&g_override_metrics, true, memory_order_release);
+
+    uint64_t gen_before = ush_host_geometry_gen(h);
+    SDL_Event disp_ev = {.window = {.type = SDL_EVENT_WINDOW_DISPLAY_CHANGED, .windowID = wid}};
+    assert(ush_host_observe_window_event(h, &disp_ev, &redraw));
+    assert(redraw);
+    assert(ush_host_geometry_gen(h) > gen_before);
+    ush_geometry_snapshot g = ush_host_geometry(h);
+    assert(g.pixel_w == 1200 && g.pixel_h == 900 && fabsf(g.text_scale - 1.5f) < 1e-4f);
+    assert(fabs(ush_host_refresh_hz(h) - 48.0) < 1e-3);
+
+    atomic_store_explicit(&g_override_metrics, false, memory_order_release);
+    atomic_store_explicit(&g_override_display, false, memory_order_release);
+    ush_host_close(h);
+    printf("OK: P1 #7b focus-loss cancellation, display change, and sub-60 Hz refresh rates passed\n");
+}
+
+typedef struct p1_wake_probe {
+    _Atomic uint32_t typed_mask;
+    _Atomic uint64_t typed_calls;
+    _Atomic uint64_t legacy_calls;
+} p1_wake_probe;
+
+static void on_p1_typed_wake(void *ud, uint32_t wake_flags, uint64_t geometry_gen) {
+    (void)geometry_gen;
+    p1_wake_probe *p = ud;
+    atomic_fetch_or_explicit(&p->typed_mask, wake_flags, memory_order_acq_rel);
+    atomic_fetch_add_explicit(&p->typed_calls, UINT64_C(1), memory_order_acq_rel);
+}
+
+static void on_p1_legacy_wake(void *ud, uint64_t geometry_gen) {
+    (void)geometry_gen;
+    p1_wake_probe *p = ud;
+    atomic_fetch_add_explicit(&p->legacy_calls, UINT64_C(1), memory_order_acq_rel);
+}
+
+static void fake_draw_fail_exec(void *ud, ush_host *h, const umber_frame *frame, uint64_t expected_geometry_gen,
+                                ush_draw_outcome *out) {
+    (void)ud;
+    (void)h;
+    (void)frame;
+    (void)expected_geometry_gen;
+    out->ok = false;
+    out->fatal_error = true;
+    snprintf(out->error, sizeof out->error, "synthetic p1 draw failure");
+}
+
+static void test_p1_distinct_wake_flags(void) {
+    assert(setenv("SDL_VIDEODRIVER", "dummy", 1) == 0);
+    ush_host_config cfg = ush_host_config_default();
+    cfg.width = 64;
+    cfg.height = 64;
+    cfg.backend = USH_BACKEND_CPU;
+    cfg.offscreen = false;
+    cfg.use_render_thread = true;
+
+    ush_host *h = NULL;
+    assert(ush_host_open(&cfg, &h) == USH_OK);
+
+    p1_wake_probe probe = {0};
+    ush_host_set_wake_callback(h, on_p1_legacy_wake, &probe);
+    ush_host_set_typed_wake_callback(h, on_p1_typed_wake, &probe);
+
+    /* 1. USH_WAKE_PRESENT from staged UI present on threaded windowed CPU host. */
+    umber_frame frame = {.clear = ush_rgba_pack(10U, 20U, 30U, 255U)};
+    ush_geometry_snapshot g = {0};
+    assert(ush_host_begin_frame(h, &g));
+    assert(ush_host_submit_frame_for_geometry(h, &frame, &g) == USH_OK);
+    assert(ush_host_wait_idle(h) == USH_OK);
+    uint32_t wf = ush_host_take_wake_flags(h);
+    assert((wf & (uint32_t)USH_WAKE_PRESENT) != 0U);
+    assert((wf & (uint32_t)(USH_WAKE_REDRAW | USH_WAKE_FAILURE | USH_WAKE_RETIREMENT)) == 0U);
+    assert(ush_host_take_wake_flags(h) == (uint32_t)USH_WAKE_NONE);
+    assert(atomic_load_explicit(&probe.legacy_calls, memory_order_acquire) >= 1U);
+
+    /* 2. USH_WAKE_RETIREMENT only: typed callback fires, legacy wake_fn does not spuriously fire. */
+    uint64_t legacy_before = atomic_load_explicit(&probe.legacy_calls, memory_order_acquire);
+    uint8_t px[16] = {255U};
+    assert(ush_host_set_image(h, 1U, 2, 2, px) == USH_OK);
+    assert(ush_host_wait_idle(h) == USH_OK);
+    wf = ush_host_take_wake_flags(h);
+    assert(wf == (uint32_t)USH_WAKE_RETIREMENT);
+    assert(atomic_load_explicit(&probe.legacy_calls, memory_order_acquire) == legacy_before);
+
+    /* 3. Coalescing USH_WAKE_RETIREMENT + USH_WAKE_REDRAW across stale drop without draining. */
+    ush_host_drop_image(h, 1U);
+    assert(ush_host_wait_idle(h) == USH_OK);
+    ush_geometry_snapshot stale_g = g;
+    assert(ush_host_note_geometry_change(h, 80, 80, 80, 80));
+    assert(ush_host_submit_frame_for_geometry(h, &frame, &stale_g) == USH_OK);
+    wf = ush_host_peek_wake_flags(h);
+    assert((wf & (uint32_t)(USH_WAKE_RETIREMENT | USH_WAKE_REDRAW)) ==
+           (uint32_t)(USH_WAKE_RETIREMENT | USH_WAKE_REDRAW));
+    assert(ush_host_take_wake_flags(h) == wf);
+    assert(ush_host_take_wake_flags(h) == (uint32_t)USH_WAKE_NONE);
+
+    /* 4. USH_WAKE_FAILURE on terminal worker error. */
+    ush_host_set_draw_exec_hook(h, fake_draw_fail_exec, NULL);
+    assert(ush_host_begin_frame(h, &g));
+    assert(ush_host_submit_frame_for_geometry(h, &frame, &g) == USH_OK);
+    assert(ush_host_wait_idle(h) == USH_OK);
+    wf = ush_host_take_wake_flags(h);
+    assert((wf & (uint32_t)USH_WAKE_FAILURE) != 0U);
+    assert(ush_host_has_worker_failure(h));
+
+    ush_host_set_typed_wake_callback(h, NULL, NULL);
+    ush_host_set_wake_callback(h, NULL, NULL);
+    ush_host_close(h);
+    printf("OK: P1 #7c distinct coalesced wake flags passed\n");
+}
+
+static void init_gate(p1_draw_gate *gate) {
+    memset(gate, 0, sizeof *gate);
+    assert(pthread_mutex_init(&gate->mu, NULL) == 0);
+    pthread_condattr_t cattr;
+    assert(pthread_condattr_init(&cattr) == 0);
+    (void)pthread_condattr_setclock(&cattr, CLOCK_MONOTONIC);
+    assert(pthread_cond_init(&gate->cv, &cattr) == 0);
+    pthread_condattr_destroy(&cattr);
+    gate->active = true;
+}
+
+static void wait_gate_entered(p1_draw_gate *gate) {
+    pthread_mutex_lock(&gate->mu);
+    struct timespec dl = {0};
+    clock_gettime(CLOCK_MONOTONIC, &dl);
+    ush_host_add_ns_to_timespec(&dl, UINT64_C(5000000000));
+    while (!gate->entered) {
+        assert(pthread_cond_timedwait(&gate->cv, &gate->mu, &dl) == 0);
+    }
+    pthread_mutex_unlock(&gate->mu);
+}
+
+static void release_gate(p1_draw_gate *gate) {
+    pthread_mutex_lock(&gate->mu);
+    gate->release = true;
+    gate->active = false;
+    pthread_cond_broadcast(&gate->cv);
+    pthread_mutex_unlock(&gate->mu);
+}
+
+static void destroy_gate(p1_draw_gate *gate) {
+    pthread_cond_destroy(&gate->cv);
+    pthread_mutex_destroy(&gate->mu);
+}
+
+static void test_p1_image_backpressure_and_errors(void) {
+    uint8_t img128[128] = {0};
+    memset(img128, 0xAB, sizeof img128);
+
+    /* 1. Count cap backpressure (max_pending_uploads = 2). */
+    ush_host_config cfg = ush_host_config_default();
+    cfg.width = 64;
+    cfg.height = 64;
+    cfg.backend = USH_BACKEND_CPU;
+    cfg.offscreen = true;
+    cfg.use_render_thread = true;
+    cfg.max_pending_uploads = 2U;
+    cfg.max_pending_upload_bytes = 1024U * 1024U;
+
+    ush_host *h = NULL;
+    assert(ush_host_open(&cfg, &h) == USH_OK);
+
+    p1_draw_gate gate;
+    init_gate(&gate);
+    g_draw_gate = &gate;
+    umber_frame f = {.clear = ush_rgba_pack(1U, 2U, 3U, 255U)};
+    assert(ush_host_submit_frame(h, &f) == USH_OK);
+    wait_gate_entered(&gate);
+
+    assert(ush_host_set_image(h, 1U, 4, 8, img128) == USH_OK);
+    assert(ush_host_set_image(h, 2U, 4, 8, img128) == USH_OK);
+    assert(ush_host_set_image(h, 3U, 4, 8, img128) == USH_ERR_BUSY);
+
+    release_gate(&gate);
+    assert(ush_host_wait_idle(h) == USH_OK);
+    g_draw_gate = NULL;
+    destroy_gate(&gate);
+    assert(ush_host_image_retire_seq(h) == 2U);
+    assert(ush_host_set_image(h, 3U, 4, 8, img128) == USH_OK);
+    assert(ush_host_wait_idle(h) == USH_OK);
+    assert(ush_host_image_retire_seq(h) == 3U);
+    ush_host_close(h);
+
+    /* 2. Byte cap backpressure (max_pending_upload_bytes = 256 -> two 128B images, third BUSY). */
+    cfg.max_pending_uploads = 16U;
+    cfg.max_pending_upload_bytes = 256U;
+    assert(ush_host_open(&cfg, &h) == USH_OK);
+
+    init_gate(&gate);
+    g_draw_gate = &gate;
+    assert(ush_host_submit_frame(h, &f) == USH_OK);
+    wait_gate_entered(&gate);
+
+    assert(ush_host_set_image(h, 1U, 4, 8, img128) == USH_OK);
+    assert(ush_host_set_image(h, 2U, 4, 8, img128) == USH_OK);
+    assert(ush_host_set_image(h, 3U, 4, 8, img128) == USH_ERR_BUSY);
+
+    release_gate(&gate);
+    assert(ush_host_wait_idle(h) == USH_OK);
+    g_draw_gate = NULL;
+    destroy_gate(&gate);
+    assert(ush_host_image_retire_seq(h) == 2U);
+
+    /* 3. Upload error reporting on threaded host. */
+    (void)ush_host_take_wake_flags(h);
+    atomic_store_explicit(&g_fail_cpu_set_image, true, memory_order_release);
+    assert(ush_host_set_image(h, 7U, 4, 8, img128) == USH_OK);
+    assert(ush_host_wait_idle(h) == USH_OK);
+    atomic_store_explicit(&g_fail_cpu_set_image, false, memory_order_release);
+
+    assert(ush_host_has_image_error(h));
+    uint32_t err_slot = 0U;
+    char err_msg[128] = "";
+    assert(ush_host_take_image_error(h, &err_slot, err_msg, sizeof err_msg));
+    assert(err_slot == 7U && err_msg[0] != '\0');
+    assert(!ush_host_has_image_error(h));
+    assert(!ush_host_take_image_error(h, &err_slot, err_msg, sizeof err_msg));
+
+    ush_host_stats st = {0};
+    ush_host_stats_get(h, &st);
+    assert(st.image_upload_errors == 1U && st.retired_image_ops == 3U);
+    uint32_t wf = ush_host_take_wake_flags(h);
+    assert((wf & (uint32_t)(USH_WAKE_FAILURE | USH_WAKE_RETIREMENT)) ==
+           (uint32_t)(USH_WAKE_FAILURE | USH_WAKE_RETIREMENT));
+    ush_host_close(h);
+
+    /* 4. Upload error reporting on synchronous host. */
+    cfg.use_render_thread = false;
+    assert(ush_host_open(&cfg, &h) == USH_OK);
+    atomic_store_explicit(&g_fail_cpu_set_image, true, memory_order_release);
+    assert(ush_host_set_image(h, 9U, 4, 8, img128) == USH_ERR_UNAVAILABLE);
+    atomic_store_explicit(&g_fail_cpu_set_image, false, memory_order_release);
+    assert(ush_host_has_image_error(h));
+    assert(ush_host_take_image_error(h, &err_slot, err_msg, sizeof err_msg));
+    assert(err_slot == 9U && err_msg[0] != '\0');
+    ush_host_stats_get(h, &st);
+    assert(st.image_upload_errors == 1U && st.retired_image_ops == 1U);
+    assert(ush_host_image_retire_seq(h) == 1U);
+    ush_host_close(h);
+
+    printf("OK: P1 #8a bounded upload admission and upload error surfacing passed\n");
+}
+
+static void test_p1_oom_safe_drops_purge_and_order(void) {
+    uint8_t img16[16] = {0xFFU};
+    ush_host_config cfg = ush_host_config_default();
+    cfg.width = 32;
+    cfg.height = 32;
+    cfg.backend = USH_BACKEND_CPU;
+    cfg.offscreen = true;
+    cfg.use_render_thread = true;
+
+    ush_host *h = NULL;
+    assert(ush_host_open(&cfg, &h) == USH_OK);
+
+    p1_trace_log log = {0};
+    assert(pthread_mutex_init(&log.mu, NULL) == 0);
+    g_trace_log = &log;
+
+    p1_draw_gate gate;
+    init_gate(&gate);
+    g_draw_gate = &gate;
+
+    /* Upload slot 1, then submit F1 (worker pauses in F1). */
+    assert(ush_host_set_image(h, 1U, 2, 2, img16) == USH_OK);
+    umber_frame f1 = {.clear = 0x11111111U};
+    assert(ush_host_submit_frame(h, &f1) == USH_OK);
+    wait_gate_entered(&gate);
+
+    /* Drop slot 1 under caller-thread OOM injection: zero allocations, ordered after F1. */
+#ifdef USH_TEST_WRAP_ALLOC
+    tls_alloc_calls = 0U;
+    tls_fail_alloc = true;
+#endif
+    ush_host_drop_image(h, 1U);
+#ifdef USH_TEST_WRAP_ALLOC
+    tls_fail_alloc = false;
+    assert(tls_alloc_calls == 0U);
+#endif
+
+    /* Queue slot 2 + F2 after drop(1), then purge all under caller-thread OOM injection. */
+    assert(ush_host_set_image(h, 2U, 2, 2, img16) == USH_OK);
+    umber_frame f2 = {.clear = 0x22222222U};
+    assert(ush_host_submit_frame(h, &f2) == USH_OK);
+
+#ifdef USH_TEST_WRAP_ALLOC
+    tls_alloc_calls = 0U;
+    tls_fail_alloc = true;
+#endif
+    ush_host_purge_images(h);
+#ifdef USH_TEST_WRAP_ALLOC
+    tls_fail_alloc = false;
+    assert(tls_alloc_calls == 0U);
+#endif
+
+    release_gate(&gate);
+    assert(ush_host_wait_idle(h) == USH_OK);
+    g_draw_gate = NULL;
+    g_trace_log = NULL;
+    destroy_gate(&gate);
+
+    /* Exact worker order: set(1) -> draw(F1) -> drop(1) -> set(2) -> draw(F2) -> drop(2). */
+    assert(log.count == 6U);
+    assert(log.ops[0] == P1_OP_SET_IMG && log.args[0] == 1U);
+    assert(log.ops[1] == P1_OP_DRAW && log.args[1] == 0x11111111U);
+    assert(log.ops[2] == P1_OP_DROP_IMG && log.args[2] == 1U);
+    assert(log.ops[3] == P1_OP_SET_IMG && log.args[3] == 2U);
+    assert(log.ops[4] == P1_OP_DRAW && log.args[4] == 0x22222222U);
+    assert(log.ops[5] == P1_OP_DROP_IMG && log.args[5] == 2U);
+    assert(ush_host_image_retire_seq(h) == 4U);
+    ush_host_stats st = {0};
+    ush_host_stats_get(h, &st);
+    assert(st.retired_image_ops == 4U);
+
+    /* Stress ring overflow (> USH_RT_RETIRE_RING_CAP drops) without losing retirement. */
+    init_gate(&gate);
+    g_draw_gate = &gate;
+    assert(ush_host_submit_frame(h, &f1) == USH_OK);
+    wait_gate_entered(&gate);
+
+    uint64_t seq_before = ush_host_image_retire_seq(h);
+#ifdef USH_TEST_WRAP_ALLOC
+    tls_alloc_calls = 0U;
+    tls_fail_alloc = true;
+#endif
+    for (uint32_t s = 1U; s <= (uint32_t)USH_RT_RETIRE_RING_CAP + 20U; s++) {
+        ush_host_drop_image(h, s);
+    }
+    ush_host_purge_images(h);
+#ifdef USH_TEST_WRAP_ALLOC
+    tls_fail_alloc = false;
+    assert(tls_alloc_calls == 0U);
+#endif
+    release_gate(&gate);
+    assert(ush_host_wait_idle(h) == USH_OK);
+    g_draw_gate = NULL;
+    destroy_gate(&gate);
+    assert(ush_host_image_retire_seq(h) > seq_before + (uint64_t)USH_RT_RETIRE_RING_CAP);
+
+    pthread_mutex_destroy(&log.mu);
+    ush_host_close(h);
+    printf("OK: P1 #8b OOM-proof non-allocating drop/purge boundaries and retirement order passed\n");
+}
+
+static void test_p1_studio_redraw_metrics_and_busy(const ush_font_set *fonts) {
+    assert(setenv("SDL_VIDEODRIVER", "dummy", 1) == 0);
+
+    /* 1. Same-size expose/show/restore/focus-gain/display-changed redraw flags + live begin_frame. */
+    ush_studio_window_config scfg = ush_studio_window_config_default();
+    scfg.width = 240;
+    scfg.height = 180;
+    scfg.offscreen = false;
+    scfg.faces = fonts->faces;
+    scfg.face_count = fonts->count;
+
+    ush_studio_window *sw = NULL;
+    assert(ush_studio_window_open(&scfg, &sw) == USH_OK);
+    SDL_WindowID wid = ush_studio_window_id(sw);
+    assert(wid != 0U);
+
+    const Uint32 redraw_events[] = {
+        SDL_EVENT_WINDOW_EXPOSED,      SDL_EVENT_WINDOW_SHOWN,           SDL_EVENT_WINDOW_RESTORED,
+        SDL_EVENT_WINDOW_FOCUS_GAINED, SDL_EVENT_WINDOW_DISPLAY_CHANGED,
+    };
+    for (size_t i = 0U; i < sizeof redraw_events / sizeof redraw_events[0]; i++) {
+        SDL_Event ev = {.window = {.type = redraw_events[i], .windowID = wid}};
+        bool close_req = true;
+        bool needs_redraw = false;
+        assert(ush_studio_window_handle_event(sw, &ev, &close_req, &needs_redraw));
+        assert(!close_req && needs_redraw);
+    }
+
+    SDL_Event flost = {.window = {.type = SDL_EVENT_WINDOW_FOCUS_LOST, .windowID = wid}};
+    bool close_req = true;
+    bool needs_redraw = true;
+    assert(ush_studio_window_handle_event(sw, &flost, &close_req, &needs_redraw));
+    assert(!close_req && !needs_redraw);
+
+    /* Transactional complete-only metrics & live visibility reconciliation at Studio begin_frame. */
+    atomic_store_explicit(&g_fake_size_ok, true, memory_order_release);
+    atomic_store_explicit(&g_fake_px_ok, true, memory_order_release);
+    atomic_store_explicit(&g_fake_lw, 300, memory_order_release);
+    atomic_store_explicit(&g_fake_lh, 200, memory_order_release);
+    atomic_store_explicit(&g_fake_pw, 600, memory_order_release);
+    atomic_store_explicit(&g_fake_ph, 400, memory_order_release);
+    atomic_store_explicit(&g_fake_density_milli, 2000, memory_order_release);
+    atomic_store_explicit(&g_override_metrics, true, memory_order_release);
+
+    ush_window_metrics m = {0};
+    assert(ush_studio_window_begin_frame(sw, &m));
+    assert(m.logical_w == 300 && m.logical_h == 200 && m.pixel_w == 600 && m.pixel_h == 400);
+
+    /* Partial/zero SDL read must not clobber last valid metrics. */
+    atomic_store_explicit(&g_fake_pw, 0, memory_order_release);
+    atomic_store_explicit(&g_fake_ph, 0, memory_order_release);
+    assert(ush_studio_window_begin_frame(sw, &m));
+    assert(m.logical_w == 300 && m.logical_h == 200 && m.pixel_w == 600 && m.pixel_h == 400);
+
+    /* Live visibility clears stale hidden latch without requiring a SHOWN event. */
+    atomic_store_explicit(&g_fake_flags, SDL_WINDOW_HIDDEN, memory_order_release);
+    atomic_store_explicit(&g_override_flags, true, memory_order_release);
+    assert(!ush_studio_window_begin_frame(sw, &m));
+    assert(!ush_studio_window_is_drawable(sw));
+
+    atomic_store_explicit(&g_fake_flags, 0U, memory_order_release);
+    assert(ush_studio_window_begin_frame(sw, &m));
+    assert(ush_studio_window_is_drawable(sw));
+
+    atomic_store_explicit(&g_override_flags, false, memory_order_release);
+    atomic_store_explicit(&g_override_metrics, false, memory_order_release);
+    ush_studio_window_close(sw);
+
+    /* 2. Vulkan Studio deferred resize retry + busy-acquire USH_ERR_BUSY surfacing. */
+    ush_host_config hcfg = ush_host_config_default();
+    hcfg.width = 160;
+    hcfg.height = 120;
+    hcfg.backend = USH_BACKEND_VULKAN;
+    hcfg.offscreen = true;
+    hcfg.faces = fonts->faces;
+    hcfg.face_count = fonts->count;
+
+    ush_host *vh = NULL;
+    if (ush_host_open(&hcfg, &vh) == USH_OK) {
+        ush_studio_window_config vk_scfg = ush_studio_window_config_default();
+        vk_scfg.width = 160;
+        vk_scfg.height = 120;
+        vk_scfg.host = vh;
+        vk_scfg.offscreen = true;
+        vk_scfg.faces = fonts->faces;
+        vk_scfg.face_count = fonts->count;
+
+        ush_studio_window *vsw = NULL;
+        assert(ush_studio_window_open(&vk_scfg, &vsw) == USH_OK);
+        assert(ush_studio_window_is_vulkan(vsw));
+
+        umber_frame frame = {.clear = ush_rgba_pack(40U, 60U, 80U, 255U)};
+
+        /* Deferred resize failure blocks stale-extent draw and retries cleanly on recovery. */
+        atomic_store_explicit(&g_fail_target_resize, true, memory_order_release);
+        SDL_Event rev = {.window = {.type = SDL_EVENT_WINDOW_RESIZED, .data1 = 200, .data2 = 150}};
+        assert(ush_studio_window_handle_event(vsw, &rev, NULL, &needs_redraw) && needs_redraw);
+        assert(ush_studio_window_present(vsw, &frame) == USH_ERR_UNAVAILABLE);
+        assert(ush_studio_window_presented_frames(vsw) == 0U);
+        atomic_store_explicit(&g_fail_target_resize, false, memory_order_release);
+        assert(ush_studio_window_present(vsw, &frame) == USH_OK);
+        assert(ush_studio_window_presented_frames(vsw) == 1U);
+
+        /* UMBER_RECORD_BUSY surfaces USH_ERR_BUSY + observable retry_needed state. */
+        atomic_store_explicit(&g_injected_flags, UMBER_RECORD_BUSY, memory_order_release);
+        atomic_store_explicit(&g_inject_draw_flags, true, memory_order_release);
+        assert(ush_studio_window_present(vsw, &frame) == USH_ERR_BUSY);
+        assert(ush_studio_window_presented_frames(vsw) == 1U);
+        assert(ush_studio_window_needs_retry(vsw));
+        assert(ush_studio_window_take_retry_needed(vsw));
+        assert(!ush_studio_window_needs_retry(vsw));
+
+        /* WSI-direct umber_vulkan_window_busy() also surfaces USH_ERR_BUSY + retry_needed. */
+        ush_studio_window_set_wsi_direct_for_test(vsw, true);
+        atomic_store_explicit(&g_injected_flags, 0U, memory_order_release);
+        atomic_store_explicit(&g_fake_wsi_presented, 0, memory_order_release);
+        atomic_store_explicit(&g_fake_wsi_busy, 1, memory_order_release);
+        atomic_store_explicit(&g_override_wsi_busy, true, memory_order_release);
+        assert(ush_studio_window_present(vsw, &frame) == USH_ERR_BUSY);
+        assert(ush_studio_window_presented_frames(vsw) == 1U);
+        assert(ush_studio_window_needs_retry(vsw));
+
+        /* Next successful present clears retry_needed and increments presented_frames. */
+        atomic_store_explicit(&g_fake_wsi_presented, 1, memory_order_release);
+        atomic_store_explicit(&g_fake_wsi_busy, 0, memory_order_release);
+        assert(ush_studio_window_present(vsw, &frame) == USH_OK);
+        assert(ush_studio_window_presented_frames(vsw) == 2U);
+        assert(!ush_studio_window_needs_retry(vsw));
+
+        atomic_store_explicit(&g_override_wsi_busy, false, memory_order_release);
+        atomic_store_explicit(&g_inject_draw_flags, false, memory_order_release);
+        ush_studio_window_set_wsi_direct_for_test(vsw, false);
+
+        ush_studio_window_close(vsw);
+        ush_host_close(vh);
+    }
+
+    printf("OK: P1 #9 Studio pop-out redraws, transactional begin_frame, deferred resize, and busy retry passed\n");
+}
+
+int main(void) {
+    const char *pin_icd = getenv("USH_PIN_VK_ICD");
+    if (pin_icd != NULL && pin_icd[0] != '\0') {
+        void *icd = dlopen(pin_icd, RTLD_NOW | RTLD_LOCAL | RTLD_NODELETE);
+        if (icd != NULL) {
+            (void)dlclose(icd);
+        }
+    }
+
+    ush_font_set fonts = {0};
+    assert(ush_fonts_discover(NULL, &fonts) == USH_OK);
+    assert(fonts.count > 0U);
+
+    test_p1_events_wait_and_coalescing();
+    test_p1_focus_display_and_refresh_hz();
+    test_p1_distinct_wake_flags();
+    test_p1_image_backpressure_and_errors();
+    test_p1_oom_safe_drops_purge_and_order();
+    test_p1_studio_redraw_metrics_and_busy(&fonts);
+
+    ush_font_set_deinit(&fonts);
+    SDL_Quit();
+    printf("OK: test_host_p1 passed\n");
+    return 0;
+}

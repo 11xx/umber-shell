@@ -14,6 +14,7 @@ int main() {
     assert(std::strcmp(ush_status_name(USH_OK), "ok") == 0);
     assert(std::strcmp(ush_status_name(USH_ERR_DENIED), "denied") == 0);
     assert(std::strcmp(ush_status_name(USH_ERR_TIMEOUT), "timeout") == 0);
+    assert(std::strcmp(ush_status_name(USH_ERR_BUSY), "busy") == 0);
 
     ush_text_input *ti = nullptr;
     assert(ush_text_input_open(&ti) == USH_OK);
@@ -76,6 +77,25 @@ int main() {
     assert(geom.geometry_gen == 2U && geom.text_scale == 1.25f);
     assert(geom.viewport_w > 800.7f && geom.viewport_w < 800.9f && geom.viewport_h == 600.0f);
     ush_host_set_wake_callback(host, nullptr, nullptr);
+    ush_host_set_typed_wake_callback(host, nullptr, nullptr);
+    assert(ush_host_take_wake_flags(host) == USH_WAKE_NONE);
+    assert(ush_host_peek_wake_flags(host) == USH_WAKE_NONE);
+    assert(ush_host_is_focused(host));
+    assert(!ush_host_take_cancel_interaction(host));
+    assert(!ush_host_has_image_error(host));
+    assert(!ush_host_take_image_error(host, nullptr, nullptr, 0U));
+    ush_host_purge_images(host);
+    assert(ush_host_image_retire_seq(host) == 1U);
+    assert(ush_host_take_wake_flags(host) == USH_WAKE_RETIREMENT);
+    SDL_MouseWheelEvent wheel = {};
+    wheel.y = 1.5f;
+    assert(ush_event_classify_wheel(&wheel) == USH_WHEEL_DISCRETE);
+    wheel.y = 0.25f;
+    assert(ush_event_classify_wheel(&wheel) == USH_WHEEL_PRECISE);
+    SDL_Event focus_lost = {};
+    focus_lost.type = SDL_EVENT_WINDOW_FOCUS_LOST;
+    assert(ush_event_cancels_interaction(&focus_lost, 0U));
+    assert(!ush_event_wait_coalesced(nullptr, 0));
     umber_frame frame = {};
     frame.clear = ush_rgba_pack(12U, 34U, 56U, 255U);
     assert(ush_host_begin_frame(host, &geom));
@@ -94,6 +114,7 @@ int main() {
     assert(stats.geometry_gen == 2U && stats.present_gen == 1U);
     assert(stats.present_wait_calls == 0U && stats.present_wait_timeouts == 0U);
     assert(stats.transient_skips == 0U && !stats.worker_failed);
+    assert(stats.image_upload_errors == 0U && stats.retired_image_ops == 1U);
     ush_host_close(host);
 
     ush_see_through *st = nullptr;
@@ -119,8 +140,11 @@ int main() {
     sev.window.data1 = 160;
     sev.window.data2 = 120;
     assert(ush_studio_window_handle_event(sw, &sev, &sclose, &sresized) && !sclose && sresized);
+    assert(ush_studio_window_begin_frame(sw, &sm));
     assert(ush_studio_window_present(sw, &frame) == USH_OK);
     assert(ush_studio_window_presented_frames(sw) == 1U);
+    assert(!ush_studio_window_needs_retry(sw));
+    assert(!ush_studio_window_take_retry_needed(sw));
     ush_studio_window_close(sw);
 
     std::printf("OK: test_cpp26 passed\n");

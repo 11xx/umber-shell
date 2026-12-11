@@ -407,7 +407,62 @@ ush_host_config ush_host_config_default(void) {
         .faces = NULL,
         .face_count = 0U,
         .text_optics = umber_text_optics_default(),
+        .max_pending_uploads = (uint32_t)USH_RT_MAX_PENDING_UPLOADS,
+        .max_pending_upload_bytes = (size_t)USH_RT_MAX_PENDING_UPLOAD_BYTES,
     };
+}
+
+static double query_window_refresh_hz(SDL_Window *window) {
+    if (window != NULL) {
+        SDL_DisplayID disp = SDL_GetDisplayForWindow(window);
+        if (disp != 0U) {
+            const SDL_DisplayMode *mode = SDL_GetCurrentDisplayMode(disp);
+            if (mode != NULL) {
+                double rate = (double)mode->refresh_rate;
+                if (isfinite(rate) && rate > 0.0) {
+                    return rate;
+                }
+            }
+        }
+    }
+    return 60.0;
+}
+
+static void init_host_fields(ush_host *h, const ush_host_config *cfg) {
+    h->requested_backend = cfg->backend;
+    h->present_mode = cfg->present_mode;
+    h->offscreen = cfg->offscreen;
+    h->resizable = cfg->resizable;
+    h->use_render_thread = cfg->use_render_thread;
+    h->enable_governor = cfg->enable_governor;
+    h->policy_enable_governor = cfg->enable_governor;
+    h->manual_glass_mode = UMBER_GLASS_FULL;
+    h->policy_manual_mode = UMBER_GLASS_FULL;
+    h->frame_budget_ns = cfg->frame_budget_ns > 0U ? cfg->frame_budget_ns : USH_HOST_DEFAULT_BUDGET_NS;
+    h->max_pending_uploads =
+        cfg->max_pending_uploads > 0U ? cfg->max_pending_uploads : (uint32_t)USH_RT_MAX_PENDING_UPLOADS;
+    h->max_pending_upload_bytes =
+        cfg->max_pending_upload_bytes > 0U ? cfg->max_pending_upload_bytes : (size_t)USH_RT_MAX_PENDING_UPLOAD_BYTES;
+    h->close_timeout_ns = USH_HOST_DEFAULT_CLOSE_TIMEOUT_NS;
+    h->owner_thread = pthread_self();
+    h->logical_w = cfg->width;
+    h->logical_h = cfg->height;
+    h->pixel_w = cfg->width;
+    h->pixel_h = cfg->height;
+    h->draw_record_idx = -1;
+    h->scale_x = 1.0f;
+    h->scale_y = 1.0f;
+    h->text_scale = 1.0f;
+    h->viewport_w = (float)cfg->width;
+    h->viewport_h = (float)cfg->height;
+    h->refresh_hz = 60.0;
+    atomic_init(&h->geometry_gen, UINT64_C(1));
+    atomic_init(&h->present_gen, UINT64_C(1));
+    atomic_init(&h->drawable_snapshot, true);
+    atomic_init(&h->wake_flags, (uint32_t)USH_WAKE_NONE);
+    atomic_init(&h->image_retire_seq, UINT64_C(0));
+    h->draw_present_gen = UINT64_C(1);
+    h->text_optics = ush_host_resolve_text_optics(cfg->text_optics);
 }
 
 static ush_status init_host_governor_and_cores(ush_host *h, const ush_host_config *cfg, int face_count) {
@@ -465,33 +520,7 @@ ush_status ush_host_open(const ush_host_config *cfg, ush_host **out) {
         return USH_ERR_UNAVAILABLE;
     }
     h->staging.mu_ready = true;
-    h->requested_backend = cfg->backend;
-    h->present_mode = cfg->present_mode;
-    h->offscreen = cfg->offscreen;
-    h->resizable = cfg->resizable;
-    h->use_render_thread = cfg->use_render_thread;
-    h->enable_governor = cfg->enable_governor;
-    h->policy_enable_governor = cfg->enable_governor;
-    h->manual_glass_mode = UMBER_GLASS_FULL;
-    h->policy_manual_mode = UMBER_GLASS_FULL;
-    h->frame_budget_ns = cfg->frame_budget_ns > 0U ? cfg->frame_budget_ns : USH_HOST_DEFAULT_BUDGET_NS;
-    h->close_timeout_ns = USH_HOST_DEFAULT_CLOSE_TIMEOUT_NS;
-    h->owner_thread = pthread_self();
-    h->logical_w = cfg->width;
-    h->logical_h = cfg->height;
-    h->pixel_w = cfg->width;
-    h->pixel_h = cfg->height;
-    h->draw_record_idx = -1;
-    h->scale_x = 1.0f;
-    h->scale_y = 1.0f;
-    h->text_scale = 1.0f;
-    h->viewport_w = (float)cfg->width;
-    h->viewport_h = (float)cfg->height;
-    atomic_init(&h->geometry_gen, UINT64_C(1));
-    atomic_init(&h->present_gen, UINT64_C(1));
-    atomic_init(&h->drawable_snapshot, true);
-    h->draw_present_gen = UINT64_C(1);
-    h->text_optics = ush_host_resolve_text_optics(cfg->text_optics);
+    init_host_fields(h, cfg);
 
     if (!cfg->offscreen) {
         if (!SDL_InitSubSystem(SDL_INIT_VIDEO)) {
@@ -511,6 +540,8 @@ ush_status ush_host_open(const ush_host_config *cfg, ush_host **out) {
     h->draw_pixel_w = h->pixel_w;
     h->draw_pixel_h = h->pixel_h;
     h->drawable = !ush_host_window_is_hidden(h->window);
+    h->focused = h->window != NULL ? (SDL_GetWindowFlags(h->window) & SDL_WINDOW_INPUT_FOCUS) != 0U : true;
+    h->refresh_hz = query_window_refresh_hz(h->window);
     atomic_store_explicit(&h->drawable_snapshot, h->drawable, memory_order_release);
     h->stats.active_glass_mode = (int)h->active_glass_mode;
     h->stats.vulkan_active = h->vulkan_active;
@@ -904,6 +935,27 @@ bool ush_host_note_geometry_change(ush_host *h, int logical_w, int logical_h, in
     return publish_geometry_if_changed(h, &prev, reset_was_pending);
 }
 
+void ush_host_raise_wake_flags(ush_host *h, uint32_t flags) {
+    if (h == NULL || flags == (uint32_t)USH_WAKE_NONE) {
+        return;
+    }
+    atomic_fetch_or_explicit(&h->wake_flags, flags, memory_order_acq_rel);
+}
+
+static void notify_sync_wake(ush_host *h, uint32_t flags, uint64_t geometry_gen) {
+    if (h == NULL || flags == (uint32_t)USH_WAKE_NONE) {
+        return;
+    }
+    ush_host_raise_wake_flags(h, flags);
+    if (h->wake_typed_fn != NULL) {
+        h->wake_typed_fn(h->wake_typed_user_data, flags, geometry_gen);
+    }
+    uint32_t legacy_mask = (uint32_t)(USH_WAKE_PRESENT | USH_WAKE_REDRAW | USH_WAKE_FAILURE);
+    if (h->wake_fn != NULL && (flags & legacy_mask) != 0U) {
+        h->wake_fn(h->wake_user_data, geometry_gen);
+    }
+}
+
 void ush_host_set_wake_callback(ush_host *h, ush_host_wake_fn fn, void *user_data) {
     if (h == NULL) {
         return;
@@ -913,6 +965,31 @@ void ush_host_set_wake_callback(ush_host *h, ush_host_wake_fn fn, void *user_dat
     if (h->rt != NULL) {
         ush_rt_set_wake_callback(h->rt, fn, user_data);
     }
+}
+
+void ush_host_set_typed_wake_callback(ush_host *h, ush_host_wake_typed_fn fn, void *user_data) {
+    if (h == NULL) {
+        return;
+    }
+    h->wake_typed_fn = fn;
+    h->wake_typed_user_data = user_data;
+    if (h->rt != NULL) {
+        ush_rt_set_typed_wake_callback(h->rt, fn, user_data);
+    }
+}
+
+uint32_t ush_host_take_wake_flags(ush_host *h) {
+    if (h == NULL) {
+        return (uint32_t)USH_WAKE_NONE;
+    }
+    return atomic_exchange_explicit(&h->wake_flags, (uint32_t)USH_WAKE_NONE, memory_order_acq_rel);
+}
+
+uint32_t ush_host_peek_wake_flags(const ush_host *h) {
+    if (h == NULL) {
+        return (uint32_t)USH_WAKE_NONE;
+    }
+    return atomic_load_explicit(&h->wake_flags, memory_order_acquire);
 }
 
 void ush_host_set_present_wait_hook(ush_host *h, ush_present_wait_fn fn, void *user_data, uint64_t timeout_ns) {
@@ -967,23 +1044,10 @@ void ush_host_set_close_timeout(ush_host *h, uint64_t timeout_ns) {
 }
 
 double ush_host_refresh_hz(const ush_host *h) {
-    double hz = 60.0;
-    if (h != NULL && h->window != NULL) {
-        SDL_DisplayID disp = SDL_GetDisplayForWindow(h->window);
-        if (disp != 0U) {
-            const SDL_DisplayMode *mode = SDL_GetCurrentDisplayMode(disp);
-            if (mode != NULL && isfinite((double)mode->refresh_rate) && mode->refresh_rate > 0.0f) {
-                hz = (double)mode->refresh_rate;
-            }
-        }
+    if (h == NULL) {
+        return 60.0;
     }
-    if (hz < 60.0) {
-        hz = 60.0;
-    }
-    if (hz > 360.0) {
-        hz = 360.0;
-    }
-    return hz;
+    return query_window_refresh_hz(h->window);
 }
 
 bool ush_host_apply_resize_exec(ush_host *h, int pixel_w, int pixel_h) {
@@ -1057,6 +1121,62 @@ static void drain_retired_sdl_owner(ush_host *h) {
     }
 }
 
+static bool observe_render_event(ush_host *h, const SDL_Event *ev, bool *out_needs_redraw) {
+    if (h->window == NULL) {
+        return false;
+    }
+    if (ev->render.windowID != 0U && ev->render.windowID != SDL_GetWindowID(h->window)) {
+        return false;
+    }
+    if (ev->type == SDL_EVENT_RENDER_DEVICE_LOST) {
+        destroy_sdl_presenter(h);
+    } else if (h->sdl_texture != NULL) {
+        SDL_DestroyTexture(h->sdl_texture);
+        h->sdl_texture = NULL;
+        h->sdl_tex_w = 0;
+        h->sdl_tex_h = 0;
+    }
+    if (h->drawable && out_needs_redraw != NULL) {
+        *out_needs_redraw = true;
+    }
+    return true;
+}
+
+static void observe_redraw_window_event(ush_host *h, const SDL_Event *ev, bool *out_needs_redraw) {
+    ush_geometry_snapshot prev = ush_host_geometry(h);
+    bool scale_event =
+        ev->type == SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED || ev->type == SDL_EVENT_WINDOW_DISPLAY_CHANGED;
+    bool reset_was_pending = h->text_scale_reset_pending;
+    bool committed = false;
+    if (ev->type == SDL_EVENT_WINDOW_DISPLAY_CHANGED) {
+        h->refresh_hz = query_window_refresh_hz(h->window);
+    }
+    if (h->window != NULL) {
+        committed = refresh_window_metrics_opts(h, scale_event);
+    } else if ((ev->type == SDL_EVENT_WINDOW_RESIZED || ev->type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED) &&
+               ev->window.data1 > 0 && ev->window.data2 > 0) {
+        if (ev->type == SDL_EVENT_WINDOW_RESIZED) {
+            h->logical_w = ev->window.data1;
+            h->logical_h = ev->window.data2;
+            h->pixel_w = ev->window.data1;
+            h->pixel_h = ev->window.data2;
+        } else {
+            h->pixel_w = ev->window.data1;
+            h->pixel_h = ev->window.data2;
+        }
+        committed = refresh_window_metrics_opts(h, false);
+    } else if (scale_event) {
+        committed = refresh_window_metrics_opts(h, true);
+    }
+    if (committed) {
+        (void)publish_geometry_if_changed(h, &prev, scale_event || reset_was_pending);
+    }
+    set_host_drawable(h, !ush_host_window_is_hidden(h->window));
+    if (h->drawable && out_needs_redraw != NULL) {
+        *out_needs_redraw = true;
+    }
+}
+
 bool ush_host_observe_window_event(ush_host *h, const SDL_Event *ev, bool *out_needs_redraw) {
     if (out_needs_redraw != NULL) {
         *out_needs_redraw = false;
@@ -1066,27 +1186,9 @@ bool ush_host_observe_window_event(ush_host *h, const SDL_Event *ev, bool *out_n
     }
     drain_retired_sdl_owner(h);
 
-    bool is_render_ev = ev->type == SDL_EVENT_RENDER_TARGETS_RESET || ev->type == SDL_EVENT_RENDER_DEVICE_RESET ||
-                        ev->type == SDL_EVENT_RENDER_DEVICE_LOST;
-    if (is_render_ev) {
-        if (h->window == NULL) {
-            return false;
-        }
-        if (ev->render.windowID != 0U && ev->render.windowID != SDL_GetWindowID(h->window)) {
-            return false;
-        }
-        if (ev->type == SDL_EVENT_RENDER_DEVICE_LOST) {
-            destroy_sdl_presenter(h);
-        } else if (h->sdl_texture != NULL) {
-            SDL_DestroyTexture(h->sdl_texture);
-            h->sdl_texture = NULL;
-            h->sdl_tex_w = 0;
-            h->sdl_tex_h = 0;
-        }
-        if (h->drawable && out_needs_redraw != NULL) {
-            *out_needs_redraw = true;
-        }
-        return true;
+    if (ev->type == SDL_EVENT_RENDER_TARGETS_RESET || ev->type == SDL_EVENT_RENDER_DEVICE_RESET ||
+        ev->type == SDL_EVENT_RENDER_DEVICE_LOST) {
+        return observe_render_event(h, ev, out_needs_redraw);
     }
     if (ev->type < SDL_EVENT_WINDOW_FIRST || ev->type > SDL_EVENT_WINDOW_LAST) {
         return false;
@@ -1100,48 +1202,28 @@ bool ush_host_observe_window_event(ush_host *h, const SDL_Event *ev, bool *out_n
     case SDL_EVENT_WINDOW_HIDDEN:
     case SDL_EVENT_WINDOW_MINIMIZED:
         set_host_drawable(h, false);
+        h->cancel_interaction_pending = true;
+        return true;
+
+    case SDL_EVENT_WINDOW_FOCUS_LOST:
+        h->focused = false;
+        h->cancel_interaction_pending = true;
+        return true;
+
+    case SDL_EVENT_WINDOW_FOCUS_GAINED:
+        h->focused = true;
+        observe_redraw_window_event(h, ev, out_needs_redraw);
         return true;
 
     case SDL_EVENT_WINDOW_SHOWN:
     case SDL_EVENT_WINDOW_RESTORED:
     case SDL_EVENT_WINDOW_EXPOSED:
-    case SDL_EVENT_WINDOW_FOCUS_GAINED:
     case SDL_EVENT_WINDOW_RESIZED:
     case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
-    case SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED: {
-        ush_geometry_snapshot prev = ush_host_geometry(h);
-        bool scale_event = ev->type == SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED;
-        bool reset_was_pending = h->text_scale_reset_pending;
-        bool committed = false;
-        if (h->window != NULL) {
-            committed = refresh_window_metrics_opts(h, scale_event);
-        } else if ((ev->type == SDL_EVENT_WINDOW_RESIZED || ev->type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED) &&
-                   ev->window.data1 > 0 && ev->window.data2 > 0) {
-            if (ev->type == SDL_EVENT_WINDOW_RESIZED) {
-                h->logical_w = ev->window.data1;
-                h->logical_h = ev->window.data2;
-                h->pixel_w = ev->window.data1;
-                h->pixel_h = ev->window.data2;
-            } else {
-                h->pixel_w = ev->window.data1;
-                h->pixel_h = ev->window.data2;
-            }
-            committed = refresh_window_metrics_opts(h, false);
-        } else if (scale_event) {
-            committed = refresh_window_metrics_opts(h, true);
-        }
-
-        if (committed) {
-            (void)publish_geometry_if_changed(h, &prev, scale_event || reset_was_pending);
-        }
-
-        bool hidden = ush_host_window_is_hidden(h->window);
-        set_host_drawable(h, !hidden);
-        if (h->drawable && out_needs_redraw != NULL) {
-            *out_needs_redraw = true;
-        }
+    case SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED:
+    case SDL_EVENT_WINDOW_DISPLAY_CHANGED:
+        observe_redraw_window_event(h, ev, out_needs_redraw);
         return true;
-    }
 
     default:
         return false;
@@ -1179,6 +1261,19 @@ bool ush_host_is_drawable(const ush_host *h) {
         return !ush_host_window_is_hidden(h->window);
     }
     return atomic_load_explicit(&h->drawable_snapshot, memory_order_acquire);
+}
+
+bool ush_host_is_focused(const ush_host *h) {
+    return h != NULL && h->focused;
+}
+
+bool ush_host_take_cancel_interaction(ush_host *h) {
+    if (h == NULL) {
+        return false;
+    }
+    bool pending = h->cancel_interaction_pending;
+    h->cancel_interaction_pending = false;
+    return pending;
 }
 
 bool ush_host_has_pending_retry(const ush_host *h) {
@@ -1241,6 +1336,40 @@ bool ush_host_take_worker_failure(ush_host *h, char *out_error, size_t error_cap
         *out_surface_lost = h->sync_surface_lost;
     }
     h->sync_failure_pending = false;
+    return true;
+}
+
+bool ush_host_has_image_error(const ush_host *h) {
+    if (h == NULL) {
+        return false;
+    }
+    if (h->rt != NULL) {
+        return ush_rt_has_image_error(h->rt);
+    }
+    return h->sync_image_error_pending;
+}
+
+bool ush_host_take_image_error(ush_host *h, uint32_t *out_slot, char *out_error, size_t error_cap) {
+    if (out_slot != NULL) {
+        *out_slot = 0U;
+    }
+    if (out_error != NULL && error_cap > 0U) {
+        out_error[0] = '\0';
+    }
+    if (h == NULL) {
+        return false;
+    }
+    if (h->rt != NULL) {
+        return ush_rt_take_image_error(h->rt, out_slot, out_error, error_cap);
+    }
+    if (!h->sync_image_error_pending) {
+        return false;
+    }
+    if (out_slot != NULL) {
+        *out_slot = h->sync_image_error_slot;
+    }
+    copy_error_str(out_error, error_cap, h->sync_image_error, "image upload failed");
+    h->sync_image_error_pending = false;
     return true;
 }
 
@@ -1882,9 +2011,7 @@ static void record_sync_failure(ush_host *h, const char *err, bool backend_lost,
     h->sync_backend_lost = backend_lost;
     h->sync_surface_lost = surface_lost;
     copy_error_str(h->sync_error, sizeof h->sync_error, err, "host draw failed");
-    if (h->wake_fn != NULL) {
-        h->wake_fn(h->wake_user_data, ush_host_geometry_gen(h));
-    }
+    notify_sync_wake(h, (uint32_t)USH_WAKE_FAILURE, ush_host_geometry_gen(h));
 }
 
 ush_status ush_host_submit_frame_for_geometry(ush_host *h, const umber_frame *frame,
@@ -1903,9 +2030,7 @@ ush_status ush_host_submit_frame_for_geometry(ush_host *h, const umber_frame *fr
             ush_rt_note_stale_drop(h->rt, latest_gen);
         } else {
             h->stats.stale_frame_drops++;
-            if (h->wake_fn != NULL) {
-                h->wake_fn(h->wake_user_data, latest_gen);
-            }
+            notify_sync_wake(h, (uint32_t)USH_WAKE_REDRAW, latest_gen);
         }
         return USH_OK;
     }
@@ -1927,18 +2052,14 @@ ush_status ush_host_submit_frame_for_geometry(ush_host *h, const umber_frame *fr
     ush_host_draw_frame_exec(h, frame, geom->geometry_gen, &out);
     if (out.stale_dropped) {
         h->stats.stale_frame_drops++;
-        if (h->wake_fn != NULL) {
-            h->wake_fn(h->wake_user_data, out.stale_latest_gen);
-        }
+        notify_sync_wake(h, (uint32_t)USH_WAKE_REDRAW, out.stale_latest_gen);
         return USH_OK;
     }
     ush_host_record_stats_outcome(&h->stats, &out);
     h->sync_last_busy = out.busy;
     if (out.ok && !out.presented && !out.busy && (out.retry_needed || out.skipped || out.out_of_date)) {
         h->sync_redraw_needed = true;
-        if (h->wake_fn != NULL) {
-            h->wake_fn(h->wake_user_data, ush_host_geometry_gen(h));
-        }
+        notify_sync_wake(h, (uint32_t)USH_WAKE_REDRAW, ush_host_geometry_gen(h));
     } else if (out.presented) {
         h->sync_redraw_needed = false;
     }
@@ -1976,13 +2097,42 @@ ush_status ush_host_wait_idle(ush_host *h) {
     return st;
 }
 
-bool ush_host_set_image_exec(ush_host *h, uint32_t slot, int w, int h_px, const uint8_t *rgba) {
+bool ush_host_set_image_exec(ush_host *h, uint32_t slot, int w, int h_px, const uint8_t *rgba, char *out_err,
+                             size_t err_cap, bool *out_backend_lost, bool *out_surface_lost) {
+    if (out_err != NULL && err_cap > 0U) {
+        out_err[0] = '\0';
+    }
+    if (out_backend_lost != NULL) {
+        *out_backend_lost = false;
+    }
+    if (out_surface_lost != NULL) {
+        *out_surface_lost = false;
+    }
     if (h->vulkan_active && h->vk_core != NULL) {
-        return umber_image(h->vk_core, slot, w, h_px, rgba) != 0;
+        if (umber_image(h->vk_core, slot, w, h_px, rgba) != 0) {
+            return true;
+        }
+        umber_image_drop(h->vk_core, slot);
+        ush_draw_outcome loss = {0};
+        populate_vk_loss_flags(h, &loss);
+        if (out_backend_lost != NULL) {
+            *out_backend_lost = loss.backend_lost;
+        }
+        if (out_surface_lost != NULL) {
+            *out_surface_lost = loss.surface_lost;
+        }
+        copy_error_str(out_err, err_cap, umber_error(h->vk_core), "Vulkan image upload failed");
+        return false;
     }
     if (h->cpu != NULL) {
-        return umber_cpu_set_image(h->cpu, slot, w, h_px, rgba);
+        if (umber_cpu_set_image(h->cpu, slot, w, h_px, rgba)) {
+            return true;
+        }
+        umber_cpu_drop_image(h->cpu, slot);
+        copy_error_str(out_err, err_cap, "CPU image upload failed", NULL);
+        return false;
     }
+    copy_error_str(out_err, err_cap, "image backend unavailable", NULL);
     return false;
 }
 
@@ -2015,7 +2165,29 @@ ush_status ush_host_set_image(ush_host *h, uint32_t slot, int w, int h_px, const
     if (h->rt != NULL) {
         return ush_rt_set_image(h->rt, slot, w, h_px, rgba);
     }
-    return ush_host_set_image_exec(h, slot, w, h_px, rgba) ? USH_OK : USH_ERR_UNAVAILABLE;
+    char err[USH_HOST_ERROR_SIZE] = "";
+    bool backend_lost = false;
+    bool surface_lost = false;
+    bool ok = ush_host_set_image_exec(h, slot, w, h_px, rgba, err, sizeof err, &backend_lost, &surface_lost);
+    atomic_fetch_add_explicit(&h->image_retire_seq, UINT64_C(1), memory_order_acq_rel);
+    h->stats.retired_image_ops++;
+    if (ok) {
+        h->sync_slot_live[slot] = true;
+        notify_sync_wake(h, (uint32_t)USH_WAKE_RETIREMENT, ush_host_geometry_gen(h));
+        return USH_OK;
+    }
+    h->sync_slot_live[slot] = false;
+    h->stats.image_upload_errors++;
+    h->sync_image_error_pending = true;
+    h->sync_image_error_slot = slot;
+    copy_error_str(h->sync_image_error, sizeof h->sync_image_error, err, "image upload failed");
+    if (backend_lost || surface_lost) {
+        ush_host_raise_wake_flags(h, (uint32_t)USH_WAKE_RETIREMENT);
+        record_sync_failure(h, err, backend_lost, surface_lost);
+    } else {
+        notify_sync_wake(h, (uint32_t)(USH_WAKE_FAILURE | USH_WAKE_RETIREMENT), ush_host_geometry_gen(h));
+    }
+    return USH_ERR_UNAVAILABLE;
 }
 
 void ush_host_drop_image(ush_host *h, uint32_t slot) {
@@ -2027,6 +2199,36 @@ void ush_host_drop_image(ush_host *h, uint32_t slot) {
         return;
     }
     ush_host_drop_image_exec(h, slot);
+    h->sync_slot_live[slot] = false;
+    atomic_fetch_add_explicit(&h->image_retire_seq, UINT64_C(1), memory_order_acq_rel);
+    h->stats.retired_image_ops++;
+    notify_sync_wake(h, (uint32_t)USH_WAKE_RETIREMENT, ush_host_geometry_gen(h));
+}
+
+void ush_host_purge_images(ush_host *h) {
+    if (h == NULL) {
+        return;
+    }
+    if (h->rt != NULL) {
+        ush_rt_purge_images(h->rt);
+        return;
+    }
+    for (uint32_t s = 1U; s <= (uint32_t)UMBER_MAX_IMAGES; s++) {
+        if (h->sync_slot_live[s]) {
+            ush_host_drop_image_exec(h, s);
+            h->sync_slot_live[s] = false;
+        }
+    }
+    atomic_fetch_add_explicit(&h->image_retire_seq, UINT64_C(1), memory_order_acq_rel);
+    h->stats.retired_image_ops++;
+    notify_sync_wake(h, (uint32_t)USH_WAKE_RETIREMENT, ush_host_geometry_gen(h));
+}
+
+uint64_t ush_host_image_retire_seq(const ush_host *h) {
+    if (h == NULL) {
+        return UINT64_C(0);
+    }
+    return atomic_load_explicit(&h->image_retire_seq, memory_order_acquire);
 }
 
 void ush_host_set_text_optics(ush_host *h, umber_text_optics optics) {

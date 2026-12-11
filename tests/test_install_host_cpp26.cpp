@@ -22,6 +22,14 @@ int main() {
     assert(ush_host_submit_frame_for_geometry(h, &frame, &geom) == USH_OK);
     assert(ush_host_wait_idle_timeout(h, UINT64_C(100000000)) == USH_OK);
     assert(!ush_host_has_worker_failure(h));
+    assert(!ush_host_has_image_error(h));
+    ush_host_purge_images(h);
+    assert(ush_host_image_retire_seq(h) == 1U);
+    assert((ush_host_take_wake_flags(h) & static_cast<uint32_t>(USH_WAKE_RETIREMENT)) != 0U);
+    assert(!ush_event_wait_coalesced(nullptr, 0));
+    SDL_MouseWheelEvent wheel = {};
+    wheel.y = 0.25f;
+    assert(ush_event_classify_wheel(&wheel) == USH_WHEEL_PRECISE);
 
     ush_host_stats st = {};
     ush_host_stats_get(h, &st);

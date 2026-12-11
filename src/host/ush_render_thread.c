@@ -53,6 +53,9 @@ typedef struct owned_frame {
     uint64_t geometry_gen;
     int target_pixel_w;
     int target_pixel_h;
+    bool has_blur;
+    bool test_skip;
+    ush_blur_stage blur[];
 } owned_frame;
 
 typedef struct rt_capture_req {
@@ -343,10 +346,15 @@ static bool clone_frame_tables(const umber_frame *src, owned_frame *dst) {
     return true;
 }
 
-static owned_frame *owned_frame_clone(const umber_frame *src) {
-    owned_frame *dst = calloc(1U, sizeof *dst);
+static owned_frame *owned_frame_clone(const umber_frame *src, const ush_blur_stage *blur) {
+    size_t bytes = sizeof(owned_frame) + (blur != NULL ? sizeof *blur : 0U);
+    owned_frame *dst = calloc(1U, bytes);
     if (dst == NULL) {
         return NULL;
+    }
+    dst->has_blur = blur != NULL;
+    if (dst->has_blur) {
+        dst->blur[0] = *blur;
     }
     dst->view.clear = src->clear;
     if (!clone_frame_commands(src, dst) || !clone_frame_tables(src, dst)) {
@@ -985,11 +993,15 @@ static void worker_run_frame_locked(ush_render_thread *rt, rt_item *it) {
     }
 
     ush_draw_outcome out = {.glass_mode = (int)rt->host->active_glass_mode};
-    if (resize_ok) {
-        rt->host->draw_present_gen = frame->present_gen;
-        ush_host_draw_frame_exec(rt->host, &frame->view, frame->geometry_gen, &out);
-    } else {
+    if (!resize_ok) {
         ush_host_populate_resize_error(rt->host, &out);
+    } else if (frame->test_skip) {
+        out.ok = true;
+        out.skipped = true;
+    } else {
+        rt->host->draw_present_gen = frame->present_gen;
+        ush_host_draw_frame_exec(rt->host, &frame->view, frame->geometry_gen, frame->has_blur ? frame->blur : NULL,
+                                 &out);
     }
 
     pthread_mutex_lock(&rt->mu);
@@ -1045,7 +1057,7 @@ static void worker_run_capture_locked(ush_render_thread *rt, rt_item *it) {
     int ch = 0;
     ush_draw_outcome cap_err = {0};
     ush_status st = ush_host_capture_exec(rt->host, &frame->view, frame->target_pixel_w, frame->target_pixel_h, &rgba,
-                                          &cw, &ch, &cap_err);
+                                          &cw, &ch, frame->has_blur ? frame->blur : NULL, &cap_err);
 
     pthread_mutex_lock(&rt->mu);
     worker_finish_capture_locked(rt, req, st, rgba, cw, ch);
@@ -1393,13 +1405,13 @@ ush_sdl_teardown *ush_rt_take_retired_sdl(ush_render_thread *rt) {
 }
 
 ush_status ush_rt_submit_frame(ush_render_thread *rt, const umber_frame *frame, int pixel_w, int pixel_h,
-                               uint64_t geometry_gen) {
+                               uint64_t geometry_gen, const ush_blur_stage *blur, bool test_skip) {
     uint64_t latest_gen = load_latest_geometry_gen(rt);
     if (geometry_gen != latest_gen) {
         ush_rt_note_stale_drop(rt, latest_gen);
         return USH_OK;
     }
-    owned_frame *copy = owned_frame_clone(frame);
+    owned_frame *copy = owned_frame_clone(frame, blur);
     rt_item *it = calloc(1U, sizeof *it);
     if (copy == NULL || it == NULL) {
         owned_frame_free(copy);
@@ -1407,6 +1419,7 @@ ush_status ush_rt_submit_frame(ush_render_thread *rt, const umber_frame *frame, 
         return USH_ERR_NO_MEMORY;
     }
     copy->geometry_gen = geometry_gen;
+    copy->test_skip = test_skip;
     copy->target_pixel_w = pixel_w;
     copy->target_pixel_h = pixel_h;
     it->kind = RT_ITEM_FRAME;
@@ -1451,8 +1464,9 @@ static bool timespec_reached(const struct timespec *deadline) {
     return now.tv_sec > deadline->tv_sec || (now.tv_sec == deadline->tv_sec && now.tv_nsec >= deadline->tv_nsec);
 }
 
-static bool rt_capture_alloc(const umber_frame *frame, rt_capture_req **out_req, rt_item **out_it) {
-    owned_frame *copy = owned_frame_clone(frame);
+static bool rt_capture_alloc(const umber_frame *frame, const ush_blur_stage *blur, rt_capture_req **out_req,
+                             rt_item **out_it) {
+    owned_frame *copy = owned_frame_clone(frame, blur);
     rt_capture_req *req = calloc(1U, sizeof *req);
     rt_item *it = calloc(1U, sizeof *it);
     if (copy == NULL || req == NULL || it == NULL) {
@@ -1501,7 +1515,8 @@ static ush_status rt_capture_wait_locked(ush_render_thread *rt, rt_capture_req *
 }
 
 ush_status ush_rt_capture_rgba(ush_render_thread *rt, const umber_frame *frame, uint64_t timeout_ns,
-                               const struct timespec *deadline, uint8_t **out_rgba, int *out_w, int *out_h) {
+                               const struct timespec *deadline, const ush_blur_stage *blur, uint8_t **out_rgba,
+                               int *out_w, int *out_h) {
     if (ush_rt_is_worker_thread(rt)) {
         return USH_ERR_DENIED;
     }
@@ -1526,7 +1541,7 @@ ush_status ush_rt_capture_rgba(ush_render_thread *rt, const umber_frame *frame, 
 
     rt_capture_req *req = NULL;
     rt_item *it = NULL;
-    if (!rt_capture_alloc(frame, &req, &it)) {
+    if (!rt_capture_alloc(frame, blur, &req, &it)) {
         rt_release_unlocked(rt);
         return USH_ERR_NO_MEMORY;
     }
@@ -1550,6 +1565,13 @@ ush_status ush_rt_capture_rgba(ush_render_thread *rt, const umber_frame *frame, 
         return fail_st;
     }
 
+    if (blur != NULL && (blur->geometry_gen != rt->snap_geometry_gen || blur->present_gen != rt->present_gen)) {
+        pthread_mutex_unlock(&rt->mu);
+        free(it);
+        rt_capture_req_free(req);
+        rt_release_unlocked(rt);
+        return USH_ERR_UNAVAILABLE;
+    }
     cancel_live_captures_locked(rt, USH_ERR_UNAVAILABLE, false);
     req->frame->geometry_gen = rt->snap_geometry_gen;
     req->frame->target_pixel_w = rt->snap_pixel_w;

@@ -411,13 +411,13 @@ static void test_p0_1_nonblocking_fifo_and_zero_wsi_finish(const ush_font_set *f
     umber_frame empty = {.clear = ush_rgba_pack(16U, 24U, 32U, 255U)};
     uint64_t finishes_before = atomic_load_explicit(&g_umber_finish_calls, memory_order_acquire);
     ush_draw_outcome wsi_out = {0};
-    ush_host_draw_frame_exec(h, &empty, 0U, &wsi_out);
+    ush_host_draw_frame_exec(h, &empty, 0U, NULL, &wsi_out);
     assert(atomic_load_explicit(&g_umber_finish_calls, memory_order_acquire) == finishes_before);
     assert(h->pending_count == 0);
     assert(wsi_out.ok && !wsi_out.presented && wsi_out.retry_needed);
 
     ush_host_set_governor_enabled(h, true);
-    ush_host_draw_frame_exec(h, &empty, 0U, &wsi_out);
+    ush_host_draw_frame_exec(h, &empty, 0U, NULL, &wsi_out);
     assert(atomic_load_explicit(&g_umber_finish_calls, memory_order_acquire) == finishes_before);
     h->wsi_direct = false;
 
@@ -849,24 +849,24 @@ static void test_p0_3_ordered_busy_retries_skips_and_failures(const ush_font_set
 
     atomic_store_explicit(&g_injected_flags, (uint32_t)UMBER_RECORD_SKIPPED, memory_order_release);
     atomic_store_explicit(&g_inject_draw_flags, true, memory_order_release);
-    ush_host_draw_frame_exec(h, &plain, 0U, &vo);
+    ush_host_draw_frame_exec(h, &plain, 0U, NULL, &vo);
     assert(vo.ok && !vo.presented && vo.skipped && !vo.out_of_date && !vo.busy && vo.retry_needed && !vo.fatal_error);
 
     atomic_store_explicit(&g_injected_flags, (uint32_t)UMBER_RECORD_OUT_OF_DATE, memory_order_release);
-    ush_host_draw_frame_exec(h, &plain, 0U, &vo);
+    ush_host_draw_frame_exec(h, &plain, 0U, NULL, &vo);
     assert(vo.ok && !vo.presented && !vo.skipped && vo.out_of_date && !vo.busy && vo.retry_needed && !vo.fatal_error);
 
     atomic_store_explicit(&g_injected_flags, (uint32_t)UMBER_RECORD_BUSY, memory_order_release);
-    ush_host_draw_frame_exec(h, &plain, 0U, &vo);
+    ush_host_draw_frame_exec(h, &plain, 0U, NULL, &vo);
     assert(vo.ok && !vo.presented && vo.busy && vo.retry_needed && !vo.fatal_error);
 
     atomic_store_explicit(&g_injected_flags, (uint32_t)UMBER_RECORD_STALE, memory_order_release);
-    ush_host_draw_frame_exec(h, &plain, 0U, &vo);
+    ush_host_draw_frame_exec(h, &plain, 0U, NULL, &vo);
     assert(vo.stale_dropped && !vo.presented && !vo.fatal_error);
 
     atomic_store_explicit(&g_inject_draw_flags, false, memory_order_release);
     atomic_store_explicit(&g_inject_draw_fail, true, memory_order_release);
-    ush_host_draw_frame_exec(h, &plain, 0U, &vo);
+    ush_host_draw_frame_exec(h, &plain, 0U, NULL, &vo);
     assert(!vo.ok && vo.fatal_error && vo.error[0] != '\0');
     atomic_store_explicit(&g_inject_draw_fail, false, memory_order_release);
     h->wsi_direct = false;
@@ -1643,7 +1643,7 @@ static void test_p0_8_fifo_reset_render_and_errors(const ush_font_set *fonts) {
     atomic_store_explicit(&g_force_wsi_presented, true, memory_order_release);
 
     ush_draw_outcome dout = {0};
-    ush_host_draw_frame_exec(vh, &frame, 0U, &dout);
+    ush_host_draw_frame_exec(vh, &frame, 0U, NULL, &dout);
     assert(dout.ok && dout.presented);
     assert(vh->pending_head == 0 && vh->pending_count == 1);
     assert(vh->pending_records[0].valid && vh->pending_records[0].record.frame == 777U);
@@ -1904,7 +1904,7 @@ static void test_p0_9_round2_regressions(const ush_font_set *fonts) {
     vh->wsi_direct = true;
     atomic_store_explicit(&g_force_wsi_presented, true, memory_order_release);
     ush_draw_outcome wout = {0};
-    ush_host_draw_frame_exec(vh, &frame, 0U, &wout);
+    ush_host_draw_frame_exec(vh, &frame, 0U, NULL, &wout);
     assert(wout.ok && wout.presented);
     assert(vh->pending_count == 1 && vh->pending_records[vh->pending_head].valid);
     assert(umber_finish(ush_host_vk_core(vh), NULL) == 1);
@@ -1936,7 +1936,7 @@ static void test_p0_9_round2_regressions(const ush_font_set *fonts) {
     if (past_dl.tv_sec > 0) {
         past_dl.tv_sec -= 1;
     }
-    assert(ush_rt_capture_rgba(ch->rt, &frame, UINT64_C(10000000), &past_dl, &exp_rgba, &exp_w, &exp_h) ==
+    assert(ush_rt_capture_rgba(ch->rt, &frame, UINT64_C(10000000), &past_dl, NULL, &exp_rgba, &exp_w, &exp_h) ==
            USH_ERR_TIMEOUT);
     assert(exp_rgba == NULL && ush_rt_capture_serial(ch->rt) == ser0 && ush_rt_ref_count(ch->rt) == 2U);
 

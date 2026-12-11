@@ -62,6 +62,7 @@ JXL_CFLAGS := $(if $(filter 1,$(HAVE_JXL)),-DUSH_HAVE_JXL=1 $(shell $(PKG_CONFIG
 JXL_LIBS := $(if $(filter 1,$(HAVE_JXL)),$(shell $(PKG_CONFIG) --libs libjxl),)
 
 PC_OPT_REQUIRES := $(strip \
+	$(if $(filter 1,$(HAVE_FONTCONFIG)),fontconfig) \
 	$(if $(filter 1,$(HAVE_SDBUS)),libsystemd) \
 	$(if $(filter 1,$(HAVE_WEBP)),libwebp) \
 	$(if $(filter 1,$(HAVE_JXL)),libjxl))
@@ -78,7 +79,7 @@ BASE_CFLAGS := $(strip $(CFLAGS) $(C11_COMMON_FLAGS) $(if $(IS_CLANG),-Wcomma) -
 
 PUB_HEADERS := include/umber-shell/common.h include/umber-shell/controls.h \
 	include/umber-shell/plat.h include/umber-shell/media.h include/umber-shell/dsl.h \
-	include/umber-shell/host.h
+	include/umber-shell/host.h include/umber-shell/host_testing.h
 
 CONTROLS_SRCS := src/controls/ush_text_input.c src/controls/ush_password.c src/controls/ush_scroll.c \
 	src/controls/ush_selection.c src/controls/ush_table_columns.c src/controls/ush_forms.c
@@ -101,7 +102,7 @@ HOST_OBJS := $(patsubst %.c,$(OBJ_DIR)/%.o,$(HOST_SRCS))
 ARCHIVES := $(BUILD_DIR)/libush_controls.a $(BUILD_DIR)/libush_plat.a \
 	$(BUILD_DIR)/libush_media.a $(BUILD_DIR)/libush_dsl.a $(BUILD_DIR)/libush_host.a
 
-.PHONY: FORCE all libs install clean test sanitized check-style check-clang check-cpp26 check-install check
+.PHONY: FORCE all libs install clean test test-p2 sanitized check-style check-clang check-cpp26 check-install check
 
 all: libs $(BUILD_DIR)/umber-shell.pc $(BUILD_DIR)/umber-shell-host.pc
 
@@ -184,6 +185,10 @@ P1_WRAP_FLAGS := -Wl,--wrap=umber_draw -Wl,--wrap=umber_target_resize \
 	-Wl,--wrap=umber_image_drop -Wl,--wrap=SDL_RunOnMainThread \
 	-Wl,--wrap=ush_host_schedule_sdl_teardown
 P1_OOM_WRAP_FLAGS := -DUSH_TEST_WRAP_ALLOC=1 -Wl,--wrap=malloc -Wl,--wrap=calloc -Wl,--wrap=realloc
+P2_WRAP_FLAGS := -Wl,--wrap=SDL_CreateWindow -Wl,--wrap=ush_see_through_open -Wl,--wrap=ush_see_through_close \
+	-Wl,--wrap=ush_see_through_attach -Wl,--wrap=ush_see_through_state_get -Wl,--wrap=ush_see_through_update \
+	-Wl,--wrap=umber_vulkan_open -Wl,--wrap=umber_window_target -Wl,--wrap=umber_vulkan_window_alpha \
+	-Wl,--wrap=umber_prepare -Wl,--wrap=umber_draw
 
 test: $(ARCHIVES) | $(BUILD_DIR)
 	$(CC_GCC) $(C11_GCC_FLAGS) -O2 $(CONTROLS_CFLAGS) tests/test_controls.c $(BUILD_DIR)/libush_controls.a $(UMBER_LIBS) $(GISHUR_LIBS) -lm -pthread -o $(BUILD_DIR)/test_controls
@@ -200,6 +205,17 @@ test: $(ARCHIVES) | $(BUILD_DIR)
 	$(BUILD_DIR)/test_host_p0
 	$(CC_GCC) $(C11_GCC_FLAGS) -O2 $(HOST_CFLAGS) $(PLAT_CFLAGS) $(MEDIA_CFLAGS) tests/test_host_p1.c $(BUILD_DIR)/libush_host.a $(BUILD_DIR)/libush_plat.a $(BUILD_DIR)/libush_media.a $(UMBER_HOST_LIBS) $(SDL3_LIBS) $(FONTCONFIG_LIBS) $(SDBUS_LIBS) $(PNG_LIBS) $(JPEG_LIBS) $(WEBP_LIBS) $(JXL_LIBS) $(P1_WRAP_FLAGS) $(P1_OOM_WRAP_FLAGS) -lm -pthread -ldl -o $(BUILD_DIR)/test_host_p1
 	$(BUILD_DIR)/test_host_p1
+	$(MAKE) --no-print-directory CC="$(CC_GCC)" test-p2
+
+test-p2: $(BUILD_DIR)/libush_host.a $(BUILD_DIR)/libush_plat.a
+	$(CC) $(BASE_CFLAGS) $(PLAT_CFLAGS) tests/test_plat_p2.c $(BUILD_DIR)/libush_plat.a $(UMBER_LIBS) $(FONTCONFIG_LIBS) $(SDBUS_LIBS) -lm -pthread -ldl -o $(BUILD_DIR)/test_plat_p2
+	@if command -v dbus-run-session >/dev/null 2>&1; then \
+		USH_TEST_PRIVATE_PORTAL_BUS=1 dbus-run-session -- $(BUILD_DIR)/test_plat_p2; \
+	else \
+		$(BUILD_DIR)/test_plat_p2; \
+	fi
+	$(CC) $(BASE_CFLAGS) $(HOST_CFLAGS) tests/test_host_p2.c $(BUILD_DIR)/libush_host.a $(UMBER_HOST_LIBS) $(SDL3_LIBS) $(PNG_LIBS) $(P2_WRAP_FLAGS) -lm -pthread -ldl -o $(BUILD_DIR)/test_host_p2
+	$(BUILD_DIR)/test_host_p2
 
 SAN_FLAGS := -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer
 
@@ -244,6 +260,7 @@ check-clang: | $(BUILD_DIR)
 	$(BUILD_DIR)/clang/test_host_p0
 	$(CC_CLANG) $(C11_CLANG_FLAGS) -O2 $(HOST_CFLAGS) $(PLAT_CFLAGS) $(MEDIA_CFLAGS) tests/test_host_p1.c $(BUILD_DIR)/clang/libush_host.a $(BUILD_DIR)/clang/libush_plat.a $(BUILD_DIR)/clang/libush_media.a $(UMBER_HOST_LIBS) $(SDL3_LIBS) $(FONTCONFIG_LIBS) $(SDBUS_LIBS) $(PNG_LIBS) $(JPEG_LIBS) $(WEBP_LIBS) $(JXL_LIBS) $(P1_WRAP_FLAGS) $(P1_OOM_WRAP_FLAGS) -lm -pthread -ldl -o $(BUILD_DIR)/clang/test_host_p1
 	$(BUILD_DIR)/clang/test_host_p1
+	$(MAKE) --no-print-directory CC="$(CC_CLANG)" BUILD_DIR="$(BUILD_DIR)/clang" test-p2
 
 check-cpp26: $(ARCHIVES) | $(BUILD_DIR)
 	$(CXX_GXX) $(CPP26_FLAGS) -O2 $(INC_FLAGS) $(UMBER_CFLAGS) $(GISHUR_CFLAGS) $(SDL3_CFLAGS) tests/test_cpp26.cpp $(ARCHIVES) $(ALL_LIBS_LDFLAGS) -o $(BUILD_DIR)/test_cpp26_gxx

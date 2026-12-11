@@ -30,6 +30,7 @@ struct ush_studio_window {
     bool drawable;
     bool focused;
     bool retry_needed;
+    bool test_skip_next_frame;
     bool resize_pending;
     int pending_resize_w;
     int pending_resize_h;
@@ -730,6 +731,11 @@ ush_status ush_studio_window_present(ush_studio_window *win, const umber_frame *
         return USH_OK;
     }
 
+    if (win->test_skip_next_frame) {
+        win->test_skip_next_frame = false;
+        win->retry_needed = true;
+        return USH_ERR_BUSY;
+    }
     if (win->vulkan_active && win->vk_core != NULL && win->vk_target != NULL) {
         if (!sync_host_idle_bounded(win, USH_STUDIO_PRESENT_SYNC_NS)) {
             return USH_ERR_TIMEOUT;
@@ -796,5 +802,11 @@ SDL_Window *ush_studio_window_sdl(ush_studio_window *win) {
 void ush_studio_window_set_wsi_direct_for_test(ush_studio_window *win, bool wsi_direct) {
     if (win != NULL) {
         win->wsi_direct = wsi_direct;
+    }
+}
+
+void ush_studio_window_test_skip_next_frame(ush_studio_window *win) {
+    if (win != NULL) {
+        win->test_skip_next_frame = true;
     }
 }

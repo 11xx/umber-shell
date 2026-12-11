@@ -3,6 +3,7 @@
 #include "ush_host_internal.h"
 
 #include <errno.h>
+#include <inttypes.h>
 #include <limits.h>
 #include <math.h>
 #include <setjmp.h>
@@ -63,6 +64,30 @@ bool ush_host_window_is_hidden(SDL_Window *window) {
     }
     SDL_WindowFlags mask = SDL_WINDOW_OCCLUDED | SDL_WINDOW_HIDDEN | SDL_WINDOW_MINIMIZED;
     return (SDL_GetWindowFlags(window) & mask) != 0;
+}
+
+bool ush_host_format_portal_parent(SDL_Window *window, char *out, size_t cap) {
+    if (out == NULL || cap == 0U) {
+        return false;
+    }
+    out[0] = '\0';
+    if (window == NULL) {
+        return false;
+    }
+    SDL_PropertiesID props = SDL_GetWindowProperties(window);
+    const char *handle = SDL_GetStringProperty(props, SDL_PROP_WINDOW_WAYLAND_XDG_TOPLEVEL_EXPORT_HANDLE_STRING, NULL);
+    Sint64 xid = SDL_GetNumberProperty(props, SDL_PROP_WINDOW_X11_WINDOW_NUMBER, 0);
+    int len = -1;
+    if (handle != NULL && handle[0] != '\0') {
+        len = snprintf(out, cap, "wayland:%s", handle);
+    } else if (xid > 0) {
+        len = snprintf(out, cap, "x11:%" PRIx64, (uint64_t)xid);
+    }
+    if (len < 0 || (size_t)len >= cap) {
+        out[0] = '\0';
+        return false;
+    }
+    return true;
 }
 
 float ush_snap_text_scale(float raw_density, float max_logical_extent, float previous_scale) {
@@ -252,11 +277,14 @@ bool ush_host_can_use_sdl_wsi(void) {
     return strcmp(driver, "offscreen") != 0 && strcmp(driver, "dummy") != 0;
 }
 
-static SDL_Window *create_host_window(const ush_host_config *cfg, bool vulkan_flag) {
+static SDL_Window *create_host_window(const ush_host_config *cfg, bool vulkan_flag, bool transparent) {
     const char *title = (cfg->title != NULL && cfg->title[0] != '\0') ? cfg->title : "umber-shell";
     SDL_WindowFlags flags = SDL_WINDOW_HIGH_PIXEL_DENSITY;
     if (vulkan_flag) {
         flags |= SDL_WINDOW_VULKAN;
+    }
+    if (transparent) {
+        flags |= SDL_WINDOW_TRANSPARENT;
     }
     if (cfg->resizable) {
         flags |= SDL_WINDOW_RESIZABLE;
@@ -264,12 +292,42 @@ static SDL_Window *create_host_window(const ush_host_config *cfg, bool vulkan_fl
     return SDL_CreateWindow(title, cfg->width, cfg->height, flags);
 }
 
+static void drop_see_through(ush_host *h, ush_see_through_state state) {
+    ush_see_through_close(h->see_through);
+    h->see_through = NULL;
+    atomic_store(&h->see_through_state, state);
+}
+
+static void destroy_host_window(ush_host *h) {
+    if (h->see_through != NULL) {
+        drop_see_through(h, USH_SEE_THROUGH_OFF);
+    }
+    if (h->window != NULL) {
+        SDL_DestroyWindow(h->window);
+        h->window = NULL;
+    }
+}
+
 static bool open_vulkan_wsi_window(ush_host *h, const ush_host_config *cfg, umber_vulkan_options *opts) {
     if (!SDL_Vulkan_LoadLibrary(NULL)) {
         return false;
     }
     h->sdl_vulkan_loaded = true;
-    h->window = create_host_window(cfg, true);
+    if (cfg->transparent) {
+        ush_see_through_state state = USH_SEE_THROUGH_NO_PROTOCOL;
+        if (ush_see_through_open(true, &h->see_through) == USH_OK) {
+            state = ush_see_through_state_get(h->see_through);
+        }
+        if (state != USH_SEE_THROUGH_ON) {
+            drop_see_through(h, state);
+        }
+    }
+    h->window = create_host_window(cfg, true, h->see_through != NULL);
+    if (h->see_through != NULL && (h->window == NULL || !ush_see_through_attach(h->see_through, h->window))) {
+        drop_see_through(h, USH_SEE_THROUGH_NO_PROTOCOL);
+        destroy_host_window(h);
+        h->window = create_host_window(cfg, true, false);
+    }
     if (h->window == NULL) {
         SDL_Vulkan_UnloadLibrary();
         h->sdl_vulkan_loaded = false;
@@ -281,8 +339,7 @@ static bool open_vulkan_wsi_window(ush_host *h, const ush_host_config *cfg, umbe
     SDL_FunctionPointer fp = SDL_Vulkan_GetVkGetInstanceProcAddr();
     memcpy(&loader, &fp, sizeof loader);
     if (exts == NULL || ext_count == 0U || loader == NULL) {
-        SDL_DestroyWindow(h->window);
-        h->window = NULL;
+        destroy_host_window(h);
         SDL_Vulkan_UnloadLibrary();
         h->sdl_vulkan_loaded = false;
         return false;
@@ -294,37 +351,53 @@ static bool open_vulkan_wsi_window(ush_host *h, const ush_host_config *cfg, umbe
     return true;
 }
 
+static bool open_wsi_target(ush_host *h, const ush_host_config *cfg, bool transparent) {
+    VkSurfaceKHR surf = make_sdl_surface(h->window, umber_vulkan_instance(h->vk_backend));
+    if (surf == VK_NULL_HANDLE) {
+        return false;
+    }
+    refresh_window_metrics(h);
+    umber_window_options options = {
+        .width = h->pixel_w,
+        .height = h->pixel_h,
+        .transparent = transparent,
+        .vsync = (cfg->present_mode == USH_PRESENT_FIFO),
+        .format = VK_FORMAT_UNDEFINED,
+        .make_surface = make_sdl_surface,
+        .surface_context = h->window,
+    };
+    char why[256] = "";
+    h->vk_target = umber_window_target(h->vk_backend, surf, &options, why, sizeof why);
+    return h->vk_target != NULL;
+}
+
 static bool open_vulkan_target(ush_host *h, const ush_host_config *cfg, bool try_wsi) {
     char why[256] = "";
     if (try_wsi && h->window != NULL) {
-        VkSurfaceKHR surf = make_sdl_surface(h->window, umber_vulkan_instance(h->vk_backend));
-        if (surf != VK_NULL_HANDLE) {
-            refresh_window_metrics(h);
-            umber_window_options wo = {
-                .width = h->pixel_w,
-                .height = h->pixel_h,
-                .transparent = false,
-                .vsync = (cfg->present_mode == USH_PRESENT_FIFO),
-                .format = VK_FORMAT_UNDEFINED,
-                .make_surface = make_sdl_surface,
-                .surface_context = h->window,
-                .acquire_timeout_ns = 0U,
-            };
-            h->vk_target = umber_window_target(h->vk_backend, surf, &wo, why, sizeof why);
-            if (h->vk_target != NULL) {
+        if (h->see_through != NULL) {
+            if (open_wsi_target(h, cfg, true) && umber_vulkan_window_alpha(h->vk_target)) {
+                atomic_store(&h->see_through_state, USH_SEE_THROUGH_ON);
                 h->wsi_direct = true;
                 return true;
             }
+            umber_target_close(h->vk_target);
+            h->vk_target = NULL;
+            drop_see_through(h, USH_SEE_THROUGH_NO_ALPHA);
+            destroy_host_window(h);
+            h->window = create_host_window(cfg, true, false);
         }
-        SDL_DestroyWindow(h->window);
-        h->window = NULL;
+        if (h->window != NULL && open_wsi_target(h, cfg, false)) {
+            h->wsi_direct = true;
+            return true;
+        }
+        destroy_host_window(h);
     }
     h->vk_target = umber_offscreen_target(h->vk_backend, h->pixel_w, h->pixel_h, why, sizeof why);
     if (h->vk_target == NULL) {
         return false;
     }
     if (!cfg->offscreen && h->window == NULL) {
-        h->window = create_host_window(cfg, false);
+        h->window = create_host_window(cfg, false, false);
         if (h->window == NULL) {
             umber_target_close(h->vk_target);
             h->vk_target = NULL;
@@ -346,6 +419,7 @@ static bool open_vulkan_backend(ush_host *h, const ush_host_config *cfg, int fac
     char why[256] = "";
     umber_vulkan_options opts = {
         .frames_in_flight = USH_HOST_FRAMES_IN_FLIGHT,
+        .pipeline_cache_dir = cfg->pipeline_cache_dir,
         .cpu_retry = true,
     };
     bool try_wsi = !cfg->offscreen && ush_host_can_use_sdl_wsi();
@@ -377,7 +451,7 @@ static bool open_vulkan_backend(ush_host *h, const ush_host_config *cfg, int fac
 static bool open_cpu_backend(ush_host *h, const ush_host_config *cfg, int face_count) {
     char why[256] = "";
     if (!cfg->offscreen && h->window == NULL) {
-        h->window = create_host_window(cfg, false);
+        h->window = create_host_window(cfg, false, false);
         if (h->window == NULL) {
             return false;
         }
@@ -394,7 +468,7 @@ static bool open_cpu_backend(ush_host *h, const ush_host_config *cfg, int face_c
     return true;
 }
 
-ush_host_config ush_host_config_default(void) {
+ush_host_config ush_host_config_default_v2(void) {
     return (ush_host_config){
         .title = "umber-shell",
         .width = USH_HOST_DEFAULT_WIDTH,
@@ -411,6 +485,9 @@ ush_host_config ush_host_config_default(void) {
         .text_optics = umber_text_optics_default(),
         .max_pending_uploads = (uint32_t)USH_RT_MAX_PENDING_UPLOADS,
         .max_pending_upload_bytes = (size_t)USH_RT_MAX_PENDING_UPLOAD_BYTES,
+        .transparent = false,
+        .pipeline_cache_dir = NULL,
+        .prepare_cold_frame = false,
     };
 }
 
@@ -436,6 +513,7 @@ static void init_host_fields(ush_host *h, const ush_host_config *cfg) {
     h->offscreen = cfg->offscreen;
     h->resizable = cfg->resizable;
     h->use_render_thread = cfg->use_render_thread;
+    h->prepare_cold_frame = cfg->prepare_cold_frame;
     h->enable_governor = cfg->enable_governor;
     h->policy_enable_governor = cfg->enable_governor;
     h->manual_glass_mode = UMBER_GLASS_FULL;
@@ -458,6 +536,7 @@ static void init_host_fields(ush_host *h, const ush_host_config *cfg) {
     h->viewport_w = (float)cfg->width;
     h->viewport_h = (float)cfg->height;
     h->refresh_hz = 60.0;
+    atomic_init(&h->see_through_state, USH_SEE_THROUGH_OFF);
     atomic_init(&h->geometry_gen, UINT64_C(1));
     atomic_init(&h->present_gen, UINT64_C(1));
     atomic_init(&h->drawable_snapshot, true);
@@ -490,10 +569,7 @@ static ush_status init_host_governor_and_cores(ush_host *h, const ush_host_confi
     } else {
         ok = open_vulkan_backend(h, cfg, face_count);
         if (!ok) {
-            if (h->window != NULL) {
-                SDL_DestroyWindow(h->window);
-                h->window = NULL;
-            }
+            destroy_host_window(h);
             if (h->sdl_vulkan_loaded) {
                 SDL_Vulkan_UnloadLibrary();
                 h->sdl_vulkan_loaded = false;
@@ -504,7 +580,7 @@ static ush_status init_host_governor_and_cores(ush_host *h, const ush_host_confi
     return ok ? USH_OK : USH_ERR_UNAVAILABLE;
 }
 
-ush_status ush_host_open(const ush_host_config *cfg, ush_host **out) {
+ush_status ush_host_open_v2(const ush_host_config *cfg, ush_host **out) {
     ush_host_drain_pending_sdl_teardowns();
     if (cfg == NULL || out == NULL || cfg->width <= 0 || cfg->height <= 0) {
         return USH_ERR_INVALID_ARG;
@@ -542,6 +618,9 @@ ush_status ush_host_open(const ush_host_config *cfg, ush_host **out) {
     h->draw_pixel_w = h->pixel_w;
     h->draw_pixel_h = h->pixel_h;
     h->drawable = !ush_host_window_is_hidden(h->window);
+    h->clock_open_ns = ush_host_now_ns();
+    h->hidden_since_ns = h->drawable ? 0U : h->clock_open_ns;
+    h->blur = (ush_blur_stage){.geometry_gen = 1U, .logical_w = h->logical_w, .logical_h = h->logical_h};
     h->focused = h->window != NULL ? (SDL_GetWindowFlags(h->window) & SDL_WINDOW_INPUT_FOCUS) != 0U : true;
     h->refresh_hz = query_window_refresh_hz(h->window);
     atomic_store_explicit(&h->drawable_snapshot, h->drawable, memory_order_release);
@@ -724,6 +803,9 @@ static void destroy_host_resources(ush_host *h, bool touch_sdl, ush_host_destroy
     ush_host_destroyed_fn dfn = h->destroyed_fn;
     void *dud = h->destroyed_user_data;
     ush_host_close_backend_on_worker(h);
+    if (h->see_through != NULL) {
+        drop_see_through(h, USH_SEE_THROUGH_OFF);
+    }
     if (h->measure_core != NULL) {
         umber_close(h->measure_core);
         h->measure_core = NULL;
@@ -738,10 +820,7 @@ static void destroy_host_resources(ush_host *h, bool touch_sdl, ush_host_destroy
     h->wsi_teardown = NULL;
     if (touch_sdl) {
         destroy_sdl_presenter(h);
-        if (h->window != NULL) {
-            SDL_DestroyWindow(h->window);
-            h->window = NULL;
-        }
+        destroy_host_window(h);
         if (h->sdl_vulkan_loaded) {
             SDL_Vulkan_UnloadLibrary();
             h->sdl_vulkan_loaded = false;
@@ -786,12 +865,15 @@ void ush_host_close(ush_host *h) {
     ush_sdl_teardown local_sdl = {0};
     bool detached_non_wsi_sdl = false;
     if (h->rt != NULL) {
+        if (h->see_through != NULL) {
+            (void)atomic_fetch_add_explicit(&h->present_gen, 1U, memory_order_acq_rel);
+        }
         ush_render_thread *rt = h->rt;
         bool was_wsi_direct = h->wsi_direct;
         uint64_t close_ns = h->close_timeout_ns > 0U ? h->close_timeout_ns : USH_HOST_DEFAULT_CLOSE_TIMEOUT_NS;
         ush_sdl_teardown *host_wsi_td = NULL;
         if (was_wsi_direct) {
-            if (h->window != NULL) {
+            if (h->window != NULL && h->see_through == NULL) {
                 SDL_HideWindow(h->window);
             }
             host_wsi_td = h->wsi_teardown;
@@ -907,6 +989,11 @@ static bool publish_geometry_if_changed(ush_host *h, const ush_geometry_snapshot
     clear_staged_pixels(h);
     uint64_t next_gen = atomic_fetch_add_explicit(&h->geometry_gen, UINT64_C(1), memory_order_acq_rel) + UINT64_C(1);
     h->stats.geometry_gen = next_gen;
+    if (h->see_through != NULL) {
+        pthread_mutex_lock(&h->staging.mu);
+        h->blur = (ush_blur_stage){.geometry_gen = next_gen, .logical_w = h->logical_w, .logical_h = h->logical_h};
+        pthread_mutex_unlock(&h->staging.mu);
+    }
     if (h->rt != NULL) {
         ush_rt_on_geometry_change(h->rt, h->pixel_w, h->pixel_h, next_gen);
     }
@@ -1025,6 +1112,12 @@ void ush_host_set_draw_exec_hook(ush_host *h, ush_draw_exec_fn fn, void *user_da
     h->draw_exec_user_data = user_data;
 }
 
+void ush_host_test_skip_next_frame(ush_host *h) {
+    if (is_owner_thread(h)) {
+        h->test_skip_next_frame = true;
+    }
+}
+
 void ush_host_set_present_blit_hook(ush_host *h, ush_present_blit_fn fn, void *user_data) {
     if (h == NULL) {
         return;
@@ -1094,10 +1187,21 @@ ush_status ush_host_resize(ush_host *h, int width, int height) {
     return USH_OK;
 }
 
+static void sync_hidden_clock(ush_host *h, bool drawable) {
+    uint64_t now = ush_host_now_ns();
+    if (!drawable) {
+        h->hidden_since_ns = now;
+    } else {
+        h->hidden_total_ns += now - h->hidden_since_ns;
+        h->hidden_since_ns = 0U;
+    }
+}
+
 static void set_host_drawable(ush_host *h, bool next_drawable) {
     if (h->drawable == next_drawable) {
         return;
     }
+    sync_hidden_clock(h, next_drawable);
     h->drawable = next_drawable;
     atomic_store_explicit(&h->drawable_snapshot, next_drawable, memory_order_release);
     uint64_t next_pgen = atomic_fetch_add_explicit(&h->present_gen, UINT64_C(1), memory_order_acq_rel) + UINT64_C(1);
@@ -1285,6 +1389,65 @@ bool ush_host_is_drawable(const ush_host *h) {
         return !ush_host_window_is_hidden(h->window);
     }
     return atomic_load_explicit(&h->drawable_snapshot, memory_order_acquire);
+}
+
+uint64_t ush_host_visible_clock_ns(const ush_host *h) {
+    if (h == NULL) {
+        return 0U;
+    }
+    uint64_t visible_until = h->hidden_since_ns != 0U ? h->hidden_since_ns : ush_host_now_ns();
+    return visible_until - h->clock_open_ns - h->hidden_total_ns;
+}
+
+uint64_t ush_host_hidden_ns(const ush_host *h) {
+    if (h == NULL) {
+        return 0U;
+    }
+    uint64_t hidden_now = h->hidden_since_ns != 0U ? ush_host_now_ns() - h->hidden_since_ns : 0U;
+    return h->hidden_total_ns + hidden_now;
+}
+
+ush_see_through_state ush_host_see_through_state(const ush_host *h) {
+    return h != NULL ? atomic_load(&h->see_through_state) : USH_SEE_THROUGH_OFF;
+}
+
+bool ush_host_is_transparent(const ush_host *h) {
+    return h != NULL && h->see_through != NULL;
+}
+
+ush_status ush_host_set_blur_regions(ush_host *h, const ush_blur_rect *rects, uint32_t count) {
+    if (h == NULL || count > USH_BLUR_MAX_REGIONS || (count > 0U && rects == NULL)) {
+        return USH_ERR_INVALID_ARG;
+    }
+    for (uint32_t i = 0U; i < count; i++) {
+        if (rects[i].width <= 0 || rects[i].height <= 0) {
+            return USH_ERR_INVALID_ARG;
+        }
+    }
+    if (!is_owner_thread(h)) {
+        return USH_ERR_DENIED;
+    }
+    if (!ush_host_is_transparent(h)) {
+        return USH_ERR_UNAVAILABLE;
+    }
+    pthread_mutex_lock(&h->staging.mu);
+    h->blur.count = count;
+    if (count > 0U) {
+        memcpy(h->blur.rects, rects, (size_t)count * sizeof *rects);
+    }
+    pthread_mutex_unlock(&h->staging.mu);
+    return USH_OK;
+}
+
+static const ush_blur_stage *copy_blur_stage(ush_host *h, ush_blur_stage *copy) {
+    if (h->see_through == NULL) {
+        return NULL;
+    }
+    pthread_mutex_lock(&h->staging.mu);
+    *copy = h->blur;
+    copy->present_gen = atomic_load_explicit(&h->present_gen, memory_order_acquire);
+    pthread_mutex_unlock(&h->staging.mu);
+    return copy;
 }
 
 bool ush_host_is_focused(const ush_host *h) {
@@ -1886,8 +2049,49 @@ static void handle_offscreen_vk_present(ush_host *h, umber_record *rec, uint64_t
     out->glass_mode = (int)h->active_glass_mode;
 }
 
+typedef struct blur_draw_ctx {
+    ush_host *host;
+    const ush_blur_stage *blur;
+    uint64_t expected_gen;
+    bool staged;
+} blur_draw_ctx;
+
+static bool draw_blur_pre_acquire(void *data) {
+    blur_draw_ctx *ctx = data;
+    ush_host *h = ctx->host;
+    const ush_blur_stage *blur = ctx->blur;
+    if (ush_host_geometry_gen(h) != ctx->expected_gen ||
+        atomic_load_explicit(&h->present_gen, memory_order_acquire) != blur->present_gen) {
+        return true;
+    }
+    if (!ctx->staged) {
+        /* Effect and opaque-region requests take effect on the WSI surface commit. */
+        uint32_t count = blur->geometry_gen == ctx->expected_gen ? blur->count : 0U;
+        (void)ush_see_through_update(h->see_through, blur->rects, count, blur->logical_w, blur->logical_h);
+        atomic_store(&h->see_through_state, ush_see_through_state_get(h->see_through));
+        ctx->staged = true;
+    }
+    return false;
+}
+
+static int draw_vk_with_stage(ush_host *h, const umber_frame *frame, umber_record *rec, uint64_t expected_gen,
+                              const ush_blur_stage *blur) {
+    draw_stale_ctx stale_ctx = {.geometry_gen = &h->geometry_gen, .expected = expected_gen};
+    blur_draw_ctx blur_ctx = {.host = h, .blur = blur, .expected_gen = expected_gen};
+    if (blur != NULL) {
+        umber_target_set_stale_check(h->vk_target, draw_blur_pre_acquire, &blur_ctx);
+    } else if (expected_gen != 0U) {
+        umber_target_set_stale_check(h->vk_target, draw_geometry_is_stale, &stale_ctx);
+    }
+    int ok = umber_draw(h->vk_core, h->vk_target, frame, rec);
+    if (blur != NULL || expected_gen != 0U) {
+        umber_target_set_stale_check(h->vk_target, NULL, NULL);
+    }
+    return ok;
+}
+
 static void draw_vulkan_exec(ush_host *h, const umber_frame *frame, uint64_t expected_geometry_gen, uint64_t t0,
-                             ush_draw_outcome *out) {
+                             const ush_blur_stage *blur, ush_draw_outcome *out) {
     uint64_t prev_gpu_ns = 0U;
     bool prev_overrun = false;
     bool tracking = h->wsi_direct && (h->enable_governor || h->gpu_timing_enabled);
@@ -1913,14 +2117,11 @@ static void draw_vulkan_exec(ush_host *h, const umber_frame *frame, uint64_t exp
         umber_target_capture(h->vk_target);
     }
 
-    draw_stale_ctx stale_ctx = {.geometry_gen = &h->geometry_gen, .expected = expected_geometry_gen};
-    if (expected_geometry_gen != UINT64_C(0)) {
-        umber_target_set_stale_check(h->vk_target, draw_geometry_is_stale, &stale_ctx);
+    if (h->prepare_cold_frame) {
+        h->prepare_cold_frame = false;
+        (void)umber_prepare(h->vk_core, frame);
     }
-    int draw_ok = umber_draw(h->vk_core, h->vk_target, frame, rec);
-    if (expected_geometry_gen != UINT64_C(0)) {
-        umber_target_set_stale_check(h->vk_target, NULL, NULL);
-    }
+    int draw_ok = draw_vk_with_stage(h, frame, rec, expected_geometry_gen, blur);
     if (!draw_ok) {
         populate_vk_error(h, out, "umber_draw failed");
         umber_forget_record(h->vk_core, rec);
@@ -1948,7 +2149,7 @@ static void draw_vulkan_exec(ush_host *h, const umber_frame *frame, uint64_t exp
 }
 
 void ush_host_draw_frame_exec(ush_host *h, const umber_frame *frame, uint64_t expected_geometry_gen,
-                              ush_draw_outcome *out) {
+                              const ush_blur_stage *blur, ush_draw_outcome *out) {
     *out = (ush_draw_outcome){
         .glass_mode = (int)h->active_glass_mode,
     };
@@ -1958,7 +2159,7 @@ void ush_host_draw_frame_exec(ush_host *h, const umber_frame *frame, uint64_t ex
     }
     uint64_t t0 = ush_host_now_ns();
     if (h->vulkan_active && h->vk_core != NULL && h->vk_target != NULL) {
-        draw_vulkan_exec(h, frame, expected_geometry_gen, t0, out);
+        draw_vulkan_exec(h, frame, expected_geometry_gen, t0, blur, out);
         return;
     }
     if (expected_geometry_gen != UINT64_C(0)) {
@@ -2062,8 +2263,16 @@ ush_status ush_host_submit_frame_for_geometry(ush_host *h, const umber_frame *fr
         }
         return USH_OK;
     }
+    ush_blur_stage blur_copy;
+    const ush_blur_stage *blur = copy_blur_stage(h, &blur_copy);
+    bool test_skip = h->test_skip_next_frame;
     if (h->rt != NULL) {
-        return ush_rt_submit_frame(h->rt, frame, geom->pixel_w, geom->pixel_h, geom->geometry_gen);
+        ush_status status =
+            ush_rt_submit_frame(h->rt, frame, geom->pixel_w, geom->pixel_h, geom->geometry_gen, blur, test_skip);
+        if (test_skip && status == USH_OK) {
+            h->test_skip_next_frame = false;
+        }
+        return status;
     }
 
     if (h->draw_pixel_w != geom->pixel_w || h->draw_pixel_h != geom->pixel_h) {
@@ -2076,8 +2285,12 @@ ush_status ush_host_submit_frame_for_geometry(ush_host *h, const umber_frame *fr
     }
     h->draw_present_gen = atomic_load_explicit(&h->present_gen, memory_order_acquire);
     h->stats.submitted_frames++;
-    ush_draw_outcome out = {0};
-    ush_host_draw_frame_exec(h, frame, geom->geometry_gen, &out);
+    ush_draw_outcome out = {.ok = test_skip, .skipped = test_skip, .glass_mode = (int)h->active_glass_mode};
+    if (test_skip) {
+        h->test_skip_next_frame = false;
+    } else {
+        ush_host_draw_frame_exec(h, frame, geom->geometry_gen, blur, &out);
+    }
     if (out.stale_dropped) {
         h->stats.stale_frame_drops++;
         notify_sync_wake(h, (uint32_t)USH_WAKE_REDRAW, out.stale_latest_gen);
@@ -2381,7 +2594,7 @@ void ush_host_clear_glass_override(ush_host *h) {
 }
 
 static ush_status capture_vulkan_rgba_exec(ush_host *h, const umber_frame *frame, uint8_t **out_rgba, int *out_w,
-                                           int *out_h, ush_draw_outcome *out_err) {
+                                           int *out_h, const ush_blur_stage *blur, ush_draw_outcome *out_err) {
     ush_host_poll_pending_records(h, NULL, NULL);
     int cap_fmt = 0;
     if (h->wsi_direct) {
@@ -2395,7 +2608,7 @@ static ush_status capture_vulkan_rgba_exec(ush_host *h, const umber_frame *frame
 
     umber_record *rec = &h->capture_record;
     memset(rec, 0, sizeof *rec);
-    if (!umber_draw(h->vk_core, h->vk_target, frame, rec)) {
+    if (!draw_vk_with_stage(h, frame, rec, blur != NULL ? blur->geometry_gen : 0U, blur)) {
         if (out_err != NULL) {
             populate_vk_error(h, out_err, "umber_draw failed");
         }
@@ -2456,7 +2669,7 @@ static ush_status capture_vulkan_rgba_exec(ush_host *h, const umber_frame *frame
 }
 
 ush_status ush_host_capture_exec(ush_host *h, const umber_frame *frame, int pixel_w, int pixel_h, uint8_t **out_rgba,
-                                 int *out_w, int *out_h, ush_draw_outcome *out_err) {
+                                 int *out_w, int *out_h, const ush_blur_stage *blur, ush_draw_outcome *out_err) {
     if (out_err != NULL) {
         *out_err = (ush_draw_outcome){0};
     }
@@ -2472,7 +2685,7 @@ ush_status ush_host_capture_exec(ush_host *h, const umber_frame *frame, int pixe
         }
     }
     if (h->vulkan_active && h->vk_core != NULL && h->vk_target != NULL) {
-        return capture_vulkan_rgba_exec(h, frame, out_rgba, out_w, out_h, out_err);
+        return capture_vulkan_rgba_exec(h, frame, out_rgba, out_w, out_h, blur, out_err);
     }
     if (h->cpu != NULL) {
         if ((size_t)pixel_w > SIZE_MAX / 4U / (size_t)pixel_h) {
@@ -2511,7 +2724,9 @@ ush_status ush_host_capture_rgba_timeout(ush_host *h, const umber_frame *frame, 
     if (is_owner_thread(h)) {
         reconcile_live_visibility(h);
     }
-    return ush_rt_capture_rgba(h->rt, frame, timeout_ns, &deadline, out_rgba, out_w, out_h);
+    ush_blur_stage blur_copy;
+    const ush_blur_stage *blur = copy_blur_stage(h, &blur_copy);
+    return ush_rt_capture_rgba(h->rt, frame, timeout_ns, &deadline, blur, out_rgba, out_w, out_h);
 }
 
 ush_status ush_host_capture_rgba(ush_host *h, const umber_frame *frame, uint8_t **out_rgba, int *out_w, int *out_h) {
@@ -2529,7 +2744,9 @@ ush_status ush_host_capture_rgba(ush_host *h, const umber_frame *frame, uint8_t 
         return USH_ERR_UNAVAILABLE;
     }
     ush_draw_outcome cap_err = {0};
-    ush_status st = ush_host_capture_exec(h, frame, h->pixel_w, h->pixel_h, out_rgba, out_w, out_h, &cap_err);
+    ush_blur_stage blur_copy;
+    const ush_blur_stage *blur = copy_blur_stage(h, &blur_copy);
+    ush_status st = ush_host_capture_exec(h, frame, h->pixel_w, h->pixel_h, out_rgba, out_w, out_h, blur, &cap_err);
     if (st != USH_OK && (cap_err.backend_lost || cap_err.surface_lost)) {
         record_sync_failure(h, cap_err.error, cap_err.backend_lost, cap_err.surface_lost, (uint32_t)USH_WAKE_NONE);
     }
@@ -2619,4 +2836,47 @@ void ush_host_stats_get(const ush_host *h, ush_host_stats *out) {
     *out = h->stats;
     out->geometry_gen = ush_host_geometry_gen(h);
     out->present_gen = atomic_load_explicit(&h->present_gen, memory_order_acquire);
+}
+
+#undef ush_host_config_default
+#undef ush_host_open
+
+typedef struct host_config_v1 {
+    const char *title;
+    int width;
+    int height;
+    ush_backend_kind backend;
+    ush_present_mode present_mode;
+    bool offscreen;
+    bool resizable;
+    bool use_render_thread;
+    bool enable_governor;
+    uint64_t frame_budget_ns;
+    const umber_face *faces;
+    size_t face_count;
+    umber_text_optics text_optics;
+    uint32_t max_pending_uploads;
+    size_t max_pending_upload_bytes;
+} host_config_v1;
+
+static_assert(offsetof(host_config_v1, max_pending_upload_bytes) == offsetof(ush_host_config, max_pending_upload_bytes),
+              "host config ABI prefix");
+
+host_config_v1 ush_host_config_default(void);
+ush_status ush_host_open(const host_config_v1 *cfg, ush_host **out);
+
+host_config_v1 ush_host_config_default(void) {
+    ush_host_config cfg = ush_host_config_default_v2();
+    host_config_v1 old = {0};
+    memcpy(&old, &cfg, offsetof(ush_host_config, transparent));
+    return old;
+}
+
+ush_status ush_host_open(const host_config_v1 *cfg, ush_host **out) {
+    if (cfg == NULL) {
+        return ush_host_open_v2(NULL, out);
+    }
+    ush_host_config expanded = {0};
+    memcpy(&expanded, cfg, offsetof(ush_host_config, transparent));
+    return ush_host_open_v2(&expanded, out);
 }

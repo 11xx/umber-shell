@@ -90,6 +90,9 @@ typedef struct ush_host_config {
     umber_text_optics text_optics;
     uint32_t max_pending_uploads;
     size_t max_pending_upload_bytes;
+    bool transparent; /* request Wayland blur and premultiplied Vulkan window alpha */
+    const char *pipeline_cache_dir; /* existing directory, borrowed during open */
+    bool prepare_cold_frame; /* prewarm the first submitted Vulkan frame before drawing it */
 } ush_host_config;
 
 typedef struct ush_host_stats {
@@ -156,8 +159,11 @@ static inline float ush_snap_font_px(float logical_px, float density) {
 float ush_snap_text_scale(float raw_density, float max_logical_extent, float previous_scale);
 
 /* Host lifecycle, HiDPI metrics, visibility state, submission, and readback. */
-ush_host_config ush_host_config_default(void);
-ush_status ush_host_open(const ush_host_config *cfg, ush_host **out);
+/* Config-bearing entry points select the ABI for this header's struct layout. */
+ush_host_config ush_host_config_default_v2(void);
+ush_status ush_host_open_v2(const ush_host_config *cfg, ush_host **out);
+#define ush_host_config_default ush_host_config_default_v2
+#define ush_host_open ush_host_open_v2
 void ush_host_close(ush_host *h);
 
 void ush_host_size(const ush_host *h, int *out_logical_w, int *out_logical_h, int *out_pixel_w, int *out_pixel_h);
@@ -177,6 +183,12 @@ bool ush_host_observe_window_event(ush_host *h, const SDL_Event *ev, bool *out_n
  * staged UI-thread present and retired SDL teardowns. Returns true when drawable. */
 bool ush_host_begin_frame(ush_host *h, ush_geometry_snapshot *out_geom);
 bool ush_host_is_drawable(const ush_host *h);
+/* Owner-thread clocks since open, updated by visibility events and begin_frame.
+ * Only the clock for the current visibility advances. */
+uint64_t ush_host_visible_clock_ns(const ush_host *h);
+uint64_t ush_host_hidden_ns(const ush_host *h);
+/* Uses SDL's current native identifier. Clears OUT on failure when CAP is nonzero. */
+bool ush_host_format_portal_parent(SDL_Window *window, char *out, size_t cap);
 bool ush_host_is_focused(const ush_host *h);
 bool ush_host_take_cancel_interaction(ush_host *h);
 bool ush_host_has_pending_retry(const ush_host *h);
@@ -247,10 +259,12 @@ typedef enum ush_see_through_state {
     USH_SEE_THROUGH_NO_PROTOCOL,
     USH_SEE_THROUGH_NO_BLUR,
     USH_SEE_THROUGH_ON,
+    USH_SEE_THROUGH_NO_ALPHA,
 } ush_see_through_state;
 
 enum {
-    USH_SEE_THROUGH_STATE_COUNT = USH_SEE_THROUGH_ON + 1,
+    USH_SEE_THROUGH_STATE_COUNT = USH_SEE_THROUGH_NO_ALPHA + 1,
+    USH_BLUR_MAX_REGIONS = 32,
 };
 
 typedef struct ush_blur_rect {
@@ -259,6 +273,13 @@ typedef struct ush_blur_rect {
     int32_t width;
     int32_t height;
 } ush_blur_rect;
+
+ush_see_through_state ush_host_see_through_state(const ush_host *h);
+bool ush_host_is_transparent(const ush_host *h);
+/* Owner-thread staging for subsequent frames of the current geometry generation.
+ * Copies logical surface rectangles. A zero count clears blur. Returns
+ * USH_ERR_UNAVAILABLE on opaque hosts. Restage after a geometry change. */
+ush_status ush_host_set_blur_regions(ush_host *h, const ush_blur_rect *rects, uint32_t count);
 
 ush_status ush_see_through_open(bool enabled, ush_see_through **out);
 void ush_see_through_close(ush_see_through *st);

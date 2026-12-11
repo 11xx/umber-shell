@@ -1,7 +1,7 @@
 #ifndef USH_HOST_INTERNAL_H
 #define USH_HOST_INTERNAL_H
 
-#include <umber-shell/host.h>
+#include <umber-shell/host_testing.h>
 
 #include <pthread.h>
 #include <stdatomic.h>
@@ -91,6 +91,15 @@ typedef struct ush_present_staging {
     bool ready;
 } ush_present_staging;
 
+typedef struct ush_blur_stage {
+    uint64_t geometry_gen;
+    uint64_t present_gen;
+    int logical_w;
+    int logical_h;
+    uint32_t count;
+    ush_blur_rect rects[USH_BLUR_MAX_REGIONS];
+} ush_blur_stage;
+
 struct ush_host {
     ush_backend_kind requested_backend;
     ush_present_mode present_mode;
@@ -112,6 +121,9 @@ struct ush_host {
     int sdl_tex_h;
     bool sdl_renderer_failed;
     ush_sdl_teardown *wsi_teardown;
+    ush_see_through *see_through;
+    _Atomic ush_see_through_state see_through_state;
+    ush_blur_stage blur;
 
     pthread_t owner_thread;
     int logical_w;
@@ -133,6 +145,9 @@ struct ush_host {
     _Atomic uint32_t wake_flags;
     _Atomic uint64_t image_retire_seq;
     bool drawable;
+    uint64_t clock_open_ns;
+    uint64_t hidden_since_ns;
+    uint64_t hidden_total_ns;
     bool offscreen_hidden;
     bool focused;
     bool cancel_interaction_pending;
@@ -149,6 +164,7 @@ struct ush_host {
     void *poll_record_user_data;
     ush_draw_exec_fn draw_exec_fn;
     void *draw_exec_user_data;
+    bool test_skip_next_frame;
     ush_present_blit_fn present_blit_fn;
     void *present_blit_user_data;
     ush_host_destroyed_fn destroyed_fn;
@@ -165,6 +181,7 @@ struct ush_host {
     ush_present_staging staging;
 
     bool vulkan_active;
+    bool prepare_cold_frame;
     bool wsi_direct;
     umber_text_optics text_optics;
 
@@ -222,9 +239,9 @@ void ush_host_discard_pending_records(ush_host *h);
 bool ush_host_enqueue_pending_record(ush_host *h, const umber_record *rec, uint32_t lenses, uint64_t policy_epoch,
                                      uint64_t device_generation);
 void ush_host_draw_frame_exec(ush_host *h, const umber_frame *frame, uint64_t expected_geometry_gen,
-                              ush_draw_outcome *out);
+                              const ush_blur_stage *blur, ush_draw_outcome *out);
 ush_status ush_host_capture_exec(ush_host *h, const umber_frame *frame, int pixel_w, int pixel_h, uint8_t **out_rgba,
-                                 int *out_w, int *out_h, ush_draw_outcome *out_err);
+                                 int *out_w, int *out_h, const ush_blur_stage *blur, ush_draw_outcome *out_err);
 void ush_host_populate_resize_error(ush_host *h, ush_draw_outcome *out);
 void ush_host_record_stats_outcome(ush_host_stats *stats, const ush_draw_outcome *out);
 void ush_host_close_backend_on_worker(ush_host *h);
@@ -246,9 +263,10 @@ ush_status ush_rt_open(ush_host *h, ush_render_thread **out);
 bool ush_rt_close(ush_render_thread *rt, uint64_t timeout_ns, ush_sdl_teardown *abandoned_wsi_td);
 bool ush_rt_is_worker_thread(const ush_render_thread *rt);
 ush_status ush_rt_submit_frame(ush_render_thread *rt, const umber_frame *frame, int pixel_w, int pixel_h,
-                               uint64_t geometry_gen);
+                               uint64_t geometry_gen, const ush_blur_stage *blur, bool test_skip);
 ush_status ush_rt_capture_rgba(ush_render_thread *rt, const umber_frame *frame, uint64_t timeout_ns,
-                               const struct timespec *deadline, uint8_t **out_rgba, int *out_w, int *out_h);
+                               const struct timespec *deadline, const ush_blur_stage *blur, uint8_t **out_rgba,
+                               int *out_w, int *out_h);
 ush_status ush_rt_wait_idle_timeout(ush_render_thread *rt, uint64_t timeout_ns);
 ush_status ush_rt_set_image(ush_render_thread *rt, uint32_t slot, int width, int height, const uint8_t *rgba);
 void ush_rt_drop_image(ush_render_thread *rt, uint32_t slot);

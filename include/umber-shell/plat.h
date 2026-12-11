@@ -57,6 +57,11 @@ typedef struct ush_portal_appearance {
     uint32_t accent_rgba;
     bool has_wheel_scroll_lines;
     int32_t wheel_scroll_lines;
+    bool initial_read_done;
+    bool has_reduced_motion;
+    bool reduced_motion;
+    bool has_reduced_transparency;
+    bool reduced_transparency;
 } ush_portal_appearance;
 
 typedef enum ush_file_dialog_kind {
@@ -77,6 +82,7 @@ typedef struct ush_file_dialog_request {
     const ush_file_filter *filters;
     size_t filter_count;
     bool multiple;
+    bool allow_zenity_fallback; /* try Zenity if the portal cannot start this request */
 } ush_file_dialog_request;
 
 typedef struct ush_file_dialog_result {
@@ -91,11 +97,18 @@ ush_status ush_portal_open(ush_portal **out);
 ush_status ush_portal_open_with_config(const ush_portal_config *cfg, ush_portal **out);
 void ush_portal_close(ush_portal *p);
 bool ush_portal_is_available(const ush_portal *p);
+/* True once initial settings discovery finishes, including on a partial or unavailable portal.
+ * Settings disabled in the config are considered complete at open. */
+bool ush_portal_initial_read_done(const ush_portal *p);
 
-bool ush_portal_appearance_get(ush_portal *p, ush_portal_appearance *out);
-bool ush_portal_poll_appearance(ush_portal *p, ush_portal_appearance *out);
+/* Struct-bearing entry points select the ABI for this header's struct layouts. */
+bool ush_portal_appearance_get_v2(ush_portal *p, ush_portal_appearance *out);
+bool ush_portal_poll_appearance_v2(ush_portal *p, ush_portal_appearance *out);
+#define ush_portal_appearance_get ush_portal_appearance_get_v2
+#define ush_portal_poll_appearance ush_portal_poll_appearance_v2
 
-ush_status ush_portal_file_dialog_start(ush_portal *p, const ush_file_dialog_request *req);
+ush_status ush_portal_file_dialog_start_v2(ush_portal *p, const ush_file_dialog_request *req);
+#define ush_portal_file_dialog_start ush_portal_file_dialog_start_v2
 void ush_portal_file_dialog_cancel(ush_portal *p);
 bool ush_portal_file_dialog_poll(ush_portal *p, ush_file_dialog_result *out);
 void ush_file_dialog_result_deinit(ush_file_dialog_result *res);

@@ -7,7 +7,6 @@
 #include <string.h>
 
 enum {
-    USH_BLUR_MAX_REGIONS = 32,
     WL_MARSHAL_FLAG_DESTROY = 1,
     WL_DISPLAY_GET_REGISTRY = 1,
     WL_REGISTRY_BIND = 0,
@@ -366,9 +365,7 @@ bool ush_see_through_update(ush_see_through *st, const ush_blur_rect *regions, u
         return false;
     }
     (void)st->wl.display_dispatch_queue_pending(st->display, st->queue);
-    if (st->state == USH_SEE_THROUGH_ON && (st->capabilities & (uint32_t)BG_CAPABILITY_BLUR) == 0U) {
-        st->state = USH_SEE_THROUGH_NO_BLUR;
-    }
+    st->state = (st->capabilities & BG_CAPABILITY_BLUR) != 0U ? USH_SEE_THROUGH_ON : USH_SEE_THROUGH_NO_BLUR;
     if (st->state != USH_SEE_THROUGH_ON) {
         count = 0U;
     }

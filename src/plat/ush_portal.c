@@ -3,12 +3,19 @@
 #include "ush_plat_internal.h"
 
 #include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <math.h>
+#include <poll.h>
 #include <pthread.h>
+#include <signal.h>
+#include <spawn.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
 typedef struct dbus_conn dbus_conn;
 typedef struct dbus_msg dbus_msg;
@@ -51,6 +58,7 @@ enum {
 #define PORTAL_OBJ "/org/freedesktop/portal/desktop"
 #define PORTAL_SETTINGS "org.freedesktop.portal.Settings"
 #define PORTAL_APPEARANCE "org.freedesktop.appearance"
+#define PORTAL_GNOME "org.gnome.desktop.interface"
 #define PORTAL_KDE "org.kde.kdeglobals.KDE"
 #define PORTAL_CHOOSER "org.freedesktop.portal.FileChooser"
 #define PORTAL_REQUEST "org.freedesktop.portal.Request"
@@ -98,6 +106,7 @@ typedef struct dialog_job {
     owned_filter *filters;
     size_t filter_count;
     bool multiple;
+    bool allow_zenity_fallback;
 } dialog_job;
 
 struct ush_portal {
@@ -111,6 +120,7 @@ struct ush_portal {
     bool settings_started;
     bool stop_requested;
     atomic_bool available;
+    atomic_bool initial_read_done;
     bool has_appearance;
     bool appearance_dirty;
     ush_portal_appearance appearance;
@@ -286,59 +296,172 @@ static int32_t parse_wheel_lines(const dbus_api *api, dbus_iter *args) {
     return (int32_t)lines;
 }
 
-static void apply_setting(ush_portal *p, const dbus_api *api, const char *space, const char *key, dbus_iter args) {
+typedef enum setting_id {
+    SETTING_SCHEME,
+    SETTING_ACCENT,
+    SETTING_WHEEL_LINES,
+    SETTING_MOTION,
+    SETTING_TRANSPARENCY,
+    SETTING_GNOME_ANIMATIONS,
+    SETTING_GNOME_TRANSPARENCY,
+    SETTING_KDE_ANIMATION_FACTOR,
+    SETTING_KDE_TRANSPARENCY,
+    SETTING_COUNT,
+} setting_id;
+
+static const struct setting_key {
+    const char *space;
+    const char *key;
+} setting_keys[SETTING_COUNT] = {
+    [SETTING_SCHEME] = {PORTAL_APPEARANCE, "color-scheme"},
+    [SETTING_ACCENT] = {PORTAL_APPEARANCE, "accent-color"},
+    [SETTING_WHEEL_LINES] = {PORTAL_KDE, "WheelScrollLines"},
+    [SETTING_MOTION] = {PORTAL_APPEARANCE, "reduced-motion"},
+    [SETTING_TRANSPARENCY] = {PORTAL_APPEARANCE, "reduced-transparency"},
+    [SETTING_GNOME_ANIMATIONS] = {PORTAL_GNOME, "enable-animations"},
+    [SETTING_GNOME_TRANSPARENCY] = {PORTAL_GNOME, "reduced-transparency"},
+    [SETTING_KDE_ANIMATION_FACTOR] = {PORTAL_KDE, "AnimationDurationFactor"},
+    [SETTING_KDE_TRANSPARENCY] = {PORTAL_KDE, "ReducedTransparency"},
+};
+
+typedef enum portal_preference {
+    PREF_UNAVAILABLE,
+    PREF_OFF,
+    PREF_ON,
+} portal_preference;
+
+typedef struct portal_settings {
+    ush_portal_appearance appearance;
+    portal_preference prefs[SETTING_COUNT];
+} portal_settings;
+
+static uint32_t parse_accent(const dbus_api *api, dbus_iter *args) {
+    dbus_iter rgb;
+    api->message_iter_recurse(args, &rgb);
+    uint8_t ch[3];
+    for (size_t i = 0U; i < sizeof ch; i++) {
+        if (api->message_iter_get_arg_type(&rgb) != DBUS_T_DOUBLE) {
+            return 0U;
+        }
+        double share = -1.0;
+        api->message_iter_get_basic(&rgb, &share);
+        if (!isfinite(share) || share < 0.0 || share > 1.0) {
+            return 0U;
+        }
+        ch[i] = (uint8_t)lround(share * 255.0);
+        (void)api->message_iter_next(&rgb);
+    }
+    return ush_rgba_pack(ch[0], ch[1], ch[2], 255U);
+}
+
+static portal_preference parse_preference(const dbus_api *api, dbus_iter *args, setting_id id, int type) {
+    if (id == SETTING_KDE_ANIMATION_FACTOR) {
+        double factor = -1.0;
+        if (type == DBUS_T_DOUBLE) {
+            api->message_iter_get_basic(args, &factor);
+        } else if (type == DBUS_T_STRING) {
+            const char *value = NULL;
+            api->message_iter_get_basic(args, &value);
+            char *end = NULL;
+            if (value != NULL) {
+                double parsed = strtod(value, &end);
+                if (end != value && *end == '\0') {
+                    factor = parsed;
+                }
+            }
+        }
+        return isfinite(factor) && factor >= 0.0 ? (factor == 0.0 ? PREF_ON : PREF_OFF) : PREF_UNAVAILABLE;
+    }
+
+    bool value;
+    if (type == DBUS_T_BOOLEAN) {
+        dbus_bool raw = 0U;
+        api->message_iter_get_basic(args, &raw);
+        value = raw != 0U;
+    } else if (type == DBUS_T_UINT32 && (id == SETTING_MOTION || id == SETTING_TRANSPARENCY)) {
+        dbus_u32 raw = 0U;
+        api->message_iter_get_basic(args, &raw);
+        value = raw == 1U;
+    } else if (type == DBUS_T_STRING && id == SETTING_KDE_TRANSPARENCY) {
+        if (iter_equals_str(api, args, "true") || iter_equals_str(api, args, "1")) {
+            value = true;
+        } else if (iter_equals_str(api, args, "false") || iter_equals_str(api, args, "0")) {
+            value = false;
+        } else {
+            return PREF_UNAVAILABLE;
+        }
+    } else {
+        return PREF_UNAVAILABLE;
+    }
+    return (id == SETTING_GNOME_ANIMATIONS ? !value : value) ? PREF_ON : PREF_OFF;
+}
+
+static void apply_setting(portal_settings *settings, const dbus_api *api, setting_id id, dbus_iter args) {
     for (int depth = 0; depth < 4 && api->message_iter_get_arg_type(&args) == DBUS_T_VARIANT; depth++) {
         dbus_iter inner;
         api->message_iter_recurse(&args, &inner);
         args = inner;
     }
-    pthread_mutex_lock(&p->mu);
-    if (strcmp(space, PORTAL_KDE) == 0 && strcmp(key, "WheelScrollLines") == 0) {
-        int32_t lines = parse_wheel_lines(api, &args);
-        if (lines > 0) {
-            p->appearance.has_wheel_scroll_lines = true;
-            p->appearance.wheel_scroll_lines = lines;
-            p->has_appearance = true;
-            p->appearance_dirty = true;
-        }
-    } else if (strcmp(space, PORTAL_APPEARANCE) == 0) {
-        if (strcmp(key, "color-scheme") == 0 && api->message_iter_get_arg_type(&args) == DBUS_T_UINT32) {
+    int type = api->message_iter_get_arg_type(&args);
+    ush_portal_appearance *appearance = &settings->appearance;
+    switch (id) {
+    case SETTING_SCHEME:
+        if (type == DBUS_T_UINT32) {
             dbus_u32 scheme = 0U;
             api->message_iter_get_basic(&args, &scheme);
-            p->appearance.color_scheme = (scheme == 1U)   ? USH_COLOR_SCHEME_DARK
-                                         : (scheme == 2U) ? USH_COLOR_SCHEME_LIGHT
-                                                          : USH_COLOR_SCHEME_NO_PREFERENCE;
-            p->has_appearance = true;
-            p->appearance_dirty = true;
-        } else if (strcmp(key, "accent-color") == 0 && api->message_iter_get_arg_type(&args) == DBUS_T_STRUCT) {
-            dbus_iter rgb;
-            api->message_iter_recurse(&args, &rgb);
-            uint8_t ch[3] = {0U, 0U, 0U};
-            bool valid = true;
-            for (int i = 0; i < 3; i++) {
-                double share = -1.0;
-                if (api->message_iter_get_arg_type(&rgb) != DBUS_T_DOUBLE) {
-                    valid = false;
-                    break;
-                }
-                api->message_iter_get_basic(&rgb, &share);
-                if (!isfinite(share) || share < 0.0 || share > 1.0) {
-                    valid = false;
-                } else {
-                    ch[i] = (uint8_t)lround(share * 255.0);
-                }
-                (void)api->message_iter_next(&rgb);
-            }
-            p->appearance.has_accent = valid;
-            p->appearance.accent_rgba = valid ? ush_rgba_pack(ch[0], ch[1], ch[2], 255U) : 0U;
-            p->has_appearance = true;
-            p->appearance_dirty = true;
+            appearance->color_scheme = scheme == 1U   ? USH_COLOR_SCHEME_DARK
+                                       : scheme == 2U ? USH_COLOR_SCHEME_LIGHT
+                                                      : USH_COLOR_SCHEME_NO_PREFERENCE;
         }
+        break;
+    case SETTING_ACCENT:
+        if (type == DBUS_T_STRUCT) {
+            appearance->accent_rgba = parse_accent(api, &args);
+            appearance->has_accent = appearance->accent_rgba != 0U;
+        }
+        break;
+    case SETTING_WHEEL_LINES: {
+        int32_t lines = parse_wheel_lines(api, &args);
+        appearance->has_wheel_scroll_lines = lines > 0;
+        appearance->wheel_scroll_lines = lines > 0 ? lines : 0;
+        break;
     }
+    default:
+        settings->prefs[id] = parse_preference(api, &args, id, type);
+        break;
+    }
+}
+
+static void publish_settings(ush_portal *p, portal_settings *settings) {
+    portal_preference motion = settings->prefs[SETTING_MOTION];
+    if (motion == PREF_UNAVAILABLE) {
+        motion = settings->prefs[SETTING_GNOME_ANIMATIONS];
+    }
+    if (motion == PREF_UNAVAILABLE) {
+        motion = settings->prefs[SETTING_KDE_ANIMATION_FACTOR];
+    }
+    portal_preference transparency = settings->prefs[SETTING_TRANSPARENCY];
+    if (transparency == PREF_UNAVAILABLE) {
+        transparency = settings->prefs[SETTING_GNOME_TRANSPARENCY];
+    }
+    if (transparency == PREF_UNAVAILABLE) {
+        transparency = settings->prefs[SETTING_KDE_TRANSPARENCY];
+    }
+
+    settings->appearance.initial_read_done = true;
+    settings->appearance.has_reduced_motion = motion != PREF_UNAVAILABLE;
+    settings->appearance.reduced_motion = motion == PREF_ON;
+    settings->appearance.has_reduced_transparency = transparency != PREF_UNAVAILABLE;
+    settings->appearance.reduced_transparency = transparency == PREF_ON;
+    pthread_mutex_lock(&p->mu);
+    p->appearance = settings->appearance;
+    p->has_appearance = true;
+    p->appearance_dirty = true;
+    atomic_store(&p->initial_read_done, true);
     pthread_mutex_unlock(&p->mu);
 }
 
-static bool read_portal_setting(ush_portal *p, const dbus_api *api, dbus_conn *bus, const char *space, const char *key,
+static bool read_portal_setting(portal_settings *settings, const dbus_api *api, dbus_conn *bus, setting_id id,
                                 const char *method) {
     dbus_msg *req = api->message_new_method_call(PORTAL_SVC, PORTAL_OBJ, PORTAL_SETTINGS, method);
     if (req == NULL) {
@@ -346,15 +469,15 @@ static bool read_portal_setting(ush_portal *p, const dbus_api *api, dbus_conn *b
     }
     dbus_iter args;
     api->message_iter_init_append(req, &args);
-    (void)api->message_iter_append_basic(&args, DBUS_T_STRING, &space);
-    (void)api->message_iter_append_basic(&args, DBUS_T_STRING, &key);
+    (void)api->message_iter_append_basic(&args, DBUS_T_STRING, &setting_keys[id].space);
+    (void)api->message_iter_append_basic(&args, DBUS_T_STRING, &setting_keys[id].key);
     dbus_msg *reply = dbus_call(api, bus, req);
     if (reply == NULL) {
         return false;
     }
     bool ok = api->message_get_type(reply) == DBUS_MSG_RETURN && api->message_iter_init(reply, &args);
     if (ok) {
-        apply_setting(p, api, space, key, args);
+        apply_setting(settings, api, id, args);
     }
     api->message_unref(reply);
     return ok;
@@ -367,34 +490,38 @@ static bool portal_stop_requested(ush_portal *p) {
     return stop;
 }
 
-static void read_initial_settings(ush_portal *p, const dbus_api *api, dbus_conn *bus) {
-    if (portal_stop_requested(p)) {
-        return;
+static void read_initial_settings(ush_portal *p, portal_settings *settings, const dbus_api *api, dbus_conn *bus) {
+    *settings = (portal_settings){0};
+    for (setting_id id = SETTING_SCHEME; id < SETTING_COUNT && !portal_stop_requested(p); id++) {
+        if (!read_portal_setting(settings, api, bus, id, "ReadOne") && !portal_stop_requested(p)) {
+            (void)read_portal_setting(settings, api, bus, id, "Read");
+        }
     }
-    if (!read_portal_setting(p, api, bus, PORTAL_APPEARANCE, "color-scheme", "ReadOne") && !portal_stop_requested(p)) {
-        (void)read_portal_setting(p, api, bus, PORTAL_APPEARANCE, "color-scheme", "Read");
+    publish_settings(p, settings);
+}
+
+static void change_setting(ush_portal *p, portal_settings *settings, const dbus_api *api, const char *space,
+                           const char *key, dbus_iter args) {
+    for (setting_id id = SETTING_SCHEME; id < SETTING_COUNT; id++) {
+        if (strcmp(space, setting_keys[id].space) == 0 && strcmp(key, setting_keys[id].key) == 0) {
+            apply_setting(settings, api, id, args);
+            publish_settings(p, settings);
+            return;
+        }
     }
-    if (portal_stop_requested(p)) {
-        return;
-    }
-    if (!read_portal_setting(p, api, bus, PORTAL_APPEARANCE, "accent-color", "ReadOne") && !portal_stop_requested(p)) {
-        (void)read_portal_setting(p, api, bus, PORTAL_APPEARANCE, "accent-color", "Read");
-    }
-    if (portal_stop_requested(p)) {
-        return;
-    }
-    (void)read_portal_setting(p, api, bus, PORTAL_KDE, "WheelScrollLines", "ReadOne");
 }
 
 static void *settings_worker(void *arg) {
     ush_portal *p = arg;
     dbus_api api;
     if (!dbus_api_load(&api)) {
+        atomic_store(&p->initial_read_done, true);
         return NULL;
     }
     dbus_conn *bus = dbus_connect_private(&api, p->bus_override);
     if (bus == NULL) {
         dbus_api_unload(&api, NULL);
+        atomic_store(&p->initial_read_done, true);
         return NULL;
     }
     const char *m_set = "type='signal',sender='" PORTAL_SVC "',path='" PORTAL_OBJ "',interface='" PORTAL_SETTINGS
@@ -403,11 +530,13 @@ static void *settings_worker(void *arg) {
                         "',member='NameOwnerChanged',arg0='" PORTAL_SVC "'";
     if (!dbus_add_match(&api, bus, m_set) || !dbus_add_match(&api, bus, m_own)) {
         dbus_api_unload(&api, bus);
+        atomic_store(&p->initial_read_done, true);
         return NULL;
     }
 
     atomic_store(&p->available, true);
-    read_initial_settings(p, &api, bus);
+    portal_settings settings;
+    read_initial_settings(p, &settings, &api, bus);
 
     while (!portal_stop_requested(p) && api.connection_get_is_connected(bus)) {
         (void)api.connection_read_write(bus, 50);
@@ -424,12 +553,12 @@ static void *settings_worker(void *arg) {
                         api.message_iter_get_arg_type(&args) == DBUS_T_STRING) {
                         api.message_iter_get_basic(&args, &key);
                         if (key != NULL && api.message_iter_next(&args)) {
-                            apply_setting(p, &api, space, key, args);
+                            change_setting(p, &settings, &api, space, key, args);
                         }
                     }
                 } else if (api.message_is_signal(msg, DBUS_IFACE, "NameOwnerChanged") &&
                            iter_equals_str(&api, &args, PORTAL_SVC)) {
-                    read_initial_settings(p, &api, bus);
+                    read_initial_settings(p, &settings, &api, bus);
                 }
             }
             api.message_unref(msg);
@@ -680,6 +809,221 @@ static bool dialog_cancel_requested(ush_portal *p) {
     return cancel;
 }
 
+enum { ZENITY_MAX_OUTPUT = 1024 * 1024, ZENITY_SEPARATOR = 31 };
+
+static size_t fill_zenity_args(const dialog_job *job, const char **args, char **options) {
+    size_t n = 0U;
+    args[n++] = "zenity";
+    args[n++] = "--file-selection";
+    args[n++] = "--separator=\x1f";
+    args[n++] = "--title";
+    args[n++] = job->title != NULL && job->title[0] != '\0' ? job->title : "Choose a file";
+    if (job->kind == USH_FILE_DIALOG_SAVE_FILE) {
+        args[n++] = "--save";
+        args[n++] = "--confirm-overwrite";
+    } else if (job->kind == USH_FILE_DIALOG_OPEN_FOLDER) {
+        args[n++] = "--directory";
+    }
+    if (job->multiple) {
+        args[n++] = "--multiple";
+    }
+    if (job->parent != NULL && strncmp(job->parent, "x11:", 4U) == 0 && job->parent[4] != '\0' &&
+        strspn(job->parent + 4, "0123456789abcdefABCDEF") == strlen(job->parent + 4)) {
+        char *attach;
+        if (asprintf(&attach, "--attach=0x%s", job->parent + 4) < 0) {
+            return 0U;
+        }
+        options[0] = attach;
+        args[n++] = "--modal";
+        args[n++] = options[0];
+    }
+    for (size_t i = 0U; i < job->filter_count; i++) {
+        const owned_filter *f = &job->filters[i];
+        const char *pattern = f->pattern != NULL ? f->pattern : "*";
+        const char *prefix = strpbrk(pattern, "*?[") != NULL ? "" : "*.";
+        const char *name = f->name != NULL ? f->name : pattern;
+        char *filter;
+        if (asprintf(&filter, "--file-filter=%s | %s%s", name, prefix, pattern) < 0) {
+            return 0U;
+        }
+        options[i + 1U] = filter;
+        args[n++] = options[i + 1U];
+    }
+    return n;
+}
+
+static int spawn_zenity(const dialog_job *job, int read_end, int write_end, pid_t *pid) {
+    if (job->filter_count > SIZE_MAX / sizeof(char *) - 12U) {
+        return ENOMEM;
+    }
+    const char **args = calloc(job->filter_count + 12U, sizeof *args);
+    char **options = calloc(job->filter_count + 1U, sizeof *options);
+    int error = ENOMEM;
+    if (args != NULL && options != NULL && fill_zenity_args(job, args, options) > 0U) {
+        posix_spawn_file_actions_t actions;
+        error = posix_spawn_file_actions_init(&actions);
+        if (error == 0) {
+            error = posix_spawn_file_actions_addclose(&actions, read_end);
+            if (error == 0) {
+                error = posix_spawn_file_actions_adddup2(&actions, write_end, STDOUT_FILENO);
+            }
+            if (error == 0 && write_end != STDOUT_FILENO) {
+                error = posix_spawn_file_actions_addclose(&actions, write_end);
+            }
+            if (error == 0) {
+                /* posix_spawnp borrows argv strings for the duration of the call. */
+                char **argv = (void *)args;
+                error = posix_spawnp(pid, argv[0], &actions, NULL, argv, environ);
+            }
+            (void)posix_spawn_file_actions_destroy(&actions);
+        }
+    }
+    if (options != NULL) {
+        for (size_t i = 0U; i <= job->filter_count; i++) {
+            free(options[i]);
+        }
+    }
+    free(options);
+    free(args);
+    return error;
+}
+
+static pid_t wait_zenity(pid_t child, int *status, int flags) {
+    pid_t exited;
+    do {
+        exited = waitpid(child, status, flags);
+    } while (exited < 0 && errno == EINTR);
+    return exited;
+}
+
+static void stop_zenity(pid_t child) {
+    (void)kill(child, SIGKILL);
+    int status;
+    (void)wait_zenity(child, &status, 0);
+}
+
+static bool read_zenity_output(ush_portal *p, pid_t child, int fd, char *output, size_t *length, int *status) {
+    struct pollfd poll_out = {.fd = fd, .events = POLLIN};
+    bool eof = false;
+    while (!dialog_cancel_requested(p)) {
+        pid_t exited = wait_zenity(child, status, WNOHANG);
+        if (exited < 0) {
+            return false;
+        }
+        if (!eof) {
+            ssize_t n;
+            do {
+                n = read(fd, output + *length, ZENITY_MAX_OUTPUT + 1U - *length);
+                if (n > 0) {
+                    *length += (size_t)n;
+                    if (*length > ZENITY_MAX_OUTPUT) {
+                        break;
+                    }
+                }
+            } while (n > 0);
+            eof = n == 0;
+            if (*length > ZENITY_MAX_OUTPUT || (n < 0 && errno != EAGAIN && errno != EINTR)) {
+                if (exited == 0) {
+                    stop_zenity(child);
+                }
+                return false;
+            }
+        }
+        if (exited == child) {
+            return true;
+        }
+        (void)poll(eof ? NULL : &poll_out, eof ? 0U : 1U, 50);
+    }
+    stop_zenity(child);
+    return false;
+}
+
+static void decode_zenity_paths(ush_file_dialog_result *res, char *output, size_t length, bool multiple) {
+    if (length == 0U || memchr(output, '\0', length) != NULL) {
+        res->status = USH_ERR_IO;
+        return;
+    }
+    if (output[length - 1U] == '\n') {
+        output[--length] = '\0';
+    }
+    output[length] = '\0';
+    size_t count = 1U;
+    if (multiple) {
+        for (size_t i = 0U; i < length; i++) {
+            if (output[i] == ZENITY_SEPARATOR) {
+                count++;
+            }
+        }
+    }
+    res->paths = calloc(count, sizeof *res->paths);
+    if (res->paths == NULL) {
+        res->status = USH_ERR_NO_MEMORY;
+        return;
+    }
+    char *path = output;
+    for (size_t i = 0U; i < count; i++) {
+        char *next = multiple ? strchr(path, ZENITY_SEPARATOR) : NULL;
+        if (next != NULL) {
+            *next++ = '\0';
+        }
+        if (path[0] != '/') {
+            res->status = USH_ERR_IO;
+            break;
+        }
+        res->paths[i] = ush_plat_strdup(path);
+        if (res->paths[i] == NULL) {
+            res->status = USH_ERR_NO_MEMORY;
+            break;
+        }
+        res->path_count++;
+        path = next;
+    }
+    if (res->path_count == count) {
+        res->status = USH_OK;
+    } else {
+        ush_status failure = res->status;
+        ush_file_dialog_result_deinit(res);
+        res->status = failure;
+    }
+}
+
+static ush_file_dialog_result run_zenity(const dialog_job *job) {
+    ush_file_dialog_result res = {.status = USH_ERR_IO, .selected_filter = -1};
+    char *output = malloc(ZENITY_MAX_OUTPUT + 1U);
+    if (output == NULL) {
+        res.status = USH_ERR_NO_MEMORY;
+        return res;
+    }
+    int ends[2];
+    if (pipe2(ends, O_CLOEXEC) != 0) {
+        free(output);
+        return res;
+    }
+    pid_t child = 0;
+    int error = fcntl(ends[0], F_SETFL, O_NONBLOCK) == 0 ? spawn_zenity(job, ends[0], ends[1], &child) : errno;
+    (void)close(ends[1]);
+    if (error == 0) {
+        size_t length = 0U;
+        int status = 0;
+        if (read_zenity_output(job->owner, child, ends[0], output, &length, &status) && WIFEXITED(status)) {
+            int code = WEXITSTATUS(status);
+            if (code == 0) {
+                decode_zenity_paths(&res, output, length, job->multiple);
+            } else if (code == 1) {
+                res.status = USH_OK;
+                res.cancelled = true;
+            }
+        }
+    } else if (error == ENOENT) {
+        res.status = USH_ERR_UNAVAILABLE;
+    } else if (error == ENOMEM) {
+        res.status = USH_ERR_NO_MEMORY;
+    }
+    (void)close(ends[0]);
+    free(output);
+    return res;
+}
+
 static void *dialog_worker(void *arg) {
     dialog_job *job = arg;
     ush_portal *p = job->owner;
@@ -691,10 +1035,10 @@ static void *dialog_worker(void *arg) {
         .selected_filter = -1,
     };
 
-    dbus_api api;
+    dbus_api api = {0};
     dbus_conn *bus = NULL;
     char *req_path = NULL;
-    if (dbus_api_load(&api)) {
+    if (!p->disable_dbus && dbus_api_load(&api)) {
         bus = dbus_connect_private(&api, p->bus_override);
         if (bus != NULL) {
             req_path = send_chooser_request(&api, bus, job);
@@ -736,8 +1080,17 @@ static void *dialog_worker(void *arg) {
         }
     }
 
+    bool fallback = req_path == NULL && job->allow_zenity_fallback;
     free(req_path);
     dbus_api_unload(&api, bus);
+    if (fallback && !dialog_cancel_requested(p)) {
+        res = run_zenity(job);
+    }
+    if (job->allow_zenity_fallback && dialog_cancel_requested(p)) {
+        ush_file_dialog_result_deinit(&res);
+        res.status = USH_OK;
+        res.cancelled = true;
+    }
     free_dialog_job(job);
 
     pthread_mutex_lock(&p->mu);
@@ -757,6 +1110,7 @@ ush_status ush_portal_open_with_config(const ush_portal_config *cfg, ush_portal 
         return USH_ERR_NO_MEMORY;
     }
     atomic_init(&p->available, false);
+    atomic_init(&p->initial_read_done, false);
     p->dialog_result.selected_filter = -1;
     if (pthread_mutex_init(&p->mu, NULL) != 0) {
         free(p);
@@ -780,6 +1134,9 @@ ush_status ush_portal_open_with_config(const ush_portal_config *cfg, ush_portal 
         } else if (pthread_create(&p->settings_thread, NULL, settings_worker, p) == 0) {
             p->settings_started = true;
         }
+    }
+    if (!p->settings_started) {
+        atomic_store(&p->initial_read_done, true);
     }
     *out = p;
     return USH_OK;
@@ -817,7 +1174,11 @@ bool ush_portal_is_available(const ush_portal *p) {
     return p != NULL && atomic_load(&p->available);
 }
 
-bool ush_portal_appearance_get(ush_portal *p, ush_portal_appearance *out) {
+bool ush_portal_initial_read_done(const ush_portal *p) {
+    return p != NULL && atomic_load(&p->initial_read_done);
+}
+
+bool ush_portal_appearance_get_v2(ush_portal *p, ush_portal_appearance *out) {
     if (p == NULL || out == NULL || !p->mu_ready) {
         return false;
     }
@@ -830,7 +1191,7 @@ bool ush_portal_appearance_get(ush_portal *p, ush_portal_appearance *out) {
     return has;
 }
 
-bool ush_portal_poll_appearance(ush_portal *p, ush_portal_appearance *out) {
+bool ush_portal_poll_appearance_v2(ush_portal *p, ush_portal_appearance *out) {
     if (p == NULL || out == NULL || !p->mu_ready) {
         return false;
     }
@@ -844,11 +1205,11 @@ bool ush_portal_poll_appearance(ush_portal *p, ush_portal_appearance *out) {
     return dirty;
 }
 
-ush_status ush_portal_file_dialog_start(ush_portal *p, const ush_file_dialog_request *req) {
+ush_status ush_portal_file_dialog_start_v2(ush_portal *p, const ush_file_dialog_request *req) {
     if (p == NULL || req == NULL || (req->filters == NULL && req->filter_count > 0U)) {
         return USH_ERR_INVALID_ARG;
     }
-    if (p->disable_dbus || !ush_portal_is_available(p)) {
+    if (!req->allow_zenity_fallback && (p->disable_dbus || !ush_portal_is_available(p))) {
         return USH_ERR_UNAVAILABLE;
     }
     ush_portal_file_dialog_cancel(p);
@@ -860,6 +1221,7 @@ ush_status ush_portal_file_dialog_start(ush_portal *p, const ush_file_dialog_req
     job->owner = p;
     job->kind = req->kind;
     job->multiple = req->multiple;
+    job->allow_zenity_fallback = req->allow_zenity_fallback;
     if (req->title != NULL) {
         job->title = ush_plat_strdup(req->title);
         if (job->title == NULL) {
@@ -888,9 +1250,17 @@ ush_status ush_portal_file_dialog_start(ush_portal *p, const ush_file_dialog_req
         for (size_t i = 0U; i < req->filter_count; i++) {
             if (req->filters[i].name != NULL) {
                 job->filters[i].name = ush_plat_strdup(req->filters[i].name);
+                if (job->filters[i].name == NULL) {
+                    free_dialog_job(job);
+                    return USH_ERR_NO_MEMORY;
+                }
             }
             if (req->filters[i].pattern != NULL) {
                 job->filters[i].pattern = ush_plat_strdup(req->filters[i].pattern);
+                if (job->filters[i].pattern == NULL) {
+                    free_dialog_job(job);
+                    return USH_ERR_NO_MEMORY;
+                }
             }
         }
     }
@@ -959,4 +1329,61 @@ void ush_file_dialog_result_deinit(ush_file_dialog_result *res) {
         free(res->paths);
     }
     *res = (ush_file_dialog_result){.selected_filter = -1};
+}
+
+#undef ush_portal_appearance_get
+#undef ush_portal_poll_appearance
+#undef ush_portal_file_dialog_start
+
+typedef struct portal_appearance_v1 {
+    ush_color_scheme color_scheme;
+    bool has_accent;
+    uint32_t accent_rgba;
+    bool has_wheel_scroll_lines;
+    int32_t wheel_scroll_lines;
+} portal_appearance_v1;
+
+typedef struct file_dialog_request_v1 {
+    ush_file_dialog_kind kind;
+    const char *title;
+    const char *parent_window;
+    const ush_file_filter *filters;
+    size_t filter_count;
+    bool multiple;
+} file_dialog_request_v1;
+
+static_assert(sizeof(portal_appearance_v1) == offsetof(ush_portal_appearance, initial_read_done),
+              "portal appearance ABI prefix");
+static_assert(offsetof(file_dialog_request_v1, multiple) == offsetof(ush_file_dialog_request, multiple),
+              "file dialog request ABI prefix");
+
+bool ush_portal_appearance_get(ush_portal *p, portal_appearance_v1 *out);
+bool ush_portal_poll_appearance(ush_portal *p, portal_appearance_v1 *out);
+ush_status ush_portal_file_dialog_start(ush_portal *p, const file_dialog_request_v1 *req);
+
+bool ush_portal_appearance_get(ush_portal *p, portal_appearance_v1 *out) {
+    ush_portal_appearance snapshot;
+    if (out == NULL || !ush_portal_appearance_get_v2(p, &snapshot)) {
+        return false;
+    }
+    memcpy(out, &snapshot, sizeof *out);
+    return true;
+}
+
+bool ush_portal_poll_appearance(ush_portal *p, portal_appearance_v1 *out) {
+    ush_portal_appearance snapshot;
+    if (out == NULL || !ush_portal_poll_appearance_v2(p, &snapshot)) {
+        return false;
+    }
+    memcpy(out, &snapshot, sizeof *out);
+    return true;
+}
+
+ush_status ush_portal_file_dialog_start(ush_portal *p, const file_dialog_request_v1 *req) {
+    if (req == NULL) {
+        return ush_portal_file_dialog_start_v2(p, NULL);
+    }
+    ush_file_dialog_request expanded = {0};
+    memcpy(&expanded, req, offsetof(file_dialog_request_v1, multiple) + sizeof req->multiple);
+    return ush_portal_file_dialog_start_v2(p, &expanded);
 }

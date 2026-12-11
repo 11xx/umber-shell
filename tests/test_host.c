@@ -508,6 +508,52 @@ static void test_desktop_prepare(void) {
     SDL_Quit();
 }
 
+static void test_file_drop(void) {
+    ush_drop_batch batch = {.window_id = 5U};
+    SDL_Event begin = {.drop = {.type = SDL_EVENT_DROP_BEGIN, .windowID = 5U}};
+    SDL_Event end = {.drop = {.type = SDL_EVENT_DROP_COMPLETE, .windowID = 5U}};
+    char path[] = "/first";
+    SDL_Event file = {.drop = {.type = SDL_EVENT_DROP_FILE, .windowID = 5U, .data = path}};
+    assert(ush_drop_batch_event(&batch, &file) == USH_DROP_IGNORED);
+    assert(ush_drop_batch_event(&batch, &begin) == USH_DROP_PENDING);
+    assert(ush_drop_batch_event(&batch, &file) == USH_DROP_PENDING);
+    path[1] = 'x';
+    file.drop.windowID = 6U;
+    assert(ush_drop_batch_event(&batch, &file) == USH_DROP_IGNORED);
+    end.drop.windowID = 6U;
+    assert(ush_drop_batch_event(&batch, &end) == USH_DROP_IGNORED);
+    file.drop.windowID = 5U;
+    end.drop.windowID = 5U;
+    file.drop.data = "/second";
+    assert(ush_drop_batch_event(&batch, &file) == USH_DROP_PENDING);
+    assert(ush_drop_batch_event(&batch, &end) == USH_DROP_COMPLETE);
+    assert(batch.count == 2U && strcmp(batch.paths[0], "/first") == 0 && strcmp(batch.paths[1], "/second") == 0);
+    assert(ush_drop_batch_event(&batch, &end) == USH_DROP_IGNORED);
+    assert(ush_drop_batch_event(&batch, &begin) == USH_DROP_PENDING);
+    assert(ush_drop_batch_event(&batch, &end) == USH_DROP_CANCELLED);
+    assert(ush_drop_batch_event(&batch, &begin) == USH_DROP_PENDING);
+    assert(ush_drop_batch_event(&batch, &file) == USH_DROP_PENDING);
+    ush_drop_batch_cancel(&batch);
+    assert(ush_drop_batch_event(&batch, &file) == USH_DROP_IGNORED);
+    assert(ush_drop_batch_event(&batch, &end) == USH_DROP_IGNORED);
+
+    assert(ush_drop_batch_event(&batch, &begin) == USH_DROP_PENDING);
+    for (size_t i = 0U; i <= USH_DROP_MAX_FILES; i++) {
+        assert(ush_drop_batch_event(&batch, &file) == USH_DROP_PENDING);
+    }
+    assert(ush_drop_batch_event(&batch, &end) == USH_DROP_REJECTED && batch.count == 0U);
+    char large[USH_DROP_MAX_PATH_BYTES + 1U];
+    memset(large, 'a', sizeof large - 1U);
+    large[sizeof large - 1U] = '\0';
+    file.drop.data = large;
+    assert(ush_drop_batch_event(&batch, &begin) == USH_DROP_PENDING);
+    assert(ush_drop_batch_event(&batch, &file) == USH_DROP_PENDING);
+    file.drop.data = path;
+    assert(ush_drop_batch_event(&batch, &file) == USH_DROP_PENDING);
+    assert(ush_drop_batch_event(&batch, &end) == USH_DROP_REJECTED && batch.count == 0U);
+    ush_drop_batch_cancel(&batch);
+}
+
 static void test_windowed_hidden_focus_guard(void) {
     assert(SDL_SetHintWithPriority(SDL_HINT_VIDEO_DRIVER, "dummy", SDL_HINT_OVERRIDE));
     ush_host_config cfg = ush_host_config_default();
@@ -2026,6 +2072,7 @@ int main(void) {
     }
 
     test_desktop_prepare();
+    test_file_drop();
     test_snap_font_px();
     test_text_scale_and_isotropic_viewport();
 

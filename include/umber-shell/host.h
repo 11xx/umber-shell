@@ -49,6 +49,34 @@ ush_status ush_desktop_prepare(const ush_desktop_app *app);
 /* Requests visibility, restoration from minimized and activation. The compositor decides focus. */
 bool ush_desktop_show_raise(SDL_Window *window);
 
+enum {
+    USH_DROP_MAX_FILES = 256,
+    USH_DROP_MAX_PATH_BYTES = 4096, /* Includes the terminator. */
+};
+
+typedef enum ush_drop_result {
+    USH_DROP_IGNORED = 0,
+    USH_DROP_PENDING,
+    USH_DROP_COMPLETE,
+    USH_DROP_CANCELLED,
+    USH_DROP_REJECTED,
+} ush_drop_result;
+
+typedef struct ush_drop_batch {
+    SDL_WindowID window_id;
+    char *paths[USH_DROP_MAX_FILES];
+    size_t count;
+    bool collecting;
+    bool rejected;
+} ush_drop_batch;
+
+/* Zero a batch and set its nonzero window_id. Pass BEGIN through COMPLETE before polling again.
+ * Only COMPLETE exposes an ordered batch. Paths are owned until cancel or the next matching BEGIN.
+ * Invalid, oversized and failed copies reject the entire batch at completion. Empty drops cancel. */
+ush_drop_result ush_drop_batch_event(ush_drop_batch *batch, const SDL_Event *event);
+/* Releases paths and ignores the remainder through the next BEGIN. Preserves window_id. */
+void ush_drop_batch_cancel(ush_drop_batch *batch);
+
 typedef enum ush_backend_kind {
     USH_BACKEND_AUTO = 0,
     USH_BACKEND_VULKAN,

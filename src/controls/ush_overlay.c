@@ -43,8 +43,8 @@ void ush_overlay_stack_close(ush_overlay_stack *st) {
 }
 
 ush_status ush_overlay_stack_push(ush_overlay_stack *st, const ush_overlay_layer *layer) {
-    if (layer->id == 0U || layer->kind < USH_OVERLAY_MODAL || layer->kind > USH_OVERLAY_TOOLTIP ||
-        !valid_bounds(layer->bounds) || find_layer(st, layer->id) != SIZE_MAX) {
+    if (st == NULL || layer == NULL || layer->id == 0U || layer->kind < USH_OVERLAY_MODAL ||
+        layer->kind > USH_OVERLAY_TOOLTIP || !valid_bounds(layer->bounds) || find_layer(st, layer->id) != SIZE_MAX) {
         return USH_ERR_INVALID_ARG;
     }
     if (st->count == st->capacity) {
@@ -64,7 +64,7 @@ ush_status ush_overlay_stack_push(ush_overlay_stack *st, const ush_overlay_layer
 }
 
 bool ush_overlay_stack_pop(ush_overlay_stack *st, ush_overlay_dismissal *out_dismissal) {
-    if (st->count == 0U) {
+    if (st == NULL || st->count == 0U) {
         return false;
     }
     const ush_overlay_layer *layer = &st->layers[--st->count];
@@ -75,11 +75,11 @@ bool ush_overlay_stack_pop(ush_overlay_stack *st, ush_overlay_dismissal *out_dis
 }
 
 size_t ush_overlay_stack_count(const ush_overlay_stack *st) {
-    return st->count;
+    return st != NULL ? st->count : 0U;
 }
 
 bool ush_overlay_stack_get(const ush_overlay_stack *st, size_t index, ush_overlay_layer *out_layer) {
-    if (index >= st->count) {
+    if (st == NULL || out_layer == NULL || index >= st->count) {
         return false;
     }
     *out_layer = st->layers[index];
@@ -87,6 +87,9 @@ bool ush_overlay_stack_get(const ush_overlay_stack *st, size_t index, ush_overla
 }
 
 bool ush_overlay_stack_set_bounds(ush_overlay_stack *st, uint64_t id, ush_rect bounds) {
+    if (st == NULL) {
+        return false;
+    }
     size_t index = find_layer(st, id);
     if (index == SIZE_MAX || !valid_bounds(bounds)) {
         return false;
@@ -96,7 +99,7 @@ bool ush_overlay_stack_set_bounds(ush_overlay_stack *st, uint64_t id, ush_rect b
 }
 
 ush_overlay_click_result ush_overlay_stack_click(ush_overlay_stack *st, float x, float y) {
-    if (!isfinite(x) || !isfinite(y)) {
+    if (st == NULL || !isfinite(x) || !isfinite(y)) {
         return (ush_overlay_click_result){0};
     }
     for (size_t i = st->count; i > 0U; i--) {
@@ -123,6 +126,9 @@ ush_overlay_click_result ush_overlay_stack_click(ush_overlay_stack *st, float x,
 }
 
 bool ush_overlay_stack_suppresses_background_hover(const ush_overlay_stack *st) {
+    if (st == NULL) {
+        return false;
+    }
     for (size_t i = 0U; i < st->count; i++) {
         if (st->layers[i].suppress_background_hover) {
             return true;
@@ -132,6 +138,9 @@ bool ush_overlay_stack_suppresses_background_hover(const ush_overlay_stack *st) 
 }
 
 uint64_t ush_overlay_stack_focus_trap(const ush_overlay_stack *st) {
+    if (st == NULL) {
+        return 0U;
+    }
     for (size_t i = st->count; i > 0U; i--) {
         const ush_overlay_layer *layer = &st->layers[i - 1U];
         if (layer->trap_focus) {
@@ -215,7 +224,7 @@ static size_t cycle_index(size_t index, size_t count, bool backwards) {
 
 bool ush_menu_nav_key(ush_key_event event, const bool *disabled, size_t count, size_t *io_highlight,
                       bool *out_activate) {
-    if ((event.mods & (USH_MOD_CTRL | USH_MOD_ALT | USH_MOD_SUPER)) != 0U) {
+    if (io_highlight == NULL || (event.mods & (USH_MOD_CTRL | USH_MOD_ALT | USH_MOD_SUPER)) != 0U) {
         return false;
     }
     bool activate = false;
@@ -253,7 +262,8 @@ bool ush_menu_nav_key(ush_key_event event, const bool *disabled, size_t count, s
 
 bool ush_focus_trap_step(ush_key_event event, const uint64_t *ids, size_t count, uint64_t current_id,
                          uint64_t *out_id) {
-    if (event.key != USH_KEY_TAB || (event.mods & ~USH_MOD_SHIFT) != 0U || count == 0U) {
+    if (ids == NULL || out_id == NULL || event.key != USH_KEY_TAB || (event.mods & ~USH_MOD_SHIFT) != 0U ||
+        count == 0U) {
         return false;
     }
     bool backwards = (event.mods & USH_MOD_SHIFT) != 0U;

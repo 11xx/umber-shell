@@ -30,12 +30,18 @@ ush_status ush_marquee_init(ush_marquee *m, const ush_marquee_config *config) {
 }
 
 void ush_marquee_reset(ush_marquee *m) {
+    if (m == NULL) {
+        return;
+    }
     m->elapsed_sec = 0.0;
     m->laps = 0U;
     m->tap_active = false;
 }
 
 void ush_marquee_set_engagement(ush_marquee *m, bool hovered, bool focused, bool tapped) {
+    if (m == NULL) {
+        return;
+    }
     if (tapped || ((hovered || focused) && !m->hovered && !m->focused && !m->tap_active)) {
         ush_marquee_reset(m);
     }
@@ -45,6 +51,9 @@ void ush_marquee_set_engagement(ush_marquee *m, bool hovered, bool focused, bool
 }
 
 void ush_marquee_set_reduced_motion(ush_marquee *m, bool reduced_motion) {
+    if (m == NULL) {
+        return;
+    }
     m->reduced_motion = reduced_motion;
     if (reduced_motion) {
         ush_marquee_reset(m);
@@ -75,6 +84,9 @@ static bool advance_marquee(ush_marquee *m, double dt, double period) {
 }
 
 ush_marquee_frame ush_marquee_tick(ush_marquee *m, double dt_sec, float content_w, float viewport_w) {
+    if (m == NULL) {
+        return (ush_marquee_frame){0};
+    }
     bool active = false;
     float offset = 0.0f;
     if (m->content_w != content_w || m->viewport_w != viewport_w) {

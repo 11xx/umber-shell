@@ -5,7 +5,9 @@ ush_tooltip_config ush_tooltip_config_default(void) {
 }
 
 void ush_tooltip_init(ush_tooltip *tt, const ush_tooltip_config *config) {
-    *tt = (ush_tooltip){.config = config != NULL ? *config : ush_tooltip_config_default()};
+    if (tt != NULL) {
+        *tt = (ush_tooltip){.config = config != NULL ? *config : ush_tooltip_config_default()};
+    }
 }
 
 static void expire_hide_delay(ush_tooltip *tt, uint64_t now_ms) {
@@ -23,6 +25,9 @@ static void update_tooltip(ush_tooltip *tt, uint64_t now_ms) {
 }
 
 bool ush_tooltip_pointer_move(ush_tooltip *tt, uint64_t key, uint64_t now_ms) {
+    if (tt == NULL) {
+        return false;
+    }
     uint64_t previous = tt->visible_key;
     if (key == tt->key) {
         update_tooltip(tt, now_ms);
@@ -53,6 +58,9 @@ bool ush_tooltip_pointer_leave(ush_tooltip *tt, uint64_t now_ms) {
 }
 
 bool ush_tooltip_revalidate(ush_tooltip *tt, bool key_still_present, uint64_t now_ms) {
+    if (tt == NULL) {
+        return false;
+    }
     uint64_t previous = tt->visible_key;
     if (!key_still_present) {
         tt->key = 0U;

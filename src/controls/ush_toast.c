@@ -43,11 +43,14 @@ void ush_toast_stack_close(ush_toast_stack *st) {
 }
 
 size_t ush_toast_stack_visible_count(const ush_toast_stack *st) {
+    if (st == NULL) {
+        return 0U;
+    }
     return st->max_visible == 0U || st->count < st->max_visible ? st->count : st->max_visible;
 }
 
 bool ush_toast_stack_get_visible(const ush_toast_stack *st, size_t index, ush_toast_view *out_toast) {
-    if (index >= ush_toast_stack_visible_count(st)) {
+    if (out_toast == NULL || index >= ush_toast_stack_visible_count(st)) {
         return false;
     }
     *out_toast = st->entries[index].view;
@@ -55,7 +58,7 @@ bool ush_toast_stack_get_visible(const ush_toast_stack *st, size_t index, ush_to
 }
 
 size_t ush_toast_stack_tick(ush_toast_stack *st, uint64_t now_ms) {
-    if (now_ms <= st->clock_ms) {
+    if (st == NULL || now_ms <= st->clock_ms) {
         return 0U;
     }
     uint64_t elapsed_ms = now_ms - st->clock_ms;
@@ -82,7 +85,7 @@ size_t ush_toast_stack_tick(ush_toast_stack *st, uint64_t now_ms) {
 }
 
 ush_status ush_toast_stack_push(ush_toast_stack *st, const ush_toast_spec *spec, uint64_t now_ms, uint64_t *out_id) {
-    if (spec->message.data == NULL || spec->message.len == 0U ||
+    if (st == NULL || spec == NULL || spec->message.data == NULL || spec->message.len == 0U ||
         (spec->action_label.data == NULL && spec->action_label.len > 0U) || spec->level < USH_TOAST_INFO ||
         spec->level > USH_TOAST_ERROR) {
         return USH_ERR_INVALID_ARG;
@@ -158,6 +161,9 @@ bool ush_toast_stack_set_hovered(ush_toast_stack *st, uint64_t id, bool hovered,
 }
 
 bool ush_toast_stack_dismiss(ush_toast_stack *st, uint64_t id, uint64_t now_ms) {
+    if (st == NULL) {
+        return false;
+    }
     (void)ush_toast_stack_tick(st, now_ms);
     size_t index = find_toast(st, id, st->count);
     if (index == SIZE_MAX) {

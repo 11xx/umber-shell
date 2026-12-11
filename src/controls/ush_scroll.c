@@ -250,7 +250,9 @@ bool ush_scroll_apply_wheel(ush_scroll *sc, double *io_pos, double delta_px, boo
             sc->position = clamp_d(sc->position + remaining, 0.0, max_scroll);
         }
         sc->step_count -= fold_count;
-        memmove(sc->steps, sc->steps + fold_count, sc->step_count * sizeof *sc->steps);
+        if (sc->step_count > 0U) {
+            memmove(sc->steps, sc->steps + fold_count, sc->step_count * sizeof *sc->steps);
+        }
     }
     if (!push_scroll_step(sc, clamped_delta)) {
         sc->position = clamp_d(sc->position + clamped_delta, 0.0, max_scroll);
@@ -463,13 +465,14 @@ float ush_overlay_scrollbar_fade_alpha(bool hovered, bool dragging, double idle_
                                        const ush_overlay_scrollbar_metrics *metrics) {
     const ush_overlay_scrollbar_metrics defaults = ush_overlay_scrollbar_metrics_default();
     metrics = metrics != NULL ? metrics : &defaults;
-    double elapsed = idle_sec - metrics->fade_delay_sec;
-    if (hovered || dragging || elapsed <= 0.0) {
+    if (hovered || dragging || !isfinite(idle_sec) || !isfinite(metrics->fade_delay_sec) ||
+        idle_sec <= metrics->fade_delay_sec) {
         return 1.0f;
     }
-    if (metrics->fade_duration_sec <= 0.0) {
+    if (!isfinite(metrics->fade_duration_sec) || metrics->fade_duration_sec <= 0.0) {
         return 0.0f;
     }
+    double elapsed = idle_sec - metrics->fade_delay_sec;
     return (float)clamp_d(1.0 - elapsed / metrics->fade_duration_sec, 0.0, 1.0);
 }
 

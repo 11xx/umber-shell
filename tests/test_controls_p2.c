@@ -71,6 +71,8 @@ static void test_scroll_burst(void) {
     assert(ush_scroll_apply_wheel(sc, &pos, -20.0, false, 100.0, 30.0));
     expect_close(ush_scroll_position(sc), 100.0);
     expect_close(ush_scroll_pending_distance(sc), -20.0);
+    assert(ush_scroll_advance(sc, &pos, 1.0, 100.0));
+    expect_close(pos, 80.0);
     ush_scroll_close(sc);
 }
 
@@ -124,8 +126,13 @@ static void test_scrollbar_axes(void) {
     assert(ush_overlay_scrollbar_fade_alpha(false, false, 0.5, &metrics) == 1.0f);
     assert(ush_overlay_scrollbar_fade_alpha(false, false, 0.625, &metrics) == 0.5f);
     assert(ush_overlay_scrollbar_fade_alpha(false, false, 0.75, &metrics) == 0.0f);
+    assert(ush_overlay_scrollbar_fade_alpha(false, false, NAN, &metrics) == 1.0f);
     metrics.fade_duration_sec = 0.0;
     assert(ush_overlay_scrollbar_fade_alpha(false, false, 0.6, &metrics) == 0.0f);
+    metrics.fade_duration_sec = NAN;
+    assert(ush_overlay_scrollbar_fade_alpha(false, false, 0.625, &metrics) == 0.0f);
+    metrics.fade_delay_sec = NAN;
+    assert(ush_overlay_scrollbar_fade_alpha(false, false, 0.625, &metrics) == 1.0f);
 }
 
 static ush_table_col_item column(float width, float min, gishur_track_priority priority, uint32_t rank) {
@@ -262,6 +269,11 @@ static void test_table_allocations(void) {
 }
 
 static void test_marquee(void) {
+    ush_marquee_reset(NULL);
+    ush_marquee_set_engagement(NULL, true, false, false);
+    ush_marquee_set_reduced_motion(NULL, true);
+    ush_marquee_frame missing = ush_marquee_tick(NULL, 1.0, 200.0f, 100.0f);
+    assert(missing.offset_x == 0.0f && !missing.active && !missing.needs_redraw);
     ush_marquee_config config = ush_marquee_config_default();
     assert(config.max_laps == 2U);
     config.start_dwell_sec = 1.0;
@@ -338,6 +350,17 @@ static void test_overlay_stack(void) {
         .kind = USH_OVERLAY_TOOLTIP,
         .bounds = {0.0f, 0.0f, 300.0f, 300.0f},
     };
+    assert(ush_overlay_stack_push(st, NULL) == USH_ERR_INVALID_ARG);
+    assert(ush_overlay_stack_push(NULL, &modal) == USH_ERR_INVALID_ARG);
+    assert(!ush_overlay_stack_pop(NULL, NULL));
+    assert(ush_overlay_stack_count(NULL) == 0U);
+    assert(!ush_overlay_stack_get(NULL, 0U, &modal));
+    assert(!ush_overlay_stack_set_bounds(NULL, 1U, modal.bounds));
+    ush_overlay_click_result missing = ush_overlay_stack_click(NULL, 0.0f, 0.0f);
+    assert(missing.action == USH_OVERLAY_CLICK_PASS && missing.id == 0U && missing.opener_id == 0U);
+    assert(!ush_overlay_stack_suppresses_background_hover(NULL));
+    assert(ush_overlay_stack_focus_trap(NULL) == 0U);
+    assert(ush_overlay_stack_handle_escape(NULL, false, NULL) == USH_OVERLAY_ESC_PASS);
     assert(ush_overlay_stack_push(st, &modal) == USH_OK);
     assert(ush_overlay_stack_push(st, &modal) == USH_ERR_INVALID_ARG);
     assert(ush_overlay_stack_push(st, &menu) == USH_OK);
@@ -348,6 +371,7 @@ static void test_overlay_stack(void) {
     assert(!ush_overlay_stack_set_bounds(st, 9U, menu.bounds));
     ush_overlay_layer layer;
     assert(ush_overlay_stack_get(st, 1U, &layer) && layer.id == 2U && layer.bounds.width == 35.0f);
+    assert(!ush_overlay_stack_get(st, 1U, NULL));
     assert(!ush_overlay_stack_get(st, 3U, &layer));
     ush_overlay_click_result click = ush_overlay_stack_click(st, 54.0f, 25.0f);
     assert(click.action == USH_OVERLAY_CLICK_HIT && click.id == 2U);
@@ -421,6 +445,12 @@ static void test_navigation(void) {
 
     const uint64_t ids[] = {30U, 40U, 50U};
     uint64_t out = 0U;
+    assert(!ush_menu_nav_key((ush_key_event){.key = USH_KEY_DOWN}, NULL, 1U, NULL, NULL));
+    assert(!ush_focus_trap_step((ush_key_event){.key = USH_KEY_TAB}, NULL, 1U, 30U, &out));
+    assert(!ush_focus_trap_step((ush_key_event){.key = USH_KEY_TAB}, ids, 3U, 30U, NULL));
+    ush_focus_modality_on_key(NULL);
+    ush_focus_modality_on_pointer(NULL);
+    assert(!ush_focus_modality_show_ring(NULL, true));
     assert(ush_focus_trap_step((ush_key_event){.key = USH_KEY_TAB}, ids, 3U, 0U, &out) && out == 30U);
     assert(ush_focus_trap_step((ush_key_event){.key = USH_KEY_TAB}, ids, 3U, 50U, &out) && out == 30U);
     assert(ush_focus_trap_step((ush_key_event){.key = USH_KEY_TAB, .mods = USH_MOD_SHIFT}, ids, 3U, 30U, &out) &&
@@ -435,6 +465,11 @@ static void test_navigation(void) {
 }
 
 static void test_tooltip(void) {
+    ush_tooltip_init(NULL, NULL);
+    assert(!ush_tooltip_pointer_move(NULL, 1U, 0U));
+    assert(!ush_tooltip_pointer_enter(NULL, 1U, 0U));
+    assert(!ush_tooltip_pointer_leave(NULL, 0U));
+    assert(!ush_tooltip_revalidate(NULL, true, 0U));
     ush_tooltip_config config = ush_tooltip_config_default();
     config.show_delay_ms = 100U;
     config.hide_delay_ms = 30U;
@@ -476,16 +511,25 @@ static void test_toasts(void) {
         .ttl_ms = 100U,
     };
     uint64_t a, b, c;
+    assert(ush_toast_stack_push(st, NULL, 0U, NULL) == USH_ERR_INVALID_ARG);
     assert(ush_toast_stack_push(st, &spec, 0U, &a) == USH_OK);
     assert(ush_toast_stack_push(st, &spec, 0U, &b) == USH_OK);
     assert(ush_toast_stack_push(st, &spec, 0U, &c) == USH_OK);
     assert(a < b && b < c && ush_toast_stack_visible_count(st) == 2U);
     message[0] = 'R';
     ush_toast_view view;
+    assert(ush_toast_stack_visible_count(NULL) == 0U);
+    assert(!ush_toast_stack_get_visible(NULL, 0U, &view));
+    assert(ush_toast_stack_tick(NULL, 1U) == 0U);
+    assert(ush_toast_stack_push(NULL, &spec, 0U, NULL) == USH_ERR_INVALID_ARG);
+    assert(!ush_toast_stack_set_hovered(NULL, 1U, true, 0U));
+    assert(!ush_toast_stack_dismiss(NULL, 1U, 0U));
+    assert(!ush_toast_stack_trigger_action(NULL, 1U, 0U, NULL));
     assert(ush_toast_stack_get_visible(st, 0U, &view));
     assert(view.id == a && view.level == USH_TOAST_SUCCESS && view.message.len == 5U &&
            memcmp(view.message.data, "Saved", 5U) == 0 && view.action_label.len == 4U &&
            memcmp(view.action_label.data, "Undo", 4U) == 0);
+    assert(!ush_toast_stack_get_visible(st, 0U, NULL));
     assert(!ush_toast_stack_get_visible(st, 2U, &view));
     assert(!ush_toast_stack_trigger_action(st, c, 10U, NULL));
     assert(ush_toast_stack_set_hovered(st, a, true, 25U));

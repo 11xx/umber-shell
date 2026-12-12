@@ -273,6 +273,45 @@ bool ush_scroll_apply_wheel(ush_scroll *sc, double *io_pos, double delta_px, boo
 bool ush_scroll_advance(ush_scroll *sc, double *io_pos, double dt_sec, double max_scroll);
 bool ush_scroll_tick(ush_scroll *sc, double *io_pos, double max_scroll, double now_ms);
 
+/* One zero-initialized control per scroll axis. Only explicit user pulses can start a paging sequence.
+ * PASSIVE covers open, resize, reflow, restore and programmatic motion. It and REVERSE cancel pending followup.
+ * TOWARD_END includes snapped steps and attempts at a clamped edge, even with zero scroll range. */
+typedef enum ush_paging_event {
+    USH_PAGING_PASSIVE = 0,
+    USH_PAGING_TOWARD_END,
+    USH_PAGING_REVERSE,
+    USH_PAGING_MANUAL,
+} ush_paging_event;
+
+typedef struct ush_paging_input {
+    uint64_t content_id; /* Stable across appends. Changes reset the control on update. */
+    double remaining_px; /* Nonnegative distance from the current position to the end of the scroll range. */
+    double viewport_px;
+    double velocity_px_per_sec; /* Positive toward the end, zero if unavailable. */
+    bool has_more; /* Continuation available, independent of flight status. */
+} ush_paging_input;
+
+typedef struct ush_paging {
+    uint64_t content_id;
+    uint64_t serial;
+    bool in_flight;
+    bool followup;
+    bool blocked;
+} ush_paging;
+
+/* Invalidate outstanding tickets on close or replacement, even when reusing a content ID. */
+void ush_paging_reset(ush_paging *paging, uint64_t content_id);
+
+/* A nonzero return from update or settle reserves a single request. Busy pulses coalesce.
+ * The lead is 0.75 viewport plus 250 ms of endward travel, capped at two viewports.
+ * MANUAL bypasses geometry and failure suppression for one request. All requests require has_more. */
+uint64_t ush_paging_update(ush_paging *paging, const ush_paging_input *input, ush_paging_event event);
+
+/* Settle each ticket with its content ID and fresh post-append geometry. Stale completions are ignored.
+ * Only successful progress still within the lead permits one automatic followup per sequence.
+ * Pass false on dispatch failure, error or no progress to suppress automatic requests until MANUAL or reset. */
+uint64_t ush_paging_settle(ush_paging *paging, const ush_paging_input *input, uint64_t ticket, bool progressed);
+
 void ush_overlay_scrollbar_init(ush_overlay_scrollbar *sb);
 void ush_overlay_scrollbar_set_layout(ush_overlay_scrollbar *sb, ush_rect viewport, double max_scroll, double page_h);
 bool ush_overlay_scrollbar_handle_rect(ush_rect viewport, double scroll_y, double max_scroll, double page_h,

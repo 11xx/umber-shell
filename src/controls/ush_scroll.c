@@ -280,6 +280,69 @@ bool ush_scroll_tick(ush_scroll *sc, double *io_pos, double max_scroll, double n
     return ush_scroll_advance(sc, io_pos, dt, max_scroll);
 }
 
+void ush_paging_reset(ush_paging *paging, uint64_t content_id) {
+    if (paging != NULL) {
+        *paging = (ush_paging){.content_id = content_id, .serial = paging->serial};
+    }
+}
+
+static bool paging_near_end(const ush_paging_input *input) {
+    double viewport = input->viewport_px;
+    double velocity = input->velocity_px_per_sec;
+    double remaining = input->remaining_px;
+    if (!isfinite(viewport) || viewport <= 0.0 || !isfinite(remaining) || remaining < 0.0 || !isfinite(velocity)) {
+        return false;
+    }
+    double lead = 0.75 * viewport + 0.25 * fmax(0.0, velocity);
+    return remaining <= fmin(2.0 * viewport, lead);
+}
+
+static uint64_t paging_reserve(ush_paging *paging, bool followup) {
+    paging->serial = paging->serial == UINT64_MAX ? 1U : paging->serial + 1U;
+    paging->in_flight = true;
+    paging->followup = followup;
+    paging->blocked = false;
+    return paging->serial;
+}
+
+uint64_t ush_paging_update(ush_paging *paging, const ush_paging_input *input, ush_paging_event event) {
+    if (paging == NULL || input == NULL) {
+        return 0;
+    }
+    if (paging->content_id != input->content_id) {
+        ush_paging_reset(paging, input->content_id);
+    }
+    if (!input->has_more || (event != USH_PAGING_TOWARD_END && event != USH_PAGING_MANUAL)) {
+        paging->followup = false;
+        return 0;
+    }
+    if (paging->in_flight) {
+        return 0;
+    }
+    if (event == USH_PAGING_MANUAL) {
+        return paging_reserve(paging, false);
+    }
+    if (paging->blocked || !paging_near_end(input)) {
+        return 0;
+    }
+    return paging_reserve(paging, true);
+}
+
+uint64_t ush_paging_settle(ush_paging *paging, const ush_paging_input *input, uint64_t ticket, bool progressed) {
+    if (paging == NULL || input == NULL || !paging->in_flight || paging->serial != ticket ||
+        paging->content_id != input->content_id) {
+        return 0;
+    }
+    bool followup = paging->followup;
+    paging->in_flight = false;
+    paging->followup = false;
+    paging->blocked = !progressed;
+    if (followup && progressed && input->has_more && paging_near_end(input)) {
+        return paging_reserve(paging, false);
+    }
+    return 0;
+}
+
 void ush_overlay_scrollbar_init(ush_overlay_scrollbar *sb) {
     if (sb == NULL) {
         return;

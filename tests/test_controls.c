@@ -256,6 +256,128 @@ static void test_scroll_and_scrollbar(void) {
     ush_scroll_close(sc);
 }
 
+static void test_paging_direction(void) {
+    ush_scroll *sc = NULL;
+    assert(ush_scroll_open(&sc) == USH_OK);
+    ush_paging paging = {0};
+    ush_paging_input in = {.content_id = 5, .viewport_px = 400, .has_more = true};
+    double pos = 0;
+    assert(!ush_scroll_apply_wheel(sc, &pos, 100, true, 0, 0));
+    assert(pos == 0);
+    assert(!ush_paging_update(&paging, &in, USH_PAGING_PASSIVE));
+    assert(!ush_paging_update(&paging, &in, USH_PAGING_REVERSE));
+    uint64_t ticket = ush_paging_update(&paging, &in, USH_PAGING_TOWARD_END);
+    assert(ticket);
+    assert(!ush_paging_update(&paging, &in, USH_PAGING_REVERSE));
+    assert(!ush_paging_settle(&paging, &in, ticket, true));
+
+    /* A snapped user step and a restored position can have identical geometry. */
+    assert(ush_scroll_apply_wheel(sc, &pos, 700, true, 1000, 1));
+    in.remaining_px = 1000 - pos;
+    assert(in.remaining_px == 300);
+    assert(!ush_paging_update(&paging, &in, USH_PAGING_PASSIVE));
+    ticket = ush_paging_update(&paging, &in, USH_PAGING_TOWARD_END);
+    assert(ticket);
+    in.viewport_px = 800;
+    in.remaining_px = 0;
+    assert(!ush_paging_update(&paging, &in, USH_PAGING_PASSIVE));
+    assert(!ush_paging_settle(&paging, &in, ticket, true));
+    ush_scroll_close(sc);
+}
+
+static void test_paging_lead(void) {
+    ush_paging paging = {0};
+    ush_paging_input in = {.remaining_px = 301, .viewport_px = 400, .has_more = true};
+    assert(!ush_paging_update(&paging, &in, USH_PAGING_TOWARD_END));
+    in.velocity_px_per_sec = -400;
+    assert(!ush_paging_update(&paging, &in, USH_PAGING_TOWARD_END));
+    in.velocity_px_per_sec = 400;
+    in.remaining_px = 401;
+    assert(!ush_paging_update(&paging, &in, USH_PAGING_TOWARD_END));
+    in.remaining_px = 400;
+    uint64_t ticket = ush_paging_update(&paging, &in, USH_PAGING_TOWARD_END);
+    assert(ticket);
+    in.remaining_px = 401;
+    assert(!ush_paging_settle(&paging, &in, ticket, true));
+
+    in.velocity_px_per_sec = 50000;
+    in.remaining_px = 801;
+    assert(!ush_paging_update(&paging, &in, USH_PAGING_TOWARD_END));
+    in.remaining_px = 800;
+    assert(!ush_paging_update(&paging, &in, USH_PAGING_PASSIVE));
+    ticket = ush_paging_update(&paging, &in, USH_PAGING_TOWARD_END);
+    assert(ticket);
+    in.has_more = false;
+    assert(!ush_paging_settle(&paging, &in, ticket, true));
+    assert(!ush_paging_update(&paging, &in, USH_PAGING_MANUAL));
+    assert(!ush_paging_update(&paging, &in, USH_PAGING_TOWARD_END));
+
+    in.has_more = true;
+    in.viewport_px = 0;
+    in.remaining_px = 0;
+    assert(!ush_paging_update(&paging, &in, USH_PAGING_TOWARD_END));
+    in.viewport_px = 400;
+    in.remaining_px = -1;
+    assert(!ush_paging_update(&paging, &in, USH_PAGING_TOWARD_END));
+    in.remaining_px = 0;
+    in.velocity_px_per_sec = INFINITY;
+    assert(!ush_paging_update(&paging, &in, USH_PAGING_TOWARD_END));
+}
+
+static void test_paging_settle(void) {
+    ush_paging paging = {0};
+    ush_paging_input in = {.content_id = 3, .viewport_px = 600, .has_more = true};
+    uint64_t first = ush_paging_update(&paging, &in, USH_PAGING_TOWARD_END);
+    assert(first);
+    for (int i = 0; i < 50; i++) {
+        assert(!ush_paging_update(&paging, &in, USH_PAGING_TOWARD_END));
+    }
+    assert(!ush_paging_update(&paging, &in, USH_PAGING_MANUAL));
+    uint64_t second = ush_paging_settle(&paging, &in, first, true);
+    assert(second && second != first);
+    assert(!ush_paging_settle(&paging, &in, first, false));
+    assert(!ush_paging_update(&paging, &in, USH_PAGING_TOWARD_END));
+    assert(!ush_paging_settle(&paging, &in, second, true));
+    assert(!ush_paging_settle(&paging, &in, second, true));
+
+    uint64_t stalled = ush_paging_update(&paging, &in, USH_PAGING_TOWARD_END);
+    assert(stalled);
+    assert(!ush_paging_settle(&paging, &in, stalled, false));
+    assert(!ush_paging_update(&paging, &in, USH_PAGING_REVERSE));
+    assert(!ush_paging_update(&paging, &in, USH_PAGING_TOWARD_END));
+    in.remaining_px = 9000;
+    uint64_t retry = ush_paging_update(&paging, &in, USH_PAGING_MANUAL);
+    assert(retry);
+    in.remaining_px = 0;
+    assert(!ush_paging_settle(&paging, &in, retry, false));
+    assert(!ush_paging_update(&paging, &in, USH_PAGING_TOWARD_END));
+    retry = ush_paging_update(&paging, &in, USH_PAGING_MANUAL);
+    assert(retry);
+    assert(!ush_paging_settle(&paging, &in, retry, true));
+    assert(ush_paging_update(&paging, &in, USH_PAGING_TOWARD_END));
+}
+
+static void test_paging_identity(void) {
+    ush_paging paging = {0};
+    ush_paging_input in = {.content_id = 1, .viewport_px = 600, .has_more = true};
+    uint64_t old = ush_paging_update(&paging, &in, USH_PAGING_TOWARD_END);
+    assert(old);
+    ush_paging_reset(&paging, in.content_id);
+    uint64_t current = ush_paging_update(&paging, &in, USH_PAGING_TOWARD_END);
+    assert(current && old != current);
+    assert(!ush_paging_settle(&paging, &in, old, false));
+    ush_paging_input other = in;
+    other.content_id++;
+    assert(!ush_paging_settle(&paging, &other, current, false));
+    assert(!ush_paging_update(&paging, &in, USH_PAGING_MANUAL));
+    assert(!ush_paging_update(&paging, &other, USH_PAGING_PASSIVE));
+    assert(!ush_paging_settle(&paging, &in, current, true));
+    uint64_t next = ush_paging_update(&paging, &other, USH_PAGING_TOWARD_END);
+    assert(next);
+    assert(!ush_paging_settle(&paging, &other, next, false));
+    assert(ush_paging_update(&paging, &in, USH_PAGING_TOWARD_END));
+}
+
 static void test_selection(void) {
     ush_selection *sel = NULL;
     assert(ush_selection_open(&sel) == USH_OK);
@@ -369,6 +491,10 @@ int main(void) {
     test_umber_measure_ops_integration();
     test_password();
     test_scroll_and_scrollbar();
+    test_paging_direction();
+    test_paging_lead();
+    test_paging_settle();
+    test_paging_identity();
     test_selection();
     test_table_columns_and_forms();
     printf("OK: test_controls passed\n");

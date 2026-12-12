@@ -48,6 +48,9 @@ HAVE_SDBUS := $(shell $(PKG_CONFIG) --exists libsystemd && echo 1 || echo 0)
 SDBUS_CFLAGS := $(if $(filter 1,$(HAVE_SDBUS)),-DUSH_HAVE_SDBUS=1 $(shell $(PKG_CONFIG) --cflags libsystemd),-DUSH_HAVE_SDBUS=0)
 SDBUS_LIBS := $(if $(filter 1,$(HAVE_SDBUS)),$(shell $(PKG_CONFIG) --libs libsystemd),)
 
+HAVE_ATSPI := $(if $(filter 1,$(HAVE_SDBUS)),$(shell $(PKG_CONFIG) --exists atspi-2 && echo 1 || echo 0),0)
+ATSPI_CFLAGS := $(if $(filter 1,$(HAVE_ATSPI)),-DUSH_HAVE_ATSPI=1 $(patsubst -I%,-isystem%,$(shell $(PKG_CONFIG) --cflags atspi-2)),-DUSH_HAVE_ATSPI=0)
+
 PNG_CFLAGS := $(shell $(PKG_CONFIG) --cflags libpng)
 PNG_LIBS := $(shell $(PKG_CONFIG) --libs libpng)
 JPEG_CFLAGS := $(shell $(PKG_CONFIG) --cflags libjpeg)
@@ -68,7 +71,7 @@ PC_OPT_REQUIRES := $(strip \
 	$(if $(filter 1,$(HAVE_JXL)),libjxl))
 
 CONTROLS_CFLAGS := $(INC_FLAGS) $(UMBER_CFLAGS) $(GISHUR_CFLAGS)
-PLAT_CFLAGS := $(INC_FLAGS) $(UMBER_CFLAGS) $(FONTCONFIG_CFLAGS) $(SDBUS_CFLAGS)
+PLAT_CFLAGS := $(INC_FLAGS) $(UMBER_CFLAGS) $(FONTCONFIG_CFLAGS) $(SDBUS_CFLAGS) $(ATSPI_CFLAGS)
 MEDIA_CFLAGS := $(INC_FLAGS) $(UMBER_CFLAGS) $(PNG_CFLAGS) $(JPEG_CFLAGS) $(WEBP_CFLAGS) $(JXL_CFLAGS)
 DSL_CFLAGS := $(INC_FLAGS)
 HOST_CFLAGS := $(INC_FLAGS) $(UMBER_CFLAGS) $(SDL3_CFLAGS) $(PNG_CFLAGS)
@@ -79,14 +82,15 @@ BASE_CFLAGS := $(strip $(CFLAGS) $(C11_COMMON_FLAGS) $(if $(IS_CLANG),-Wcomma) -
 
 PUB_HEADERS := include/umber-shell/common.h include/umber-shell/controls.h \
 	include/umber-shell/plat.h include/umber-shell/media.h include/umber-shell/dsl.h \
-	include/umber-shell/host.h include/umber-shell/host_testing.h
+	include/umber-shell/host.h include/umber-shell/host_testing.h \
+	include/umber-shell/access.h include/umber-shell/atspi.h
 
 CONTROLS_SRCS := src/controls/ush_text_input.c src/controls/ush_password.c src/controls/ush_scroll.c \
 	src/controls/ush_selection.c src/controls/ush_table_columns.c src/controls/ush_forms.c \
 	src/controls/ush_marquee.c src/controls/ush_overlay.c src/controls/ush_tooltip.c \
 	src/controls/ush_toast.c src/controls/ush_focus.c
 PLAT_SRCS := src/plat/ush_sha256.c src/plat/ush_xdg.c src/plat/ush_state_file.c \
-	src/plat/ush_portal.c src/plat/ush_tray.c src/plat/ush_fonts.c
+	src/plat/ush_portal.c src/plat/ush_tray.c src/plat/ush_fonts.c src/plat/ush_atspi.c
 MEDIA_SRCS := src/media/ush_image_decode.c src/media/ush_image_bmp_gif.c \
 	src/media/ush_image_resample.c src/media/ush_cover_cache.c
 DSL_SRCS := src/dsl/ush_dsl_color.c src/dsl/ush_dsl.c src/dsl/ush_dsl_format.c
@@ -292,7 +296,7 @@ check-install: $(ARCHIVES) | $(BUILD_DIR)
 	stage_pcdir="$$stage_prefix/lib/pkgconfig"; \
 	$(MAKE) --no-print-directory DESTDIR="" PREFIX="$$stage_prefix" LIBDIR="$$stage_prefix/lib" \
 		INCLUDEDIR="$$stage_prefix/include" PKGCONFIGDIR="$$stage_pcdir" install; \
-	for h in common.h controls.h plat.h media.h dsl.h host.h; do \
+	for h in access.h atspi.h common.h controls.h plat.h media.h dsl.h host.h; do \
 		test -f "$$stage_prefix/include/umber-shell/$$h"; \
 	done; \
 	for lib in libush_controls.a libush_plat.a libush_media.a libush_dsl.a libush_host.a; do \
@@ -328,3 +332,12 @@ clean:
 	rm -rf $(BUILD_DIR)
 
 FORCE:
+
+.PHONY: test-atspi
+test-atspi: $(BUILD_DIR)/libush_plat.a
+	$(CC) $(BASE_CFLAGS) $(PLAT_CFLAGS) tests/test_atspi.c $< $(SDBUS_LIBS) -o $(BUILD_DIR)/test_atspi
+ifeq ($(HAVE_ATSPI),1)
+	$(PYTHON) -IB tests/test_atspi.py $(BUILD_DIR)/test_atspi
+else
+	USH_PRIVATE_TEST=1 USH_EXPECT_UNAVAILABLE=1 $(BUILD_DIR)/test_atspi
+endif

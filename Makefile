@@ -60,6 +60,10 @@ HAVE_WEBP := $(shell $(PKG_CONFIG) --exists libwebp && echo 1 || echo 0)
 WEBP_CFLAGS := $(if $(filter 1,$(HAVE_WEBP)),-DUSH_HAVE_WEBP=1 $(shell $(PKG_CONFIG) --cflags libwebp),-DUSH_HAVE_WEBP=0)
 WEBP_LIBS := $(if $(filter 1,$(HAVE_WEBP)),$(shell $(PKG_CONFIG) --libs libwebp),)
 
+HAVE_JSON_C := $(shell $(PKG_CONFIG) --exists json-c && echo 1 || echo 0)
+JSON_C_CFLAGS := -DUSH_HAVE_JSON_C=$(HAVE_JSON_C) $(if $(filter 1,$(HAVE_JSON_C)),$(shell $(PKG_CONFIG) --cflags json-c),)
+JSON_C_LIBS := $(if $(filter 1,$(HAVE_JSON_C)),$(shell $(PKG_CONFIG) --libs json-c),)
+
 HAVE_JXL := $(shell $(PKG_CONFIG) --exists libjxl && echo 1 || echo 0)
 JXL_CFLAGS := $(if $(filter 1,$(HAVE_JXL)),-DUSH_HAVE_JXL=1 $(shell $(PKG_CONFIG) --cflags libjxl),-DUSH_HAVE_JXL=0)
 JXL_LIBS := $(if $(filter 1,$(HAVE_JXL)),$(shell $(PKG_CONFIG) --libs libjxl),)
@@ -67,16 +71,17 @@ JXL_LIBS := $(if $(filter 1,$(HAVE_JXL)),$(shell $(PKG_CONFIG) --libs libjxl),)
 PC_OPT_REQUIRES := $(strip \
 	$(if $(filter 1,$(HAVE_FONTCONFIG)),fontconfig) \
 	$(if $(filter 1,$(HAVE_SDBUS)),libsystemd) \
+	$(if $(filter 1,$(HAVE_JSON_C)),json-c) \
 	$(if $(filter 1,$(HAVE_WEBP)),libwebp) \
 	$(if $(filter 1,$(HAVE_JXL)),libjxl))
 
 CONTROLS_CFLAGS := $(INC_FLAGS) $(UMBER_CFLAGS) $(GISHUR_CFLAGS)
-PLAT_CFLAGS := $(INC_FLAGS) $(UMBER_CFLAGS) $(FONTCONFIG_CFLAGS) $(SDBUS_CFLAGS) $(ATSPI_CFLAGS)
+PLAT_CFLAGS := $(INC_FLAGS) $(JSON_C_CFLAGS) $(UMBER_CFLAGS) $(FONTCONFIG_CFLAGS) $(SDBUS_CFLAGS) $(ATSPI_CFLAGS)
 MEDIA_CFLAGS := $(INC_FLAGS) $(UMBER_CFLAGS) $(PNG_CFLAGS) $(JPEG_CFLAGS) $(WEBP_CFLAGS) $(JXL_CFLAGS)
 DSL_CFLAGS := $(INC_FLAGS)
 HOST_CFLAGS := $(INC_FLAGS) $(UMBER_CFLAGS) $(SDL3_CFLAGS) $(PNG_CFLAGS)
 
-ALL_LIBS_LDFLAGS := $(UMBER_HOST_LIBS) $(GISHUR_LIBS) $(SDL3_LIBS) $(FONTCONFIG_LIBS) $(SDBUS_LIBS) $(PNG_LIBS) $(JPEG_LIBS) $(WEBP_LIBS) $(JXL_LIBS) -lm -pthread -ldl
+ALL_LIBS_LDFLAGS := $(UMBER_HOST_LIBS) $(GISHUR_LIBS) $(SDL3_LIBS) $(FONTCONFIG_LIBS) $(SDBUS_LIBS) $(JSON_C_LIBS) $(PNG_LIBS) $(JPEG_LIBS) $(WEBP_LIBS) $(JXL_LIBS) -lm -pthread -ldl
 
 BASE_CFLAGS := $(strip $(CFLAGS) $(C11_COMMON_FLAGS) $(if $(IS_CLANG),-Wcomma) -O2)
 
@@ -84,6 +89,7 @@ PUB_HEADERS := include/umber-shell/common.h include/umber-shell/controls.h \
 	include/umber-shell/plat.h include/umber-shell/media.h include/umber-shell/dsl.h \
 	include/umber-shell/host.h include/umber-shell/host_testing.h \
 	include/umber-shell/access.h include/umber-shell/atspi.h
+PUB_HEADERS += include/umber-shell/protocol.h
 
 CONTROLS_SRCS := src/controls/ush_text_input.c src/controls/ush_password.c src/controls/ush_scroll.c \
 	src/controls/ush_selection.c src/controls/ush_table_columns.c src/controls/ush_forms.c \
@@ -91,6 +97,7 @@ CONTROLS_SRCS := src/controls/ush_text_input.c src/controls/ush_password.c src/c
 	src/controls/ush_toast.c src/controls/ush_focus.c
 PLAT_SRCS := src/plat/ush_sha256.c src/plat/ush_xdg.c src/plat/ush_state_file.c \
 	src/plat/ush_portal.c src/plat/ush_tray.c src/plat/ush_fonts.c src/plat/ush_atspi.c
+PLAT_SRCS += src/plat/ush_protocol.c
 MEDIA_SRCS := src/media/ush_image_decode.c src/media/ush_image_bmp_gif.c \
 	src/media/ush_image_resample.c src/media/ush_cover_cache.c
 DSL_SRCS := src/dsl/ush_dsl_color.c src/dsl/ush_dsl.c src/dsl/ush_dsl_format.c
@@ -202,22 +209,26 @@ test: $(ARCHIVES) | $(BUILD_DIR)
 	$(BUILD_DIR)/test_controls
 	$(CC_GCC) $(C11_GCC_FLAGS) -O2 $(CONTROLS_CFLAGS) $(P1_OOM_WRAP_FLAGS) tests/test_controls_p2.c $(BUILD_DIR)/libush_controls.a $(UMBER_LIBS) $(GISHUR_LIBS) -lm -pthread -o $(BUILD_DIR)/test_controls_p2
 	$(BUILD_DIR)/test_controls_p2
-	$(CC_GCC) $(C11_GCC_FLAGS) -O2 $(PLAT_CFLAGS) tests/test_plat.c $(BUILD_DIR)/libush_plat.a $(UMBER_LIBS) $(FONTCONFIG_LIBS) $(SDBUS_LIBS) -lm -pthread -ldl -o $(BUILD_DIR)/test_plat
+	$(CC_GCC) $(C11_GCC_FLAGS) -O2 $(PLAT_CFLAGS) tests/test_plat.c $(BUILD_DIR)/libush_plat.a $(UMBER_LIBS) $(FONTCONFIG_LIBS) $(SDBUS_LIBS) $(JSON_C_LIBS) -lm -pthread -ldl -o $(BUILD_DIR)/test_plat
 	$(BUILD_DIR)/test_plat
+ifeq ($(HAVE_JSON_C),1)
+	$(CC_GCC) $(C11_GCC_FLAGS) -O2 $(PLAT_CFLAGS) tests/test_protocol.c $(BUILD_DIR)/libush_plat.a $(JSON_C_LIBS) -lm -o $(BUILD_DIR)/test_protocol
+	$(BUILD_DIR)/test_protocol
+endif
 	$(CC_GCC) $(C11_GCC_FLAGS) -O2 $(MEDIA_CFLAGS) tests/test_media.c $(BUILD_DIR)/libush_media.a $(UMBER_LIBS) $(PNG_LIBS) $(JPEG_LIBS) $(WEBP_LIBS) $(JXL_LIBS) -lm -pthread -o $(BUILD_DIR)/test_media
 	$(BUILD_DIR)/test_media
 	$(CC_GCC) $(C11_GCC_FLAGS) -O2 $(DSL_CFLAGS) tests/test_dsl.c $(BUILD_DIR)/libush_dsl.a -lm -o $(BUILD_DIR)/test_dsl
 	$(BUILD_DIR)/test_dsl
-	$(CC_GCC) $(C11_GCC_FLAGS) -O2 $(HOST_CFLAGS) $(PLAT_CFLAGS) $(MEDIA_CFLAGS) tests/test_host.c $(BUILD_DIR)/libush_host.a $(BUILD_DIR)/libush_plat.a $(BUILD_DIR)/libush_media.a $(UMBER_HOST_LIBS) $(SDL3_LIBS) $(FONTCONFIG_LIBS) $(SDBUS_LIBS) $(PNG_LIBS) $(JPEG_LIBS) $(WEBP_LIBS) $(JXL_LIBS) -lm -pthread -ldl -o $(BUILD_DIR)/test_host
+	$(CC_GCC) $(C11_GCC_FLAGS) -O2 $(HOST_CFLAGS) $(PLAT_CFLAGS) $(MEDIA_CFLAGS) tests/test_host.c $(BUILD_DIR)/libush_host.a $(BUILD_DIR)/libush_plat.a $(BUILD_DIR)/libush_media.a $(UMBER_HOST_LIBS) $(SDL3_LIBS) $(FONTCONFIG_LIBS) $(SDBUS_LIBS) $(JSON_C_LIBS) $(PNG_LIBS) $(JPEG_LIBS) $(WEBP_LIBS) $(JXL_LIBS) -lm -pthread -ldl -o $(BUILD_DIR)/test_host
 	$(BUILD_DIR)/test_host
-	$(CC_GCC) $(C11_GCC_FLAGS) -O2 $(HOST_CFLAGS) $(PLAT_CFLAGS) $(MEDIA_CFLAGS) tests/test_host_p0.c $(BUILD_DIR)/libush_host.a $(BUILD_DIR)/libush_plat.a $(BUILD_DIR)/libush_media.a $(UMBER_HOST_LIBS) $(SDL3_LIBS) $(FONTCONFIG_LIBS) $(SDBUS_LIBS) $(PNG_LIBS) $(JPEG_LIBS) $(WEBP_LIBS) $(JXL_LIBS) $(P0_WRAP_FLAGS) -lm -pthread -ldl -o $(BUILD_DIR)/test_host_p0
+	$(CC_GCC) $(C11_GCC_FLAGS) -O2 $(HOST_CFLAGS) $(PLAT_CFLAGS) $(MEDIA_CFLAGS) tests/test_host_p0.c $(BUILD_DIR)/libush_host.a $(BUILD_DIR)/libush_plat.a $(BUILD_DIR)/libush_media.a $(UMBER_HOST_LIBS) $(SDL3_LIBS) $(FONTCONFIG_LIBS) $(SDBUS_LIBS) $(JSON_C_LIBS) $(PNG_LIBS) $(JPEG_LIBS) $(WEBP_LIBS) $(JXL_LIBS) $(P0_WRAP_FLAGS) -lm -pthread -ldl -o $(BUILD_DIR)/test_host_p0
 	$(BUILD_DIR)/test_host_p0
-	$(CC_GCC) $(C11_GCC_FLAGS) -O2 $(HOST_CFLAGS) $(PLAT_CFLAGS) $(MEDIA_CFLAGS) tests/test_host_p1.c $(BUILD_DIR)/libush_host.a $(BUILD_DIR)/libush_plat.a $(BUILD_DIR)/libush_media.a $(UMBER_HOST_LIBS) $(SDL3_LIBS) $(FONTCONFIG_LIBS) $(SDBUS_LIBS) $(PNG_LIBS) $(JPEG_LIBS) $(WEBP_LIBS) $(JXL_LIBS) $(P1_WRAP_FLAGS) $(P1_OOM_WRAP_FLAGS) -lm -pthread -ldl -o $(BUILD_DIR)/test_host_p1
+	$(CC_GCC) $(C11_GCC_FLAGS) -O2 $(HOST_CFLAGS) $(PLAT_CFLAGS) $(MEDIA_CFLAGS) tests/test_host_p1.c $(BUILD_DIR)/libush_host.a $(BUILD_DIR)/libush_plat.a $(BUILD_DIR)/libush_media.a $(UMBER_HOST_LIBS) $(SDL3_LIBS) $(FONTCONFIG_LIBS) $(SDBUS_LIBS) $(JSON_C_LIBS) $(PNG_LIBS) $(JPEG_LIBS) $(WEBP_LIBS) $(JXL_LIBS) $(P1_WRAP_FLAGS) $(P1_OOM_WRAP_FLAGS) -lm -pthread -ldl -o $(BUILD_DIR)/test_host_p1
 	$(BUILD_DIR)/test_host_p1
 	$(MAKE) --no-print-directory CC="$(CC_GCC)" test-p2
 
 test-p2: $(BUILD_DIR)/libush_host.a $(BUILD_DIR)/libush_plat.a
-	$(CC) $(BASE_CFLAGS) $(PLAT_CFLAGS) tests/test_plat_p2.c $(BUILD_DIR)/libush_plat.a $(UMBER_LIBS) $(FONTCONFIG_LIBS) $(SDBUS_LIBS) -lm -pthread -ldl -o $(BUILD_DIR)/test_plat_p2
+	$(CC) $(BASE_CFLAGS) $(PLAT_CFLAGS) tests/test_plat_p2.c $(BUILD_DIR)/libush_plat.a $(UMBER_LIBS) $(FONTCONFIG_LIBS) $(SDBUS_LIBS) $(JSON_C_LIBS) -lm -pthread -ldl -o $(BUILD_DIR)/test_plat_p2
 	@if command -v dbus-run-session >/dev/null 2>&1; then \
 		USH_TEST_PRIVATE_PORTAL_BUS=1 dbus-run-session -- $(BUILD_DIR)/test_plat_p2; \
 	else \
@@ -233,15 +244,19 @@ sanitized: | $(BUILD_DIR)
 	$(BUILD_DIR)/test_controls_asan
 	$(CC_CLANG) $(C11_CLANG_FLAGS) $(SAN_FLAGS) $(CONTROLS_CFLAGS) $(CONTROLS_SRCS) tests/test_controls_p2.c $(UMBER_LIBS) $(GISHUR_LIBS) -lm -pthread -o $(BUILD_DIR)/test_controls_p2_asan
 	$(BUILD_DIR)/test_controls_p2_asan
-	$(CC_CLANG) $(C11_CLANG_FLAGS) $(SAN_FLAGS) $(PLAT_CFLAGS) $(PLAT_SRCS) tests/test_plat.c $(UMBER_LIBS) $(FONTCONFIG_LIBS) $(SDBUS_LIBS) -lm -pthread -ldl -o $(BUILD_DIR)/test_plat_asan
+	$(CC_CLANG) $(C11_CLANG_FLAGS) $(SAN_FLAGS) $(PLAT_CFLAGS) $(PLAT_SRCS) tests/test_plat.c $(UMBER_LIBS) $(FONTCONFIG_LIBS) $(SDBUS_LIBS) $(JSON_C_LIBS) -lm -pthread -ldl -o $(BUILD_DIR)/test_plat_asan
 	$(BUILD_DIR)/test_plat_asan
+ifeq ($(HAVE_JSON_C),1)
+	$(CC_CLANG) $(C11_CLANG_FLAGS) $(SAN_FLAGS) $(PLAT_CFLAGS) tests/test_protocol.c src/plat/ush_protocol.c $(JSON_C_LIBS) -lm -o $(BUILD_DIR)/test_protocol_asan
+	$(BUILD_DIR)/test_protocol_asan
+endif
 	$(CC_CLANG) $(C11_CLANG_FLAGS) $(SAN_FLAGS) $(MEDIA_CFLAGS) $(MEDIA_SRCS) tests/test_media.c $(UMBER_LIBS) $(PNG_LIBS) $(JPEG_LIBS) $(WEBP_LIBS) $(JXL_LIBS) -lm -pthread -o $(BUILD_DIR)/test_media_asan
 	$(BUILD_DIR)/test_media_asan
 	$(CC_CLANG) $(C11_CLANG_FLAGS) $(SAN_FLAGS) $(DSL_CFLAGS) $(DSL_SRCS) tests/test_dsl.c -lm -o $(BUILD_DIR)/test_dsl_asan
 	$(BUILD_DIR)/test_dsl_asan
-	$(CC_CLANG) $(C11_CLANG_FLAGS) $(SAN_FLAGS) $(HOST_CFLAGS) $(PLAT_CFLAGS) $(MEDIA_CFLAGS) $(HOST_SRCS) $(PLAT_SRCS) $(MEDIA_SRCS) tests/test_host.c $(UMBER_HOST_LIBS) $(SDL3_LIBS) $(FONTCONFIG_LIBS) $(SDBUS_LIBS) $(PNG_LIBS) $(JPEG_LIBS) $(WEBP_LIBS) $(JXL_LIBS) -lm -pthread -ldl -o $(BUILD_DIR)/test_host_asan
-	$(CC_CLANG) $(C11_CLANG_FLAGS) $(SAN_FLAGS) $(HOST_CFLAGS) $(PLAT_CFLAGS) $(MEDIA_CFLAGS) $(HOST_SRCS) $(PLAT_SRCS) $(MEDIA_SRCS) tests/test_host_p0.c $(UMBER_HOST_LIBS) $(SDL3_LIBS) $(FONTCONFIG_LIBS) $(SDBUS_LIBS) $(PNG_LIBS) $(JPEG_LIBS) $(WEBP_LIBS) $(JXL_LIBS) $(P0_WRAP_FLAGS) -lm -pthread -ldl -o $(BUILD_DIR)/test_host_p0_asan
-	$(CC_CLANG) $(C11_CLANG_FLAGS) $(SAN_FLAGS) $(HOST_CFLAGS) $(PLAT_CFLAGS) $(MEDIA_CFLAGS) $(HOST_SRCS) $(PLAT_SRCS) $(MEDIA_SRCS) tests/test_host_p1.c $(UMBER_HOST_LIBS) $(SDL3_LIBS) $(FONTCONFIG_LIBS) $(SDBUS_LIBS) $(PNG_LIBS) $(JPEG_LIBS) $(WEBP_LIBS) $(JXL_LIBS) $(P1_WRAP_FLAGS) -lm -pthread -ldl -o $(BUILD_DIR)/test_host_p1_asan
+	$(CC_CLANG) $(C11_CLANG_FLAGS) $(SAN_FLAGS) $(HOST_CFLAGS) $(PLAT_CFLAGS) $(MEDIA_CFLAGS) $(HOST_SRCS) $(PLAT_SRCS) $(MEDIA_SRCS) tests/test_host.c $(UMBER_HOST_LIBS) $(SDL3_LIBS) $(FONTCONFIG_LIBS) $(SDBUS_LIBS) $(JSON_C_LIBS) $(PNG_LIBS) $(JPEG_LIBS) $(WEBP_LIBS) $(JXL_LIBS) -lm -pthread -ldl -o $(BUILD_DIR)/test_host_asan
+	$(CC_CLANG) $(C11_CLANG_FLAGS) $(SAN_FLAGS) $(HOST_CFLAGS) $(PLAT_CFLAGS) $(MEDIA_CFLAGS) $(HOST_SRCS) $(PLAT_SRCS) $(MEDIA_SRCS) tests/test_host_p0.c $(UMBER_HOST_LIBS) $(SDL3_LIBS) $(FONTCONFIG_LIBS) $(SDBUS_LIBS) $(JSON_C_LIBS) $(PNG_LIBS) $(JPEG_LIBS) $(WEBP_LIBS) $(JXL_LIBS) $(P0_WRAP_FLAGS) -lm -pthread -ldl -o $(BUILD_DIR)/test_host_p0_asan
+	$(CC_CLANG) $(C11_CLANG_FLAGS) $(SAN_FLAGS) $(HOST_CFLAGS) $(PLAT_CFLAGS) $(MEDIA_CFLAGS) $(HOST_SRCS) $(PLAT_SRCS) $(MEDIA_SRCS) tests/test_host_p1.c $(UMBER_HOST_LIBS) $(SDL3_LIBS) $(FONTCONFIG_LIBS) $(SDBUS_LIBS) $(JSON_C_LIBS) $(PNG_LIBS) $(JPEG_LIBS) $(WEBP_LIBS) $(JXL_LIBS) $(P1_WRAP_FLAGS) -lm -pthread -ldl -o $(BUILD_DIR)/test_host_p1_asan
 	@set -e; \
 	lvp_icd="$$(ls /usr/share/vulkan/icd.d/lvp_icd*.json 2>/dev/null | head -n 1)"; \
 	if [ -n "$$lvp_icd" ]; then \
@@ -261,17 +276,21 @@ check-clang: | $(BUILD_DIR)
 	$(BUILD_DIR)/clang/test_controls
 	$(CC_CLANG) $(C11_CLANG_FLAGS) -O2 $(CONTROLS_CFLAGS) $(P1_OOM_WRAP_FLAGS) tests/test_controls_p2.c $(BUILD_DIR)/clang/libush_controls.a $(UMBER_LIBS) $(GISHUR_LIBS) -lm -pthread -o $(BUILD_DIR)/clang/test_controls_p2
 	$(BUILD_DIR)/clang/test_controls_p2
-	$(CC_CLANG) $(C11_CLANG_FLAGS) -O2 $(PLAT_CFLAGS) tests/test_plat.c $(BUILD_DIR)/clang/libush_plat.a $(UMBER_LIBS) $(FONTCONFIG_LIBS) $(SDBUS_LIBS) -lm -pthread -ldl -o $(BUILD_DIR)/clang/test_plat
+	$(CC_CLANG) $(C11_CLANG_FLAGS) -O2 $(PLAT_CFLAGS) tests/test_plat.c $(BUILD_DIR)/clang/libush_plat.a $(UMBER_LIBS) $(FONTCONFIG_LIBS) $(SDBUS_LIBS) $(JSON_C_LIBS) -lm -pthread -ldl -o $(BUILD_DIR)/clang/test_plat
 	$(BUILD_DIR)/clang/test_plat
+ifeq ($(HAVE_JSON_C),1)
+	$(CC_CLANG) $(C11_CLANG_FLAGS) -O2 $(PLAT_CFLAGS) tests/test_protocol.c $(BUILD_DIR)/clang/libush_plat.a $(JSON_C_LIBS) -lm -o $(BUILD_DIR)/clang/test_protocol
+	$(BUILD_DIR)/clang/test_protocol
+endif
 	$(CC_CLANG) $(C11_CLANG_FLAGS) -O2 $(MEDIA_CFLAGS) tests/test_media.c $(BUILD_DIR)/clang/libush_media.a $(UMBER_LIBS) $(PNG_LIBS) $(JPEG_LIBS) $(WEBP_LIBS) $(JXL_LIBS) -lm -pthread -o $(BUILD_DIR)/clang/test_media
 	$(BUILD_DIR)/clang/test_media
 	$(CC_CLANG) $(C11_CLANG_FLAGS) -O2 $(DSL_CFLAGS) tests/test_dsl.c $(BUILD_DIR)/clang/libush_dsl.a -lm -o $(BUILD_DIR)/clang/test_dsl
 	$(BUILD_DIR)/clang/test_dsl
-	$(CC_CLANG) $(C11_CLANG_FLAGS) -O2 $(HOST_CFLAGS) $(PLAT_CFLAGS) $(MEDIA_CFLAGS) tests/test_host.c $(BUILD_DIR)/clang/libush_host.a $(BUILD_DIR)/clang/libush_plat.a $(BUILD_DIR)/clang/libush_media.a $(UMBER_HOST_LIBS) $(SDL3_LIBS) $(FONTCONFIG_LIBS) $(SDBUS_LIBS) $(PNG_LIBS) $(JPEG_LIBS) $(WEBP_LIBS) $(JXL_LIBS) -lm -pthread -ldl -o $(BUILD_DIR)/clang/test_host
+	$(CC_CLANG) $(C11_CLANG_FLAGS) -O2 $(HOST_CFLAGS) $(PLAT_CFLAGS) $(MEDIA_CFLAGS) tests/test_host.c $(BUILD_DIR)/clang/libush_host.a $(BUILD_DIR)/clang/libush_plat.a $(BUILD_DIR)/clang/libush_media.a $(UMBER_HOST_LIBS) $(SDL3_LIBS) $(FONTCONFIG_LIBS) $(SDBUS_LIBS) $(JSON_C_LIBS) $(PNG_LIBS) $(JPEG_LIBS) $(WEBP_LIBS) $(JXL_LIBS) -lm -pthread -ldl -o $(BUILD_DIR)/clang/test_host
 	$(BUILD_DIR)/clang/test_host
-	$(CC_CLANG) $(C11_CLANG_FLAGS) -O2 $(HOST_CFLAGS) $(PLAT_CFLAGS) $(MEDIA_CFLAGS) tests/test_host_p0.c $(BUILD_DIR)/clang/libush_host.a $(BUILD_DIR)/clang/libush_plat.a $(BUILD_DIR)/clang/libush_media.a $(UMBER_HOST_LIBS) $(SDL3_LIBS) $(FONTCONFIG_LIBS) $(SDBUS_LIBS) $(PNG_LIBS) $(JPEG_LIBS) $(WEBP_LIBS) $(JXL_LIBS) $(P0_WRAP_FLAGS) -lm -pthread -ldl -o $(BUILD_DIR)/clang/test_host_p0
+	$(CC_CLANG) $(C11_CLANG_FLAGS) -O2 $(HOST_CFLAGS) $(PLAT_CFLAGS) $(MEDIA_CFLAGS) tests/test_host_p0.c $(BUILD_DIR)/clang/libush_host.a $(BUILD_DIR)/clang/libush_plat.a $(BUILD_DIR)/clang/libush_media.a $(UMBER_HOST_LIBS) $(SDL3_LIBS) $(FONTCONFIG_LIBS) $(SDBUS_LIBS) $(JSON_C_LIBS) $(PNG_LIBS) $(JPEG_LIBS) $(WEBP_LIBS) $(JXL_LIBS) $(P0_WRAP_FLAGS) -lm -pthread -ldl -o $(BUILD_DIR)/clang/test_host_p0
 	$(BUILD_DIR)/clang/test_host_p0
-	$(CC_CLANG) $(C11_CLANG_FLAGS) -O2 $(HOST_CFLAGS) $(PLAT_CFLAGS) $(MEDIA_CFLAGS) tests/test_host_p1.c $(BUILD_DIR)/clang/libush_host.a $(BUILD_DIR)/clang/libush_plat.a $(BUILD_DIR)/clang/libush_media.a $(UMBER_HOST_LIBS) $(SDL3_LIBS) $(FONTCONFIG_LIBS) $(SDBUS_LIBS) $(PNG_LIBS) $(JPEG_LIBS) $(WEBP_LIBS) $(JXL_LIBS) $(P1_WRAP_FLAGS) $(P1_OOM_WRAP_FLAGS) -lm -pthread -ldl -o $(BUILD_DIR)/clang/test_host_p1
+	$(CC_CLANG) $(C11_CLANG_FLAGS) -O2 $(HOST_CFLAGS) $(PLAT_CFLAGS) $(MEDIA_CFLAGS) tests/test_host_p1.c $(BUILD_DIR)/clang/libush_host.a $(BUILD_DIR)/clang/libush_plat.a $(BUILD_DIR)/clang/libush_media.a $(UMBER_HOST_LIBS) $(SDL3_LIBS) $(FONTCONFIG_LIBS) $(SDBUS_LIBS) $(JSON_C_LIBS) $(PNG_LIBS) $(JPEG_LIBS) $(WEBP_LIBS) $(JXL_LIBS) $(P1_WRAP_FLAGS) $(P1_OOM_WRAP_FLAGS) -lm -pthread -ldl -o $(BUILD_DIR)/clang/test_host_p1
 	$(BUILD_DIR)/clang/test_host_p1
 	$(MAKE) --no-print-directory CC="$(CC_CLANG)" BUILD_DIR="$(BUILD_DIR)/clang" test-p2
 
@@ -296,7 +315,7 @@ check-install: $(ARCHIVES) | $(BUILD_DIR)
 	stage_pcdir="$$stage_prefix/lib/pkgconfig"; \
 	$(MAKE) --no-print-directory DESTDIR="" PREFIX="$$stage_prefix" LIBDIR="$$stage_prefix/lib" \
 		INCLUDEDIR="$$stage_prefix/include" PKGCONFIGDIR="$$stage_pcdir" install; \
-	for h in access.h atspi.h common.h controls.h plat.h media.h dsl.h host.h; do \
+	for h in access.h atspi.h protocol.h common.h controls.h plat.h media.h dsl.h host.h; do \
 		test -f "$$stage_prefix/include/umber-shell/$$h"; \
 	done; \
 	for lib in libush_controls.a libush_plat.a libush_media.a libush_dsl.a libush_host.a; do \
@@ -335,7 +354,7 @@ FORCE:
 
 .PHONY: test-atspi
 test-atspi: $(BUILD_DIR)/libush_plat.a
-	$(CC) $(BASE_CFLAGS) $(PLAT_CFLAGS) tests/test_atspi.c $< $(SDBUS_LIBS) -o $(BUILD_DIR)/test_atspi
+	$(CC) $(BASE_CFLAGS) $(PLAT_CFLAGS) tests/test_atspi.c $< $(SDBUS_LIBS) $(JSON_C_LIBS) -o $(BUILD_DIR)/test_atspi
 ifeq ($(HAVE_ATSPI),1)
 	$(PYTHON) -IB tests/test_atspi.py $(BUILD_DIR)/test_atspi
 else

@@ -11,6 +11,7 @@
 #include <webp/decode.h>
 #endif
 #if defined(USH_HAVE_JXL) && USH_HAVE_JXL
+#include <dlfcn.h>
 #include <jxl/decode.h>
 #endif
 
@@ -309,17 +310,77 @@ static ush_status decode_webp(const unsigned char *data, size_t len, const ush_i
 #endif
 
 #if defined(USH_HAVE_JXL) && USH_HAVE_JXL
+#ifndef USH_JXL_SONAME
+#define USH_JXL_SONAME "libjxl.so"
+#endif
+
+typedef struct ush_jxl_api {
+    void *handle;
+    bool ready;
+    JxlDecoder *(*decoder_create)(const JxlMemoryManager *);
+    void (*decoder_destroy)(JxlDecoder *);
+    JxlDecoderStatus (*subscribe_events)(JxlDecoder *, int);
+    JxlDecoderStatus (*set_input)(JxlDecoder *, const uint8_t *, size_t);
+    void (*close_input)(JxlDecoder *);
+    JxlDecoderStatus (*process_input)(JxlDecoder *);
+    JxlDecoderStatus (*get_basic_info)(const JxlDecoder *, JxlBasicInfo *);
+    JxlDecoderStatus (*image_out_buffer_size)(const JxlDecoder *, const JxlPixelFormat *, size_t *);
+    JxlDecoderStatus (*set_image_out_buffer)(JxlDecoder *, const JxlPixelFormat *, void *, size_t);
+} ush_jxl_api;
+
+static bool ush_jxl_bind_sym(void *handle, const char *name, void *fn_slot, size_t fn_size) {
+    void *sym = dlsym(handle, name);
+    if (sym == NULL) {
+        return false;
+    }
+    memcpy(fn_slot, &sym, fn_size);
+    return true;
+}
+
+static bool ush_jxl_open(ush_jxl_api *api) {
+    void *h = dlopen(USH_JXL_SONAME, RTLD_LAZY | RTLD_LOCAL);
+    if (h == NULL) {
+        return false;
+    }
+    *api = (ush_jxl_api){.handle = h, .ready = false};
+    bool ok = ush_jxl_bind_sym(h, "JxlDecoderCreate", &api->decoder_create, sizeof(api->decoder_create)) &&
+              ush_jxl_bind_sym(h, "JxlDecoderDestroy", &api->decoder_destroy, sizeof(api->decoder_destroy)) &&
+              ush_jxl_bind_sym(h, "JxlDecoderSubscribeEvents", &api->subscribe_events, sizeof(api->subscribe_events)) &&
+              ush_jxl_bind_sym(h, "JxlDecoderSetInput", &api->set_input, sizeof(api->set_input)) &&
+              ush_jxl_bind_sym(h, "JxlDecoderCloseInput", &api->close_input, sizeof(api->close_input)) &&
+              ush_jxl_bind_sym(h, "JxlDecoderProcessInput", &api->process_input, sizeof(api->process_input)) &&
+              ush_jxl_bind_sym(h, "JxlDecoderGetBasicInfo", &api->get_basic_info, sizeof(api->get_basic_info)) &&
+              ush_jxl_bind_sym(h, "JxlDecoderImageOutBufferSize", &api->image_out_buffer_size,
+                               sizeof(api->image_out_buffer_size)) &&
+              ush_jxl_bind_sym(h, "JxlDecoderSetImageOutBuffer", &api->set_image_out_buffer,
+                               sizeof(api->set_image_out_buffer));
+    if (!ok) {
+        (void)dlclose(h);
+        api->handle = NULL;
+        return false;
+    }
+    api->ready = true;
+    return true;
+}
+
 static ush_status decode_jxl(const unsigned char *data, size_t len, const ush_image_limits *lim, ush_image *out) {
-    JxlDecoder *dec = JxlDecoderCreate(NULL);
+    ush_jxl_api api;
+    if (!ush_jxl_open(&api)) {
+        return USH_ERR_UNAVAILABLE;
+    }
+    const ush_jxl_api *jxl = &api;
+    JxlDecoder *dec = jxl->decoder_create(NULL);
     if (dec == NULL) {
+        (void)dlclose(api.handle);
         return USH_ERR_NO_MEMORY;
     }
-    if (JxlDecoderSubscribeEvents(dec, JXL_DEC_BASIC_INFO | JXL_DEC_FULL_IMAGE) != JXL_DEC_SUCCESS ||
-        JxlDecoderSetInput(dec, data, len) != JXL_DEC_SUCCESS) {
-        JxlDecoderDestroy(dec);
+    if (jxl->subscribe_events(dec, JXL_DEC_BASIC_INFO | JXL_DEC_FULL_IMAGE) != JXL_DEC_SUCCESS ||
+        jxl->set_input(dec, data, len) != JXL_DEC_SUCCESS) {
+        jxl->decoder_destroy(dec);
+        (void)dlclose(api.handle);
         return USH_ERR_SYNTAX;
     }
-    JxlDecoderCloseInput(dec);
+    jxl->close_input(dec);
 
     JxlBasicInfo info;
     JxlPixelFormat fmt = {
@@ -330,9 +391,9 @@ static ush_status decode_jxl(const unsigned char *data, size_t len, const ush_im
     ush_status st = USH_ERR_SYNTAX;
 
     for (;;) {
-        JxlDecoderStatus ds = JxlDecoderProcessInput(dec);
+        JxlDecoderStatus ds = jxl->process_input(dec);
         if (ds == JXL_DEC_BASIC_INFO) {
-            if (JxlDecoderGetBasicInfo(dec, &info) != JXL_DEC_SUCCESS) {
+            if (jxl->get_basic_info(dec, &info) != JXL_DEC_SUCCESS) {
                 st = USH_ERR_SYNTAX;
                 break;
             }
@@ -345,7 +406,7 @@ static ush_status decode_jxl(const unsigned char *data, size_t len, const ush_im
             }
         } else if (ds == JXL_DEC_NEED_IMAGE_OUT_BUFFER) {
             size_t out_bytes = 0U;
-            if (JxlDecoderImageOutBufferSize(dec, &fmt, &out_bytes) != JXL_DEC_SUCCESS ||
+            if (jxl->image_out_buffer_size(dec, &fmt, &out_bytes) != JXL_DEC_SUCCESS ||
                 out_bytes != (size_t)w * (size_t)h * 4U) {
                 st = USH_ERR_SYNTAX;
                 break;
@@ -355,7 +416,7 @@ static ush_status decode_jxl(const unsigned char *data, size_t len, const ush_im
                 st = USH_ERR_NO_MEMORY;
                 break;
             }
-            if (JxlDecoderSetImageOutBuffer(dec, &fmt, rgba, out_bytes) != JXL_DEC_SUCCESS) {
+            if (jxl->set_image_out_buffer(dec, &fmt, rgba, out_bytes) != JXL_DEC_SUCCESS) {
                 st = USH_ERR_SYNTAX;
                 break;
             }
@@ -368,7 +429,8 @@ static ush_status decode_jxl(const unsigned char *data, size_t len, const ush_im
         }
     }
 
-    JxlDecoderDestroy(dec);
+    jxl->decoder_destroy(dec);
+    (void)dlclose(api.handle);
     if (st != USH_OK) {
         free(rgba);
         return st;

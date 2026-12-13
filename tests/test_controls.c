@@ -376,6 +376,21 @@ static void test_paging_identity(void) {
     assert(next);
     assert(!ush_paging_settle(&paging, &other, next, false));
     assert(ush_paging_update(&paging, &in, USH_PAGING_TOWARD_END));
+
+    /* Custom lookahead lead/cap expands prefetch distance without breaking default behavior. */
+    ush_paging tuned = {0};
+    ush_paging_input far_def = {.content_id = 7, .remaining_px = 900.0, .viewport_px = 600.0, .has_more = true};
+    assert(!ush_paging_update(&tuned, &far_def, USH_PAGING_TOWARD_END));
+    ush_paging_input far_wide = far_def;
+    far_wide.lead_viewports = 1.75;
+    far_wide.max_lead_viewports = 3.75;
+    uint64_t wide_t = ush_paging_update(&tuned, &far_wide, USH_PAGING_TOWARD_END);
+    assert(wide_t != 0U);
+    far_wide.remaining_px = 2300.0;
+    far_wide.velocity_px_per_sec = 6000.0;
+    assert(!ush_paging_settle(&tuned, &far_wide, wide_t, true));
+    far_wide.remaining_px = 2200.0;
+    assert(ush_paging_update(&tuned, &far_wide, USH_PAGING_TOWARD_END) != 0U);
 }
 
 static void test_selection(void) {

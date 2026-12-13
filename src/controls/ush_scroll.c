@@ -293,8 +293,14 @@ static bool paging_near_end(const ush_paging_input *input) {
     if (!isfinite(viewport) || viewport <= 0.0 || !isfinite(remaining) || remaining < 0.0 || !isfinite(velocity)) {
         return false;
     }
-    double lead = 0.75 * viewport + 0.25 * fmax(0.0, velocity);
-    return remaining <= fmin(2.0 * viewport, lead);
+    double base_vp = (isfinite(input->lead_viewports) && input->lead_viewports > 0.0) ? input->lead_viewports : 0.75;
+    double cap_vp =
+        (isfinite(input->max_lead_viewports) && input->max_lead_viewports > 0.0) ? input->max_lead_viewports : 2.0;
+    if (cap_vp < base_vp) {
+        cap_vp = base_vp;
+    }
+    double lead = base_vp * viewport + 0.25 * fmax(0.0, velocity);
+    return remaining <= fmin(cap_vp * viewport, lead);
 }
 
 static uint64_t paging_reserve(ush_paging *paging, bool followup) {

@@ -289,6 +289,8 @@ typedef struct ush_paging_input {
     double viewport_px;
     double velocity_px_per_sec; /* Positive toward the end, zero if unavailable. */
     bool has_more; /* Continuation available, independent of flight status. */
+    double lead_viewports; /* Base lookahead in viewports (<= 0 uses default 0.75). */
+    double max_lead_viewports; /* Velocity-scaled lead cap in viewports (<= 0 uses default 2.0). */
 } ush_paging_input;
 
 typedef struct ush_paging {

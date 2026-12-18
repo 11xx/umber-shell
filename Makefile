@@ -79,7 +79,7 @@ CONTROLS_CFLAGS := $(INC_FLAGS) $(UMBER_CFLAGS) $(GISHUR_CFLAGS)
 PLAT_CFLAGS := $(INC_FLAGS) $(JSON_C_CFLAGS) $(UMBER_CFLAGS) $(FONTCONFIG_CFLAGS) $(SDBUS_CFLAGS) $(ATSPI_CFLAGS)
 MEDIA_CFLAGS := $(INC_FLAGS) $(UMBER_CFLAGS) $(PNG_CFLAGS) $(JPEG_CFLAGS) $(WEBP_CFLAGS) $(JXL_CFLAGS)
 DSL_CFLAGS := $(INC_FLAGS)
-HOST_CFLAGS := $(INC_FLAGS) $(UMBER_CFLAGS) $(SDL3_CFLAGS) $(PNG_CFLAGS)
+HOST_CFLAGS := $(INC_FLAGS) $(UMBER_CFLAGS) $(GISHUR_CFLAGS) $(SDL3_CFLAGS) $(PNG_CFLAGS)
 
 ALL_LIBS_LDFLAGS := $(UMBER_HOST_LIBS) $(GISHUR_LIBS) $(SDL3_LIBS) $(FONTCONFIG_LIBS) $(SDBUS_LIBS) $(JSON_C_LIBS) $(PNG_LIBS) $(JPEG_LIBS) $(WEBP_LIBS) -lm -pthread -ldl
 
@@ -92,7 +92,7 @@ PUB_HEADERS := include/umber-shell/common.h include/umber-shell/controls.h \
 	include/umber-shell/access.h include/umber-shell/atspi.h
 PUB_HEADERS += include/umber-shell/protocol.h
 
-CONTROLS_SRCS := src/controls/ush_text_input.c src/controls/ush_password.c src/controls/ush_scroll.c \
+CONTROLS_SRCS := src/controls/ush_text_input.c src/controls/ush_text_area.c src/controls/ush_password.c src/controls/ush_scroll.c \
 	src/controls/ush_selection.c src/controls/ush_table_columns.c src/controls/ush_forms.c \
 	src/controls/ush_marquee.c src/controls/ush_overlay.c src/controls/ush_tooltip.c \
 	src/controls/ush_toast.c src/controls/ush_focus.c
@@ -104,7 +104,7 @@ MEDIA_SRCS := src/media/ush_image_decode.c src/media/ush_image_bmp_gif.c \
 DSL_SRCS := src/dsl/ush_dsl_color.c src/dsl/ush_dsl.c src/dsl/ush_dsl_format.c
 HOST_SRCS := src/host/ush_desktop.c src/host/ush_host.c src/host/ush_render_thread.c \
 	src/host/ush_events.c src/host/ush_see_through.c \
-	src/host/ush_layer_proto.c src/host/ush_layer.c \
+	src/host/ush_layer_proto.c src/host/ush_layer_input.c src/host/ush_layer.c \
 	src/host/ush_studio_window.c
 
 OBJ_DIR := $(BUILD_DIR)/obj
@@ -209,6 +209,8 @@ P2_WRAP_FLAGS := -Wl,--wrap=SDL_GetWindowFlags -Wl,--wrap=SDL_RestoreWindow -Wl,
 test: $(ARCHIVES) | $(BUILD_DIR)
 	$(CC_GCC) $(C11_GCC_FLAGS) -O2 $(CONTROLS_CFLAGS) tests/test_controls.c $(BUILD_DIR)/libush_controls.a $(UMBER_LIBS) $(GISHUR_LIBS) -lm -pthread -o $(BUILD_DIR)/test_controls
 	$(BUILD_DIR)/test_controls
+	$(CC_GCC) $(C11_GCC_FLAGS) -O2 $(CONTROLS_CFLAGS) tests/test_text_area.c $(BUILD_DIR)/libush_controls.a $(UMBER_LIBS) $(GISHUR_LIBS) -lm -pthread -o $(BUILD_DIR)/test_text_area
+	$(BUILD_DIR)/test_text_area
 	$(CC_GCC) $(C11_GCC_FLAGS) -O2 $(CONTROLS_CFLAGS) $(P1_OOM_WRAP_FLAGS) tests/test_controls_p2.c $(BUILD_DIR)/libush_controls.a $(UMBER_LIBS) $(GISHUR_LIBS) -lm -pthread -o $(BUILD_DIR)/test_controls_p2
 	$(BUILD_DIR)/test_controls_p2
 	$(CC_GCC) $(C11_GCC_FLAGS) -O2 $(PLAT_CFLAGS) tests/test_plat.c $(BUILD_DIR)/libush_plat.a $(UMBER_LIBS) $(FONTCONFIG_LIBS) $(SDBUS_LIBS) $(JSON_C_LIBS) -lm -pthread -ldl -o $(BUILD_DIR)/test_plat
@@ -246,6 +248,8 @@ SAN_FLAGS := -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer
 sanitized: | $(BUILD_DIR)
 	$(CC_CLANG) $(C11_CLANG_FLAGS) $(SAN_FLAGS) $(CONTROLS_CFLAGS) $(CONTROLS_SRCS) tests/test_controls.c $(UMBER_LIBS) $(GISHUR_LIBS) -lm -pthread -o $(BUILD_DIR)/test_controls_asan
 	$(BUILD_DIR)/test_controls_asan
+	$(CC_CLANG) $(C11_CLANG_FLAGS) $(SAN_FLAGS) $(CONTROLS_CFLAGS) $(CONTROLS_SRCS) tests/test_text_area.c $(UMBER_LIBS) $(GISHUR_LIBS) -lm -pthread -o $(BUILD_DIR)/test_text_area_asan
+	$(BUILD_DIR)/test_text_area_asan
 	$(CC_CLANG) $(C11_CLANG_FLAGS) $(SAN_FLAGS) $(CONTROLS_CFLAGS) $(CONTROLS_SRCS) tests/test_controls_p2.c $(UMBER_LIBS) $(GISHUR_LIBS) -lm -pthread -o $(BUILD_DIR)/test_controls_p2_asan
 	$(BUILD_DIR)/test_controls_p2_asan
 	$(CC_CLANG) $(C11_CLANG_FLAGS) $(SAN_FLAGS) $(PLAT_CFLAGS) $(PLAT_SRCS) tests/test_plat.c $(UMBER_LIBS) $(FONTCONFIG_LIBS) $(SDBUS_LIBS) $(JSON_C_LIBS) -lm -pthread -ldl -o $(BUILD_DIR)/test_plat_asan
@@ -258,7 +262,7 @@ endif
 	$(BUILD_DIR)/test_media_asan
 	$(CC_CLANG) $(C11_CLANG_FLAGS) $(SAN_FLAGS) $(DSL_CFLAGS) $(DSL_SRCS) tests/test_dsl.c -lm -o $(BUILD_DIR)/test_dsl_asan
 	$(BUILD_DIR)/test_dsl_asan
-	$(CC_CLANG) $(C11_CLANG_FLAGS) $(SAN_FLAGS) $(HOST_CFLAGS) src/host/ush_layer_proto.c src/host/ush_layer.c tests/test_layer.c $(UMBER_HOST_LIBS) -lm -pthread -ldl -o $(BUILD_DIR)/test_layer_asan
+	$(CC_CLANG) $(C11_CLANG_FLAGS) $(SAN_FLAGS) $(HOST_CFLAGS) src/host/ush_layer_proto.c src/host/ush_layer_input.c src/host/ush_layer.c tests/test_layer.c $(UMBER_HOST_LIBS) -lm -pthread -ldl -o $(BUILD_DIR)/test_layer_asan
 	ASAN_OPTIONS="detect_leaks=1" $(BUILD_DIR)/test_layer_asan
 	$(CC_CLANG) $(C11_CLANG_FLAGS) $(SAN_FLAGS) $(HOST_CFLAGS) $(PLAT_CFLAGS) $(MEDIA_CFLAGS) $(HOST_SRCS) $(PLAT_SRCS) $(MEDIA_SRCS) tests/test_host.c $(UMBER_HOST_LIBS) $(SDL3_LIBS) $(FONTCONFIG_LIBS) $(SDBUS_LIBS) $(JSON_C_LIBS) $(PNG_LIBS) $(JPEG_LIBS) $(WEBP_LIBS) -lm -pthread -ldl -o $(BUILD_DIR)/test_host_asan
 	$(CC_CLANG) $(C11_CLANG_FLAGS) $(SAN_FLAGS) $(HOST_CFLAGS) $(PLAT_CFLAGS) $(MEDIA_CFLAGS) $(HOST_SRCS) $(PLAT_SRCS) $(MEDIA_SRCS) tests/test_host_p0.c $(UMBER_HOST_LIBS) $(SDL3_LIBS) $(FONTCONFIG_LIBS) $(SDBUS_LIBS) $(JSON_C_LIBS) $(PNG_LIBS) $(JPEG_LIBS) $(WEBP_LIBS) $(P0_WRAP_FLAGS) -lm -pthread -ldl -o $(BUILD_DIR)/test_host_p0_asan
@@ -280,6 +284,8 @@ check-clang: | $(BUILD_DIR)
 	NM="$(NM)" $(PYTHON) scripts/check-style.py --archives $(BUILD_DIR)/clang/libush_controls.a $(BUILD_DIR)/clang/libush_plat.a $(BUILD_DIR)/clang/libush_media.a $(BUILD_DIR)/clang/libush_dsl.a $(BUILD_DIR)/clang/libush_host.a
 	$(CC_CLANG) $(C11_CLANG_FLAGS) -O2 $(CONTROLS_CFLAGS) tests/test_controls.c $(BUILD_DIR)/clang/libush_controls.a $(UMBER_LIBS) $(GISHUR_LIBS) -lm -pthread -o $(BUILD_DIR)/clang/test_controls
 	$(BUILD_DIR)/clang/test_controls
+	$(CC_CLANG) $(C11_CLANG_FLAGS) -O2 $(CONTROLS_CFLAGS) tests/test_text_area.c $(BUILD_DIR)/clang/libush_controls.a $(UMBER_LIBS) $(GISHUR_LIBS) -lm -pthread -o $(BUILD_DIR)/clang/test_text_area
+	$(BUILD_DIR)/clang/test_text_area
 	$(CC_CLANG) $(C11_CLANG_FLAGS) -O2 $(CONTROLS_CFLAGS) $(P1_OOM_WRAP_FLAGS) tests/test_controls_p2.c $(BUILD_DIR)/clang/libush_controls.a $(UMBER_LIBS) $(GISHUR_LIBS) -lm -pthread -o $(BUILD_DIR)/clang/test_controls_p2
 	$(BUILD_DIR)/clang/test_controls_p2
 	$(CC_CLANG) $(C11_CLANG_FLAGS) -O2 $(PLAT_CFLAGS) tests/test_plat.c $(BUILD_DIR)/clang/libush_plat.a $(UMBER_LIBS) $(FONTCONFIG_LIBS) $(SDBUS_LIBS) $(JSON_C_LIBS) -lm -pthread -ldl -o $(BUILD_DIR)/clang/test_plat

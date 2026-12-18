@@ -5,6 +5,7 @@
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 static void test_math_helpers(void) {
     assert(ush_layer_scale_pixels(0U, 120U) == 0U);
@@ -40,9 +41,49 @@ static void test_defaults_and_null_guards(void) {
     assert(!ush_layer_has_shell(NULL));
     assert(!ush_layer_has_subcompositor(NULL));
     assert(!ush_layer_has_shm(NULL));
+    assert(!ush_layer_has_keyboard(NULL));
+    assert(!ush_layer_has_cursor_shape(NULL));
     assert(ush_layer_surface_scale_num(NULL) == (uint32_t)USH_LAYER_SCALE_UNIT);
     assert(ush_layer_surface_open(NULL, &cfg, NULL) == USH_ERR_INVALID_ARG);
     assert(ush_layer_strip_open(NULL, NULL, NULL) == USH_ERR_INVALID_ARG);
+    assert(ush_layer_surface_set_keyboard_interactivity(NULL, USH_LAYER_KEYBOARD_ON_DEMAND) == USH_ERR_INVALID_ARG);
+    assert(ush_layer_surface_set_anchor(NULL, USH_LAYER_ANCHOR_TOP) == USH_ERR_INVALID_ARG);
+    uint32_t ow = 123U;
+    uint32_t oh = 456U;
+    assert(!ush_layer_surface_output_size(NULL, &ow, &oh));
+    assert(ow == 123U && oh == 456U);
+    assert(ush_layer_surface_output_name(NULL) == NULL);
+    ush_layer_set_keyboard_callback(NULL, NULL, NULL);
+    assert(ush_layer_repeat_timeout_ms(NULL, 1000ULL) == -1);
+    ush_layer_dispatch_repeat(NULL, 1000ULL);
+    assert(ush_layer_set_cursor_shape(NULL, 0U, USH_LAYER_CURSOR_DEFAULT) == USH_ERR_INVALID_ARG);
+
+    ush_clipboard_ops clip = ush_layer_clipboard_ops();
+    assert(clip.get_text != NULL && clip.set_text != NULL && clip.free_text != NULL);
+    const char *orig_wl = getenv("WAYLAND_DISPLAY");
+    char saved_wl[256] = "";
+    if (orig_wl != NULL) {
+        size_t n = strlen(orig_wl);
+        if (n >= sizeof saved_wl) {
+            n = sizeof saved_wl - 1U;
+        }
+        memcpy(saved_wl, orig_wl, n);
+        saved_wl[n] = '\0';
+    }
+    assert(unsetenv("WAYLAND_DISPLAY") == 0);
+    char *clip_text = NULL;
+    size_t clip_len = 0U;
+    assert(clip.get_text(clip.userdata, &clip_text, &clip_len) == USH_ERR_UNAVAILABLE);
+    assert(clip.set_text(clip.userdata, "abc", 3U) == USH_ERR_UNAVAILABLE);
+    assert(clip.set_text(clip.userdata, NULL, 1U) == USH_ERR_INVALID_ARG);
+    if (orig_wl != NULL) {
+        assert(setenv("WAYLAND_DISPLAY", saved_wl, 1) == 0);
+    }
+}
+
+static void noop_key_cb(void *user_data, const ush_layer_key_event *event) {
+    (void)user_data;
+    (void)event;
 }
 
 static void test_live_wayland_layer_and_strips(void) {
@@ -109,6 +150,32 @@ static void test_live_wayland_layer_and_strips(void) {
     ush_layer_rect hit = {.x = 0, .y = 0, .width = 16, .height = 16};
     assert(ush_layer_surface_set_input_region(surf, USH_LAYER_INPUT_RECTS, &hit, 1U) == USH_OK);
     assert(ush_layer_surface_set_margin(surf, (ush_layer_margins){.top = 12, .left = 12}) == USH_OK);
+
+    /* Dynamic keyboard interactivity & anchor updates. */
+    assert(ush_layer_surface_set_keyboard_interactivity(surf, (ush_layer_keyboard)99) == USH_ERR_INVALID_ARG);
+    assert(ush_layer_surface_set_keyboard_interactivity(surf, USH_LAYER_KEYBOARD_ON_DEMAND) == USH_OK);
+    assert(ush_layer_surface_set_anchor(surf, 0x40U) == USH_ERR_INVALID_ARG);
+    assert(ush_layer_surface_set_anchor(surf, USH_LAYER_ANCHOR_BOTTOM | USH_LAYER_ANCHOR_RIGHT) == USH_OK);
+    assert(ush_layer_surface_commit(surf) == USH_OK);
+    assert(ush_layer_roundtrip(layer) == USH_OK);
+    assert(ush_layer_surface_set_keyboard_interactivity(surf, USH_LAYER_KEYBOARD_NONE) == USH_OK);
+    assert(ush_layer_surface_commit(surf) == USH_OK);
+    assert(ush_layer_roundtrip(layer) == USH_OK);
+
+    /* Keyboard callback, repeat polling, and cursor shape validation. */
+    ush_layer_set_keyboard_callback(layer, noop_key_cb, NULL);
+    assert(ush_layer_repeat_timeout_ms(layer, 1000ULL) == -1);
+    ush_layer_dispatch_repeat(layer, 1000ULL);
+    assert(ush_layer_set_cursor_shape(layer, 0U, (ush_layer_cursor)99) == USH_ERR_INVALID_ARG);
+    ush_status cur_st = ush_layer_set_cursor_shape(layer, 0U, USH_LAYER_CURSOR_TEXT);
+    assert(cur_st == (ush_layer_has_cursor_shape(layer) ? USH_OK : USH_ERR_UNAVAILABLE));
+
+    /* Output logical size query when output is resolved. */
+    uint32_t out_w = 0U;
+    uint32_t out_h = 0U;
+    if (ush_layer_surface_output_size(surf, &out_w, &out_h)) {
+        assert(out_w > 0U && out_h > 0U);
+    }
 
     if (ush_layer_has_subcompositor(layer) && ush_layer_has_shm(layer)) {
         ush_layer_strip_spec spec = {

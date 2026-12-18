@@ -23,6 +23,7 @@
  */
 
 #include <umber-shell/common.h>
+#include <umber-shell/controls.h>
 
 #include <umber.h>
 
@@ -87,6 +88,32 @@ enum {
     USH_LAYER_POINTER_KIND_COUNT = USH_LAYER_POINTER_AXIS + 1,
 };
 
+typedef enum ush_layer_key_kind {
+    USH_LAYER_KEY_ENTER = 0,
+    USH_LAYER_KEY_LEAVE,
+    USH_LAYER_KEY_KEY,
+} ush_layer_key_kind;
+
+enum {
+    USH_LAYER_KEY_KIND_COUNT = USH_LAYER_KEY_KEY + 1,
+};
+
+typedef enum ush_layer_cursor {
+    USH_LAYER_CURSOR_DEFAULT = 0,
+    USH_LAYER_CURSOR_POINTER,
+    USH_LAYER_CURSOR_TEXT,
+    USH_LAYER_CURSOR_GRAB,
+    USH_LAYER_CURSOR_GRABBING,
+    USH_LAYER_CURSOR_EW_RESIZE,
+    USH_LAYER_CURSOR_NS_RESIZE,
+    USH_LAYER_CURSOR_NWSE_RESIZE,
+    USH_LAYER_CURSOR_NESW_RESIZE,
+} ush_layer_cursor;
+
+enum {
+    USH_LAYER_CURSOR_COUNT = USH_LAYER_CURSOR_NESW_RESIZE + 1,
+};
+
 typedef struct ush_layer_rect {
     int32_t x;
     int32_t y;
@@ -132,6 +159,21 @@ typedef struct ush_layer_pointer_event {
 
 typedef void (*ush_layer_pointer_fn)(void *user_data, const ush_layer_pointer_event *event);
 
+typedef struct ush_layer_key_event {
+    ush_layer_key_kind kind;
+    ush_layer_surface *surface;
+    ush_key key;
+    uint32_t mods;
+    bool pressed;
+    bool repeat;
+    char utf8[32];
+    uint32_t utf8_len;
+    uint32_t serial;
+    uint32_t time_ms;
+} ush_layer_key_event;
+
+typedef void (*ush_layer_key_fn)(void *user_data, const ush_layer_key_event *event);
+
 typedef struct ush_layer_strip_spec {
     int32_t x;
     int32_t y;
@@ -151,6 +193,8 @@ bool ush_layer_has_shell(const ush_layer *layer);
 bool ush_layer_has_subcompositor(const ush_layer *layer);
 bool ush_layer_has_shm(const ush_layer *layer);
 bool ush_layer_has_fractional_scale(const ush_layer *layer);
+bool ush_layer_has_keyboard(const ush_layer *layer);
+bool ush_layer_has_cursor_shape(const ush_layer *layer);
 
 ush_status ush_layer_roundtrip(ush_layer *layer);
 ush_status ush_layer_request_sync(ush_layer *layer);
@@ -166,6 +210,17 @@ ush_status ush_layer_read_events(ush_layer *layer);
 ush_status ush_layer_dispatch(ush_layer *layer);
 
 void ush_layer_set_pointer_callback(ush_layer *layer, ush_layer_pointer_fn fn, void *user_data);
+void ush_layer_set_keyboard_callback(ush_layer *layer, ush_layer_key_fn fn, void *user_data);
+
+/* Non-blocking key repeat helpers for caller poll() loops; timeout returns -1 when idle. */
+int ush_layer_repeat_timeout_ms(const ush_layer *layer, uint64_t now_ms);
+void ush_layer_dispatch_repeat(ush_layer *layer, uint64_t now_ms);
+
+/* Applies cursor shape via wp_cursor_shape_manager_v1; returns USH_ERR_UNAVAILABLE if unsupported. */
+ush_status ush_layer_set_cursor_shape(ush_layer *layer, uint32_t pointer_enter_serial, ush_layer_cursor shape);
+
+/* Returns Wayland clipboard ops backed by wl-paste/wl-copy with bounded timeouts. */
+ush_clipboard_ops ush_layer_clipboard_ops(void);
 
 ush_layer_surface_config ush_layer_surface_config_default(void);
 ush_status ush_layer_surface_open(ush_layer *layer, const ush_layer_surface_config *cfg, ush_layer_surface **out);
@@ -182,9 +237,13 @@ uint32_t ush_layer_surface_scale_num(const ush_layer_surface *surface);
 float ush_layer_surface_scale(const ush_layer_surface *surface);
 void ush_layer_surface_logical_size(const ush_layer_surface *surface, uint32_t *out_w, uint32_t *out_h);
 void ush_layer_surface_pixel_size(const ush_layer_surface *surface, uint32_t *out_w, uint32_t *out_h);
+bool ush_layer_surface_output_size(const ush_layer_surface *surface, uint32_t *out_w, uint32_t *out_h);
+const char *ush_layer_surface_output_name(const ush_layer_surface *surface);
 
 ush_status ush_layer_surface_set_margin(ush_layer_surface *surface, ush_layer_margins margins);
 ush_status ush_layer_surface_set_size(ush_layer_surface *surface, uint32_t width, uint32_t height);
+ush_status ush_layer_surface_set_anchor(ush_layer_surface *surface, uint32_t anchor);
+ush_status ush_layer_surface_set_keyboard_interactivity(ush_layer_surface *surface, ush_layer_keyboard mode);
 ush_status ush_layer_surface_set_input_region(ush_layer_surface *surface, ush_layer_input_mode mode,
                                               const ush_layer_rect *rects, uint32_t count);
 ush_status ush_layer_surface_commit(ush_layer_surface *surface);

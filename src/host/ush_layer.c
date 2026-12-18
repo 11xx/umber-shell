@@ -163,6 +163,7 @@ ush_status ush_layer_open(const char *display_name, ush_layer **out) {
         return USH_ERR_UNAVAILABLE;
     }
     ush_layer_internal_init_proto(layer);
+    ush_layer_internal_init_keyboard(layer);
     layer->sync_cb.done = on_sync_done;
     layer->frame_cb.done = on_frame_done;
     layer->surface_cb.enter = on_surface_enter;
@@ -175,6 +176,7 @@ ush_status ush_layer_open(const char *display_name, ush_layer **out) {
 
     layer->display = layer->wl.display_connect(display_name);
     if (layer->display == NULL) {
+        ush_layer_internal_destroy_keyboard(layer);
         ush_layer_internal_unload_wl(&layer->wl);
         free(layer);
         return USH_ERR_UNAVAILABLE;
@@ -192,6 +194,24 @@ ush_status ush_layer_open(const char *display_name, ush_layer **out) {
 
 static void destroy_globals(ush_layer *layer) {
     const ush_wl_api *wl = &layer->wl;
+    ush_layer_internal_destroy_cursor_dev(layer);
+    if (layer->cursor_shape_mgr != NULL) {
+        (void)wl->proxy_marshal_flags(layer->cursor_shape_mgr, USH_WP_CURSOR_MGR_DESTROY, NULL, 1U,
+                                      USH_WL_MARSHAL_FLAG_DESTROY);
+    }
+    if (layer->xdg_output_mgr != NULL) {
+        (void)wl->proxy_marshal_flags(layer->xdg_output_mgr, USH_ZXDG_OUTPUT_MGR_DESTROY, NULL,
+                                      wl->proxy_get_version(layer->xdg_output_mgr), USH_WL_MARSHAL_FLAG_DESTROY);
+    }
+    if (layer->keyboard != NULL) {
+        uint32_t v = wl->proxy_get_version(layer->keyboard);
+        if (v >= 3U) {
+            (void)wl->proxy_marshal_flags(layer->keyboard, USH_WL_KEYBOARD_RELEASE, NULL, v,
+                                          USH_WL_MARSHAL_FLAG_DESTROY);
+        } else {
+            wl->proxy_destroy(layer->keyboard);
+        }
+    }
     if (layer->pointer != NULL) {
         uint32_t v = wl->proxy_get_version(layer->pointer);
         if (v >= 3U) {
@@ -249,6 +269,7 @@ void ush_layer_close(ush_layer *layer) {
     ush_layer_internal_free_outputs(layer, &layer->outputs);
     ush_layer_internal_free_outputs(layer, &layer->removed_outputs);
     destroy_globals(layer);
+    ush_layer_internal_destroy_keyboard(layer);
     if (layer->display != NULL) {
         (void)layer->wl.display_flush(layer->display);
         layer->wl.display_disconnect(layer->display);
@@ -282,6 +303,14 @@ bool ush_layer_has_shm(const ush_layer *layer) {
 
 bool ush_layer_has_fractional_scale(const ush_layer *layer) {
     return layer != NULL && layer->frac_mgr != NULL && layer->viewporter != NULL;
+}
+
+bool ush_layer_has_keyboard(const ush_layer *layer) {
+    return layer != NULL && layer->keyboard != NULL;
+}
+
+bool ush_layer_has_cursor_shape(const ush_layer *layer) {
+    return layer != NULL && layer->cursor_shape_mgr != NULL && layer->pointer != NULL;
 }
 
 ush_status ush_layer_roundtrip(ush_layer *layer) {
@@ -511,17 +540,20 @@ ush_status ush_layer_surface_open(ush_layer *layer, const ush_layer_surface_conf
         return USH_ERR_UNAVAILABLE;
     }
     void *output_proxy = NULL;
+    ush_layer_output *cfg_output = NULL;
     if (cfg->output_name != NULL && cfg->output_name[0] != '\0') {
-        output_proxy = ush_layer_internal_find_output_proxy(layer, cfg->output_name);
-        if (output_proxy == NULL) {
+        cfg_output = ush_layer_internal_find_output_by_name(layer, cfg->output_name);
+        if (cfg_output == NULL) {
             return USH_ERR_UNAVAILABLE;
         }
+        output_proxy = cfg_output->proxy;
     }
     ush_layer_surface *s = calloc(1U, sizeof *s);
     if (s == NULL) {
         return USH_ERR_NO_MEMORY;
     }
     s->layer = layer;
+    s->configured_output = cfg_output;
     s->requested_w = cfg->width;
     s->requested_h = cfg->height;
     s->configured_w = cfg->width;
@@ -570,6 +602,10 @@ void ush_layer_surface_close(ush_layer_surface *surface) {
     const ush_wl_api *wl = &layer->wl;
     if (layer->pointer_focus == surface) {
         layer->pointer_focus = NULL;
+    }
+    if (layer->keyboard_focus == surface) {
+        layer->keyboard_focus = NULL;
+        ush_layer_internal_cancel_repeat(layer);
     }
     for (ush_layer_surface **p = &layer->surfaces; *p != NULL; p = &(*p)->next) {
         if (*p == surface) {
@@ -688,6 +724,63 @@ void ush_layer_surface_pixel_size(const ush_layer_surface *surface, uint32_t *ou
     }
 }
 
+static const ush_layer_output *resolve_surface_output(const ush_layer_surface *surface) {
+    if (surface == NULL || surface->layer == NULL) {
+        return NULL;
+    }
+    if (surface->entered != NULL && surface->entered->output != NULL) {
+        return surface->entered->output;
+    }
+    if (surface->configured_output != NULL) {
+        return surface->configured_output;
+    }
+    if (surface->layer->outputs != NULL && surface->layer->outputs->next == NULL) {
+        return surface->layer->outputs;
+    }
+    return NULL;
+}
+
+bool ush_layer_surface_output_size(const ush_layer_surface *surface, uint32_t *out_w, uint32_t *out_h) {
+    const ush_layer_output *out = resolve_surface_output(surface);
+    if (out == NULL) {
+        return false;
+    }
+    uint32_t lw = 0U;
+    uint32_t lh = 0U;
+    if (out->has_logical_size && out->logical_w > 0U && out->logical_h > 0U) {
+        lw = out->logical_w;
+        lh = out->logical_h;
+    } else if (out->mode_w > 0 && out->mode_h > 0) {
+        int32_t mw = out->mode_w;
+        int32_t mh = out->mode_h;
+        if ((out->transform & 1) != 0) {
+            int32_t tmp = mw;
+            mw = mh;
+            mh = tmp;
+        }
+        int32_t sc = out->scale > 0 ? out->scale : 1;
+        lw = (uint32_t)((mw + sc - 1) / sc);
+        lh = (uint32_t)((mh + sc - 1) / sc);
+    } else {
+        return false;
+    }
+    if (out_w != NULL) {
+        *out_w = lw;
+    }
+    if (out_h != NULL) {
+        *out_h = lh;
+    }
+    return true;
+}
+
+const char *ush_layer_surface_output_name(const ush_layer_surface *surface) {
+    const ush_layer_output *out = resolve_surface_output(surface);
+    if (out == NULL || out->name[0] == '\0') {
+        return NULL;
+    }
+    return out->name;
+}
+
 ush_status ush_layer_surface_set_margin(ush_layer_surface *surface, ush_layer_margins margins) {
     if (surface == NULL || surface->zwlr_surface == NULL) {
         return USH_ERR_INVALID_ARG;
@@ -713,6 +806,35 @@ ush_status ush_layer_surface_set_size(ush_layer_surface *surface, uint32_t width
         (void)wl->proxy_marshal_flags(surface->viewport, USH_WP_VIEWPORT_SET_DESTINATION, NULL, 1U, 0U, (int32_t)width,
                                       (int32_t)height);
     }
+    surface->dirty = true;
+    return USH_OK;
+}
+
+ush_status ush_layer_surface_set_anchor(ush_layer_surface *surface, uint32_t anchor) {
+    const uint32_t all_anchors =
+        USH_LAYER_ANCHOR_TOP | USH_LAYER_ANCHOR_BOTTOM | USH_LAYER_ANCHOR_LEFT | USH_LAYER_ANCHOR_RIGHT;
+    if (surface == NULL || surface->zwlr_surface == NULL || (anchor & ~all_anchors) != 0U) {
+        return USH_ERR_INVALID_ARG;
+    }
+    const ush_wl_api *wl = &surface->layer->wl;
+    surface->anchor = anchor;
+    (void)wl->proxy_marshal_flags(surface->zwlr_surface, USH_ZWLR_SURFACE_SET_ANCHOR, NULL,
+                                  wl->proxy_get_version(surface->zwlr_surface), 0U, anchor);
+    surface->dirty = true;
+    return USH_OK;
+}
+
+ush_status ush_layer_surface_set_keyboard_interactivity(ush_layer_surface *surface, ush_layer_keyboard mode) {
+    if (surface == NULL || surface->zwlr_surface == NULL || (uint32_t)mode >= (uint32_t)USH_LAYER_KEYBOARD_COUNT) {
+        return USH_ERR_INVALID_ARG;
+    }
+    const ush_wl_api *wl = &surface->layer->wl;
+    uint32_t lver = wl->proxy_get_version(surface->zwlr_surface);
+    uint32_t kb = (uint32_t)mode;
+    if (mode == USH_LAYER_KEYBOARD_ON_DEMAND && lver < 4U) {
+        kb = (uint32_t)USH_LAYER_KEYBOARD_NONE;
+    }
+    (void)wl->proxy_marshal_flags(surface->zwlr_surface, USH_ZWLR_SURFACE_SET_KEYBOARD, NULL, lver, 0U, kb);
     surface->dirty = true;
     return USH_OK;
 }

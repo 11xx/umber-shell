@@ -49,7 +49,8 @@ bool ush_layer_internal_load_wl(ush_wl_api *wl) {
               load_sym(wl->lib, "wl_shm_pool_interface", &wl->shm_pool_iface) &&
               load_sym(wl->lib, "wl_buffer_interface", &wl->buffer_iface) &&
               load_sym(wl->lib, "wl_seat_interface", &wl->seat_iface) &&
-              load_sym(wl->lib, "wl_pointer_interface", &wl->pointer_iface);
+              load_sym(wl->lib, "wl_pointer_interface", &wl->pointer_iface) &&
+              load_sym(wl->lib, "wl_keyboard_interface", &wl->keyboard_iface);
     if (!ok) {
         dlclose(wl->lib);
         *wl = (ush_wl_api){0};
@@ -165,9 +166,66 @@ static void init_scale_ifaces(ush_layer_proto *p) {
     };
 }
 
+static void init_extra_ifaces(ush_layer_proto *p, const ush_wl_api *wl) {
+    p->types[14] = &p->xdg_out_iface;
+    p->types[15] = wl->output_iface;
+    p->types[16] = &p->cursor_dev_iface;
+    p->types[17] = wl->pointer_iface;
+    p->types[18] = &p->cursor_dev_iface;
+    p->types[19] = NULL;
+
+    p->xdg_out_mgr_reqs[0] = (ush_wl_msg){.name = "destroy", .signature = "", .types = p->types + 0};
+    p->xdg_out_mgr_reqs[1] = (ush_wl_msg){.name = "get_xdg_output", .signature = "no", .types = p->types + 14};
+    p->xdg_out_mgr_iface = (ush_wl_iface){
+        .name = "zxdg_output_manager_v1",
+        .version = 3,
+        .method_count = 2,
+        .methods = p->xdg_out_mgr_reqs,
+        .event_count = 0,
+        .events = NULL,
+    };
+
+    p->xdg_out_reqs[0] = (ush_wl_msg){.name = "destroy", .signature = "", .types = p->types + 0};
+    p->xdg_out_evts[0] = (ush_wl_msg){.name = "logical_position", .signature = "ii", .types = p->types + 0};
+    p->xdg_out_evts[1] = (ush_wl_msg){.name = "logical_size", .signature = "ii", .types = p->types + 0};
+    p->xdg_out_evts[2] = (ush_wl_msg){.name = "done", .signature = "", .types = p->types + 0};
+    p->xdg_out_evts[3] = (ush_wl_msg){.name = "name", .signature = "2s", .types = p->types + 0};
+    p->xdg_out_evts[4] = (ush_wl_msg){.name = "description", .signature = "2s", .types = p->types + 0};
+    p->xdg_out_iface = (ush_wl_iface){
+        .name = "zxdg_output_v1",
+        .version = 3,
+        .method_count = 1,
+        .methods = p->xdg_out_reqs,
+        .event_count = 5,
+        .events = p->xdg_out_evts,
+    };
+
+    p->cursor_mgr_reqs[0] = (ush_wl_msg){.name = "destroy", .signature = "", .types = p->types + 0};
+    p->cursor_mgr_reqs[1] = (ush_wl_msg){.name = "get_pointer", .signature = "no", .types = p->types + 16};
+    p->cursor_mgr_reqs[2] = (ush_wl_msg){.name = "get_tablet_tool_v2", .signature = "no", .types = p->types + 18};
+    p->cursor_mgr_iface = (ush_wl_iface){
+        .name = "wp_cursor_shape_manager_v1",
+        .version = 1,
+        .method_count = 3,
+        .methods = p->cursor_mgr_reqs,
+        .event_count = 0,
+        .events = NULL,
+    };
+
+    p->cursor_dev_reqs[0] = (ush_wl_msg){.name = "destroy", .signature = "", .types = p->types + 0};
+    p->cursor_dev_reqs[1] = (ush_wl_msg){.name = "set_shape", .signature = "uu", .types = p->types + 0};
+    p->cursor_dev_iface = (ush_wl_iface){
+        .name = "wp_cursor_shape_device_v1",
+        .version = 1,
+        .method_count = 2,
+        .methods = p->cursor_dev_reqs,
+        .event_count = 0,
+        .events = NULL,
+    };
+}
+
 static void on_output_geometry(void *data, void *output, int32_t x, int32_t y, int32_t phys_w, int32_t phys_h,
                                int32_t subpixel, const char *make, const char *model, int32_t transform) {
-    (void)data;
     (void)output;
     (void)x;
     (void)y;
@@ -176,16 +234,18 @@ static void on_output_geometry(void *data, void *output, int32_t x, int32_t y, i
     (void)subpixel;
     (void)make;
     (void)model;
-    (void)transform;
+    ush_layer_output *out = data;
+    out->transform = transform;
 }
 
 static void on_output_mode(void *data, void *output, uint32_t flags, int32_t w, int32_t h, int32_t refresh) {
-    (void)data;
     (void)output;
-    (void)flags;
-    (void)w;
-    (void)h;
     (void)refresh;
+    ush_layer_output *out = data;
+    if (w > 0 && h > 0 && ((flags & (uint32_t)USH_WL_OUTPUT_MODE_CURRENT) != 0U || out->mode_w <= 0)) {
+        out->mode_w = w;
+        out->mode_h = h;
+    }
 }
 
 static void on_output_done(void *data, void *output) {
@@ -231,7 +291,57 @@ static void on_output_description(void *data, void *proxy, const char *desc) {
     (void)desc;
 }
 
-static ush_layer_surface *find_surface_by_wl(const ush_layer *layer, const void *wl_surface) {
+static void on_xdg_output_logical_position(void *data, void *xdg_output, int32_t x, int32_t y) {
+    (void)xdg_output;
+    ush_layer_output *out = data;
+    out->logical_x = x;
+    out->logical_y = y;
+}
+
+static void on_xdg_output_logical_size(void *data, void *xdg_output, int32_t width, int32_t height) {
+    (void)xdg_output;
+    ush_layer_output *out = data;
+    if (width > 0 && height > 0) {
+        out->logical_w = (uint32_t)width;
+        out->logical_h = (uint32_t)height;
+        out->has_logical_size = true;
+    }
+}
+
+static void on_xdg_output_done(void *data, void *xdg_output) {
+    (void)data;
+    (void)xdg_output;
+}
+
+static void on_xdg_output_name(void *data, void *xdg_output, const char *name) {
+    (void)xdg_output;
+    ush_layer_output *out = data;
+    if (out->name[0] == '\0' && name != NULL) {
+        on_output_name(out, out->proxy, name);
+    }
+}
+
+static void on_xdg_output_description(void *data, void *xdg_output, const char *desc) {
+    (void)data;
+    (void)xdg_output;
+    (void)desc;
+}
+
+static void attach_xdg_output(ush_layer *layer, ush_layer_output *out) {
+    if (layer->xdg_output_mgr == NULL || out->proxy == NULL || out->xdg_output != NULL) {
+        return;
+    }
+    const ush_wl_api *wl = &layer->wl;
+    uint32_t ver = wl->proxy_get_version(layer->xdg_output_mgr);
+    out->xdg_output = wl->proxy_marshal_flags(layer->xdg_output_mgr, USH_ZXDG_OUTPUT_MGR_GET_XDG_OUTPUT,
+                                              &layer->proto.xdg_out_iface, ver, 0U, NULL, out->proxy);
+    if (out->xdg_output != NULL) {
+        (void)ush_layer_internal_add_listener(wl, out->xdg_output, &layer->xdg_output_cb, out);
+        layer->outputs_bound_since_roundtrip = true;
+    }
+}
+
+ush_layer_surface *ush_layer_internal_find_surface_by_wl(const ush_layer *layer, const void *wl_surface) {
     for (ush_layer_surface *s = layer->surfaces; s != NULL; s = s->next) {
         if (s->wl_surface == wl_surface) {
             return s;
@@ -249,7 +359,7 @@ static void emit_pointer(const ush_layer *layer, const ush_layer_pointer_event *
 static void on_ptr_enter(void *data, void *pointer, uint32_t serial, void *surface, int32_t sx, int32_t sy) {
     (void)pointer;
     ush_layer *layer = data;
-    ush_layer_surface *surf = find_surface_by_wl(layer, surface);
+    ush_layer_surface *surf = ush_layer_internal_find_surface_by_wl(layer, surface);
     layer->pointer_focus = surf;
     layer->pointer_x = (double)sx / 256.0;
     layer->pointer_y = (double)sy / 256.0;
@@ -266,7 +376,7 @@ static void on_ptr_enter(void *data, void *pointer, uint32_t serial, void *surfa
 static void on_ptr_leave(void *data, void *pointer, uint32_t serial, void *surface) {
     (void)pointer;
     ush_layer *layer = data;
-    ush_layer_surface *surf = find_surface_by_wl(layer, surface);
+    ush_layer_surface *surf = ush_layer_internal_find_surface_by_wl(layer, surface);
     if (layer->pointer_focus == surf) {
         layer->pointer_focus = NULL;
     }
@@ -403,6 +513,7 @@ static void on_seat_capabilities(void *data, void *seat, uint32_t capabilities) 
             (void)ush_layer_internal_add_listener(&layer->wl, layer->pointer, &layer->pointer_cb, layer);
         }
     } else if (!has_ptr && layer->pointer != NULL) {
+        ush_layer_internal_destroy_cursor_dev(layer);
         uint32_t ver = layer->wl.proxy_get_version(layer->pointer);
         if (ver >= 3U) {
             (void)layer->wl.proxy_marshal_flags(layer->pointer, USH_WL_POINTER_RELEASE, NULL, ver,
@@ -412,6 +523,27 @@ static void on_seat_capabilities(void *data, void *seat, uint32_t capabilities) 
         }
         layer->pointer = NULL;
         layer->pointer_focus = NULL;
+    }
+
+    bool has_kbd = (capabilities & (uint32_t)USH_WL_SEAT_CAP_KEYBOARD) != 0U;
+    if (has_kbd && layer->keyboard == NULL) {
+        uint32_t ver = layer->wl.proxy_get_version(seat);
+        layer->keyboard =
+            layer->wl.proxy_marshal_flags(seat, USH_WL_SEAT_GET_KEYBOARD, layer->wl.keyboard_iface, ver, 0U, NULL);
+        if (layer->keyboard != NULL) {
+            (void)ush_layer_internal_add_listener(&layer->wl, layer->keyboard, &layer->keyboard_cb, layer);
+        }
+    } else if (!has_kbd && layer->keyboard != NULL) {
+        ush_layer_internal_cancel_repeat(layer);
+        uint32_t ver = layer->wl.proxy_get_version(layer->keyboard);
+        if (ver >= 3U) {
+            (void)layer->wl.proxy_marshal_flags(layer->keyboard, USH_WL_KEYBOARD_RELEASE, NULL, ver,
+                                                USH_WL_MARSHAL_FLAG_DESTROY);
+        } else {
+            layer->wl.proxy_destroy(layer->keyboard);
+        }
+        layer->keyboard = NULL;
+        layer->keyboard_focus = NULL;
     }
 }
 
@@ -448,6 +580,7 @@ static void bind_output_global(ush_layer *layer, void *registry, uint32_t name, 
     layer->outputs = out;
     layer->outputs_bound_since_roundtrip = true;
     (void)ush_layer_internal_add_listener(&layer->wl, out->proxy, &layer->output_cb, out);
+    attach_xdg_output(layer, out);
 }
 
 static void on_registry_global(void *data, void *registry, uint32_t name, const char *interface, uint32_t version) {
@@ -467,6 +600,17 @@ static void on_registry_global(void *data, void *registry, uint32_t name, const 
     } else if (strcmp(interface, layer->proto.frac_mgr_iface.name) == 0 && layer->frac_mgr == NULL) {
         layer->frac_mgr = wl->proxy_marshal_flags(registry, USH_WL_REGISTRY_BIND, &layer->proto.frac_mgr_iface, 1U, 0U,
                                                   name, layer->proto.frac_mgr_iface.name, 1U, NULL);
+    } else if (strcmp(interface, layer->proto.xdg_out_mgr_iface.name) == 0 && layer->xdg_output_mgr == NULL) {
+        uint32_t v = version < 3U ? version : 3U;
+        layer->xdg_output_mgr = wl->proxy_marshal_flags(registry, USH_WL_REGISTRY_BIND, &layer->proto.xdg_out_mgr_iface,
+                                                        v, 0U, name, layer->proto.xdg_out_mgr_iface.name, v, NULL);
+        for (ush_layer_output *o = layer->outputs; o != NULL; o = o->next) {
+            attach_xdg_output(layer, o);
+        }
+    } else if (strcmp(interface, layer->proto.cursor_mgr_iface.name) == 0 && layer->cursor_shape_mgr == NULL) {
+        layer->cursor_shape_mgr =
+            wl->proxy_marshal_flags(registry, USH_WL_REGISTRY_BIND, &layer->proto.cursor_mgr_iface, 1U, 0U, name,
+                                    layer->proto.cursor_mgr_iface.name, 1U, NULL);
     } else if (strcmp(interface, wl->subcompositor_iface->name) == 0 && layer->subcompositor == NULL) {
         layer->subcompositor = wl->proxy_marshal_flags(registry, USH_WL_REGISTRY_BIND, wl->subcompositor_iface, 1U, 0U,
                                                        name, wl->subcompositor_iface->name, 1U, NULL);
@@ -503,6 +647,7 @@ static void on_registry_global_remove(void *data, void *registry, uint32_t name)
 void ush_layer_internal_init_proto(ush_layer *layer) {
     init_layer_shell_ifaces(&layer->proto, &layer->wl);
     init_scale_ifaces(&layer->proto);
+    init_extra_ifaces(&layer->proto, &layer->wl);
 
     layer->reg_cb.global = on_registry_global;
     layer->reg_cb.global_remove = on_registry_global_remove;
@@ -512,6 +657,11 @@ void ush_layer_internal_init_proto(ush_layer *layer) {
     layer->output_cb.scale = on_output_scale;
     layer->output_cb.name = on_output_name;
     layer->output_cb.description = on_output_description;
+    layer->xdg_output_cb.logical_position = on_xdg_output_logical_position;
+    layer->xdg_output_cb.logical_size = on_xdg_output_logical_size;
+    layer->xdg_output_cb.done = on_xdg_output_done;
+    layer->xdg_output_cb.name = on_xdg_output_name;
+    layer->xdg_output_cb.description = on_xdg_output_description;
     layer->seat_cb.capabilities = on_seat_capabilities;
     layer->seat_cb.name = on_seat_name;
     layer->pointer_cb.enter = on_ptr_enter;
@@ -530,6 +680,11 @@ void ush_layer_internal_free_outputs(ush_layer *layer, ush_layer_output **list) 
     while (*list != NULL) {
         ush_layer_output *out = *list;
         *list = out->next;
+        if (out->xdg_output != NULL) {
+            (void)layer->wl.proxy_marshal_flags(out->xdg_output, USH_ZXDG_OUTPUT_DESTROY, NULL,
+                                                layer->wl.proxy_get_version(out->xdg_output),
+                                                USH_WL_MARSHAL_FLAG_DESTROY);
+        }
         if (out->proxy != NULL) {
             uint32_t ver = layer->wl.proxy_get_version(out->proxy);
             if (ver >= 3U) {
@@ -543,20 +698,28 @@ void ush_layer_internal_free_outputs(ush_layer *layer, ush_layer_output **list) 
     }
 }
 
-void *ush_layer_internal_find_output_proxy(const ush_layer *layer, const char *name) {
+ush_layer_output *ush_layer_internal_find_output_by_name(const ush_layer *layer, const char *name) {
     if (name == NULL || name[0] == '\0') {
         return NULL;
     }
     for (ush_layer_output *out = layer->outputs; out != NULL; out = out->next) {
         if (strcmp(out->name, name) == 0) {
-            return out->proxy;
+            return out;
         }
     }
     return NULL;
 }
 
+void *ush_layer_internal_find_output_proxy(const ush_layer *layer, const char *name) {
+    ush_layer_output *out = ush_layer_internal_find_output_by_name(layer, name);
+    return out != NULL ? out->proxy : NULL;
+}
+
 void ush_layer_internal_drop_output_refs(ush_layer *layer, const ush_layer_output *output) {
     for (ush_layer_surface *s = layer->surfaces; s != NULL; s = s->next) {
+        if (s->configured_output == output) {
+            s->configured_output = NULL;
+        }
         for (ush_layer_entered **e = &s->entered; *e != NULL;) {
             if ((*e)->output == output) {
                 ush_layer_entered *dead = *e;

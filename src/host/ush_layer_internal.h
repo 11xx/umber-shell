@@ -28,6 +28,7 @@ enum {
     USH_WL_REGION_ADD = 1,
 
     USH_WL_OUTPUT_RELEASE = 0,
+    USH_WL_OUTPUT_MODE_CURRENT = 1,
 
     USH_WL_SUBCOMPOSITOR_DESTROY = 0,
     USH_WL_SUBCOMPOSITOR_GET_SUBSURFACE = 1,
@@ -43,9 +44,16 @@ enum {
     USH_WL_SHM_FORMAT_ARGB8888 = 0,
 
     USH_WL_SEAT_GET_POINTER = 0,
+    USH_WL_SEAT_GET_KEYBOARD = 1,
     USH_WL_SEAT_RELEASE = 3,
     USH_WL_SEAT_CAP_POINTER = 1,
+    USH_WL_SEAT_CAP_KEYBOARD = 2,
     USH_WL_POINTER_RELEASE = 1,
+    USH_WL_KEYBOARD_RELEASE = 0,
+    USH_WL_KEYBOARD_KEYMAP_XKB_V1 = 1,
+    USH_WL_KEYBOARD_STATE_RELEASED = 0,
+    USH_WL_KEYBOARD_STATE_PRESSED = 1,
+    USH_WL_KEYBOARD_STATE_REPEATED = 2,
 
     USH_ZWLR_SHELL_GET_LAYER_SURFACE = 0,
     USH_ZWLR_SHELL_DESTROY = 1,
@@ -66,6 +74,15 @@ enum {
     USH_WP_FRAC_MGR_DESTROY = 0,
     USH_WP_FRAC_MGR_GET_SCALE = 1,
     USH_WP_FRAC_SCALE_DESTROY = 0,
+
+    USH_ZXDG_OUTPUT_MGR_DESTROY = 0,
+    USH_ZXDG_OUTPUT_MGR_GET_XDG_OUTPUT = 1,
+    USH_ZXDG_OUTPUT_DESTROY = 0,
+
+    USH_WP_CURSOR_MGR_DESTROY = 0,
+    USH_WP_CURSOR_MGR_GET_POINTER = 1,
+    USH_WP_CURSOR_DEV_DESTROY = 0,
+    USH_WP_CURSOR_DEV_SET_SHAPE = 1,
 
     USH_LAYER_OUTPUT_NAME_CAP = 128,
 };
@@ -116,7 +133,24 @@ typedef struct ush_wl_api {
     const ush_wl_iface *buffer_iface;
     const ush_wl_iface *seat_iface;
     const ush_wl_iface *pointer_iface;
+    const ush_wl_iface *keyboard_iface;
 } ush_wl_api;
+
+typedef struct ush_xkb_api {
+    void *lib;
+    void *(*context_new)(uint32_t flags);
+    void (*context_unref)(void *ctx);
+    void *(*keymap_new_from_buffer)(void *ctx, const char *buf, size_t len, uint32_t format, uint32_t flags);
+    void (*keymap_unref)(void *keymap);
+    int (*keymap_key_repeats)(void *keymap, uint32_t key);
+    void *(*state_new)(void *keymap);
+    void (*state_unref)(void *state);
+    uint32_t (*state_update_mask)(void *state, uint32_t dep_mods, uint32_t lat_mods, uint32_t loc_mods,
+                                  uint32_t dep_layout, uint32_t lat_layout, uint32_t loc_layout);
+    uint32_t (*state_key_get_one_sym)(void *state, uint32_t key);
+    int (*state_key_get_utf8)(void *state, uint32_t key, char *buf, size_t size);
+    int (*state_mod_name_is_active)(void *state, const char *name, uint32_t type);
+} ush_xkb_api;
 
 typedef struct ush_wl_registry_cb {
     void (*global)(void *data, void *registry, uint32_t name, const char *interface, uint32_t version);
@@ -174,8 +208,26 @@ typedef struct ush_wl_buffer_cb {
     void (*release)(void *data, void *buffer);
 } ush_wl_buffer_cb;
 
+typedef struct ush_wl_keyboard_cb {
+    void (*keymap)(void *data, void *keyboard, uint32_t format, int32_t fd, uint32_t size);
+    void (*enter)(void *data, void *keyboard, uint32_t serial, void *surface, void *keys);
+    void (*leave)(void *data, void *keyboard, uint32_t serial, void *surface);
+    void (*key)(void *data, void *keyboard, uint32_t serial, uint32_t time_ms, uint32_t key, uint32_t state);
+    void (*modifiers)(void *data, void *keyboard, uint32_t serial, uint32_t depressed, uint32_t latched,
+                      uint32_t locked, uint32_t group);
+    void (*repeat_info)(void *data, void *keyboard, int32_t rate, int32_t delay);
+} ush_wl_keyboard_cb;
+
+typedef struct ush_wl_xdg_output_cb {
+    void (*logical_position)(void *data, void *xdg_output, int32_t x, int32_t y);
+    void (*logical_size)(void *data, void *xdg_output, int32_t width, int32_t height);
+    void (*done)(void *data, void *xdg_output);
+    void (*name)(void *data, void *xdg_output, const char *name);
+    void (*description)(void *data, void *xdg_output, const char *desc);
+} ush_wl_xdg_output_cb;
+
 typedef struct ush_layer_proto {
-    const ush_wl_iface *types[14];
+    const ush_wl_iface *types[20];
     ush_wl_msg shell_reqs[2];
     ush_wl_iface shell_iface;
     ush_wl_msg lsurf_reqs[9];
@@ -190,14 +242,32 @@ typedef struct ush_layer_proto {
     ush_wl_msg frac_reqs[1];
     ush_wl_msg frac_evts[1];
     ush_wl_iface frac_iface;
+    ush_wl_msg xdg_out_mgr_reqs[2];
+    ush_wl_iface xdg_out_mgr_iface;
+    ush_wl_msg xdg_out_reqs[1];
+    ush_wl_msg xdg_out_evts[5];
+    ush_wl_iface xdg_out_iface;
+    ush_wl_msg cursor_mgr_reqs[3];
+    ush_wl_iface cursor_mgr_iface;
+    ush_wl_msg cursor_dev_reqs[2];
+    ush_wl_iface cursor_dev_iface;
 } ush_layer_proto;
 
 typedef struct ush_layer_output {
     struct ush_layer_output *next;
     ush_layer *layer;
     void *proxy;
+    void *xdg_output;
     uint32_t global_name;
     int32_t scale;
+    int32_t transform;
+    int32_t mode_w;
+    int32_t mode_h;
+    int32_t logical_x;
+    int32_t logical_y;
+    uint32_t logical_w;
+    uint32_t logical_h;
+    bool has_logical_size;
     char name[USH_LAYER_OUTPUT_NAME_CAP];
 } ush_layer_output;
 
@@ -208,16 +278,19 @@ typedef struct ush_layer_entered {
 
 struct ush_layer {
     ush_wl_api wl;
+    ush_xkb_api xkb;
     ush_layer_proto proto;
     ush_wl_registry_cb reg_cb;
     ush_wl_callback_cb sync_cb;
     ush_wl_callback_cb frame_cb;
     ush_wl_output_cb output_cb;
+    ush_wl_xdg_output_cb xdg_output_cb;
     ush_wl_surface_cb surface_cb;
     ush_wl_layer_surface_cb layer_surface_cb;
     ush_wl_frac_scale_cb frac_cb;
     ush_wl_seat_cb seat_cb;
     ush_wl_pointer_cb pointer_cb;
+    ush_wl_keyboard_cb keyboard_cb;
     ush_wl_buffer_cb buffer_cb;
 
     void *display;
@@ -226,13 +299,22 @@ struct ush_layer {
     void *shell;
     void *viewporter;
     void *frac_mgr;
+    void *xdg_output_mgr;
+    void *cursor_shape_mgr;
+    void *cursor_shape_dev;
     void *subcompositor;
     void *shm;
     void *seat;
     void *pointer;
+    void *keyboard;
     void *sync_callback;
     bool sync_complete;
     bool outputs_bound_since_roundtrip;
+
+    void *xkb_ctx;
+    void *xkb_keymap;
+    void *xkb_state;
+    uint32_t kbd_mods;
 
     ush_layer_output *outputs;
     ush_layer_output *removed_outputs;
@@ -247,6 +329,22 @@ struct ush_layer {
     int32_t axis_discrete[2];
     ush_layer_pointer_fn pointer_fn;
     void *pointer_user_data;
+
+    ush_layer_surface *keyboard_focus;
+    ush_layer_key_fn keyboard_fn;
+    void *keyboard_user_data;
+
+    int32_t repeat_rate;
+    uint32_t repeat_delay_ms;
+    bool repeat_active;
+    bool repeat_scheduled;
+    uint32_t repeat_keycode;
+    uint64_t repeat_press_mono_ms;
+    uint64_t repeat_next_ms;
+    ush_layer_key_event repeat_event;
+    bool has_last_now_ms;
+    uint64_t last_now_ms;
+    uint64_t last_mono_ms;
 };
 
 struct ush_layer_surface {
@@ -268,6 +366,7 @@ struct ush_layer_surface {
     bool configured;
     bool closed;
     bool dirty;
+    ush_layer_output *configured_output;
     ush_layer_entered *entered;
 };
 
@@ -289,8 +388,14 @@ void ush_layer_internal_init_proto(ush_layer *layer);
 int ush_layer_internal_add_listener(const ush_wl_api *wl, void *proxy, const void *cb_struct, void *data);
 void ush_layer_internal_free_outputs(ush_layer *layer, ush_layer_output **list);
 void *ush_layer_internal_find_output_proxy(const ush_layer *layer, const char *name);
+ush_layer_output *ush_layer_internal_find_output_by_name(const ush_layer *layer, const char *name);
 void ush_layer_internal_drop_output_refs(ush_layer *layer, const ush_layer_output *output);
 ush_status ush_layer_internal_make_shm_buffer(ush_layer *layer, uint32_t width, uint32_t height, uint32_t argb,
                                               void **out_buffer);
+void ush_layer_internal_init_keyboard(ush_layer *layer);
+void ush_layer_internal_destroy_keyboard(ush_layer *layer);
+void ush_layer_internal_cancel_repeat(ush_layer *layer);
+void ush_layer_internal_destroy_cursor_dev(ush_layer *layer);
+ush_layer_surface *ush_layer_internal_find_surface_by_wl(const ush_layer *layer, const void *wl_surface);
 
 #endif

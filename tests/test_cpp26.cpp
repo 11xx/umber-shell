@@ -24,6 +24,12 @@ int main() {
     assert(ush_text_input_text(ti).len == 5U);
     ush_text_input_close(ti);
 
+    ush_text_area *ta = nullptr;
+    assert(ush_text_area_open(&ta) == USH_OK);
+    assert(ush_text_area_insert_utf8(ta, "a\nb", 3U, 10ULL, 200.0f, 100.0f, nullptr, &changed) == USH_OK && changed);
+    assert(ush_text_area_line_count(ta) == 2U);
+    ush_text_area_close(ta);
+
     ush_selection *sel = nullptr;
     assert(ush_selection_open(&sel) == USH_OK);
     assert(ush_selection_click(sel, 2U, 10U, USH_MOD_NONE) == USH_OK);
@@ -78,6 +84,13 @@ int main() {
     assert(ush_snap_font_px(13.0f, 1.5f) == 20.0f);
     assert(ush_layer_scale_pixels(200U, 150U) == 250U);
     assert(ush_layer_rgba_to_premul_argb(0xFF0000FFU) == 0xFFFF0000U);
+    assert(!ush_layer_has_keyboard(nullptr));
+    assert(!ush_layer_has_cursor_shape(nullptr));
+    assert(ush_layer_repeat_timeout_ms(nullptr, 0ULL) == -1);
+    assert(!ush_layer_surface_output_size(nullptr, nullptr, nullptr));
+    assert(ush_layer_surface_output_name(nullptr) == nullptr);
+    ush_clipboard_ops lclip = ush_layer_clipboard_ops();
+    assert(lclip.get_text != nullptr && lclip.set_text != nullptr);
     assert(ush_snap_text_scale(1001.0f / 801.0f, 801.0f, 1.0f) == 1.25f);
     assert(ush_snap_text_scale(1402.0f / 801.0f, 801.0f, 1.25f) == 1.75f);
     ush_host_config hcfg = ush_host_config_default();

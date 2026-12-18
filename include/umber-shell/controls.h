@@ -74,10 +74,12 @@ typedef enum ush_key {
     USH_KEY_Z,
     USH_KEY_PLUS,
     USH_KEY_MINUS,
+    USH_KEY_PAGE_UP,
+    USH_KEY_PAGE_DOWN,
 } ush_key;
 
 enum {
-    USH_KEY_COUNT = USH_KEY_MINUS + 1,
+    USH_KEY_COUNT = USH_KEY_PAGE_DOWN + 1,
 };
 
 typedef struct ush_key_event {
@@ -86,6 +88,7 @@ typedef struct ush_key_event {
 } ush_key_event;
 
 typedef struct ush_text_input ush_text_input;
+typedef struct ush_text_area ush_text_area;
 typedef struct ush_scroll ush_scroll;
 typedef struct ush_selection ush_selection;
 typedef struct ush_table_columns ush_table_columns;
@@ -171,6 +174,80 @@ bool ush_text_input_mouse_down(ush_text_input *ti, float local_x, float viewport
                                const ush_text_measure_ops *ops);
 bool ush_text_input_mouse_move(ush_text_input *ti, float local_x, float viewport_w, const ush_text_measure_ops *ops);
 bool ush_text_input_mouse_up(ush_text_input *ti);
+
+/* Wrapped multiline text area with per-line layout cache, undo/redo, and vertical scroll. */
+typedef struct ush_text_area_ops {
+    umber_extent (*measure)(void *userdata, const char *text, uint32_t length, float wrap, uint32_t *breaks,
+                            uint32_t capacity);
+    bool (*hit)(void *userdata, const char *text, uint32_t length, float x, umber_text_hit_result *out);
+    bool (*caret)(void *userdata, const char *text, uint32_t length, uint32_t byte_offset, umber_text_caret_rect *out);
+    uint32_t (*selection_rects)(void *userdata, const char *text, uint32_t length, uint32_t start_byte,
+                                uint32_t end_byte, umber_text_sel_rect *out_rects, uint32_t capacity);
+    void *userdata;
+} ush_text_area_ops;
+
+typedef struct ush_text_area_line {
+    size_t byte_start;
+    size_t byte_end; /* Exclusive; omits any trailing '\n'. */
+    float y; /* Content-space top Y offset in px. */
+    float height;
+    float width;
+    bool hard_break; /* True when followed by '\n' or end of document. */
+} ush_text_area_line;
+
+/* Builds multiline measure ops forwarding to umber_measure and umber_text_* helpers. */
+ush_text_area_ops ush_text_area_ops_from_umber(ush_text_measure_umber_ctx *ctx);
+
+ush_status ush_text_area_open(ush_text_area **out);
+void ush_text_area_close(ush_text_area *ta);
+
+ush_text_view ush_text_area_text(const ush_text_area *ta);
+size_t ush_text_area_caret(const ush_text_area *ta);
+size_t ush_text_area_anchor(const ush_text_area *ta);
+bool ush_text_area_has_selection(const ush_text_area *ta);
+void ush_text_area_selection_range(const ush_text_area *ta, size_t *out_start, size_t *out_end);
+bool ush_text_area_is_focused(const ush_text_area *ta);
+uint64_t ush_text_area_caret_reset_ms(const ush_text_area *ta);
+float ush_text_area_scroll_y(const ush_text_area *ta);
+void ush_text_area_set_scroll_y(ush_text_area *ta, float scroll_y, float viewport_h);
+float ush_text_area_content_height(const ush_text_area *ta);
+
+ush_status ush_text_area_set_text(ush_text_area *ta, const char *utf8, size_t len);
+ush_status ush_text_area_clear(ush_text_area *ta, bool *out_changed);
+void ush_text_area_select_all(ush_text_area *ta);
+void ush_text_area_set_focused(ush_text_area *ta, bool focused, uint64_t now_ms);
+void ush_text_area_ensure_layout(ush_text_area *ta, float viewport_w, const ush_text_area_ops *ops);
+void ush_text_area_ensure_caret_visible(ush_text_area *ta, float viewport_w, float viewport_h,
+                                        const ush_text_area_ops *ops);
+
+ush_status ush_text_area_insert_utf8(ush_text_area *ta, const char *utf8, size_t len, uint64_t now_ms, float viewport_w,
+                                     float viewport_h, const ush_text_area_ops *ops, bool *out_changed);
+ush_status ush_text_area_undo(ush_text_area *ta, uint64_t now_ms, float viewport_w, float viewport_h,
+                              const ush_text_area_ops *ops, bool *out_changed);
+ush_status ush_text_area_redo(ush_text_area *ta, uint64_t now_ms, float viewport_w, float viewport_h,
+                              const ush_text_area_ops *ops, bool *out_changed);
+ush_status ush_text_area_copy(const ush_text_area *ta, const ush_clipboard_ops *clip);
+ush_status ush_text_area_cut(ush_text_area *ta, const ush_clipboard_ops *clip, uint64_t now_ms, float viewport_w,
+                             float viewport_h, const ush_text_area_ops *ops, bool *out_changed);
+ush_status ush_text_area_paste(ush_text_area *ta, const ush_clipboard_ops *clip, uint64_t now_ms, float viewport_w,
+                               float viewport_h, const ush_text_area_ops *ops, bool *out_changed);
+
+/* Returns false for Ctrl+Enter so callers can bind submit separately. */
+bool ush_text_area_handle_key(ush_text_area *ta, ush_key_event event, const ush_clipboard_ops *clip, uint64_t now_ms,
+                              float viewport_w, float viewport_h, const ush_text_area_ops *ops, bool *out_text_changed);
+bool ush_text_area_mouse_down(ush_text_area *ta, float local_x, float local_y, float viewport_w, float viewport_h,
+                              bool shift, uint64_t now_ms, const ush_text_area_ops *ops);
+bool ush_text_area_mouse_move(ush_text_area *ta, float local_x, float local_y, float viewport_w, float viewport_h,
+                              const ush_text_area_ops *ops);
+bool ush_text_area_mouse_up(ush_text_area *ta);
+bool ush_text_area_scroll_wheel(ush_text_area *ta, float delta_y, float viewport_h);
+
+/* Layout queries: line_at reports content-space Y; caret_rect and selection_rects report viewport-relative rects. */
+size_t ush_text_area_line_count(const ush_text_area *ta);
+bool ush_text_area_line_at(const ush_text_area *ta, size_t index, ush_text_area_line *out_line);
+bool ush_text_area_caret_rect(ush_text_area *ta, float viewport_w, const ush_text_area_ops *ops, ush_rect *out_rect);
+size_t ush_text_area_selection_rects(ush_text_area *ta, float viewport_w, float viewport_h,
+                                     const ush_text_area_ops *ops, ush_rect *out_rects, size_t capacity);
 
 /* Password control with caller-owned secret backing buffer and SDL3/Wayland metadata. */
 typedef struct ush_password_input_hints {

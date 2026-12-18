@@ -54,6 +54,16 @@ struct ush_text_input {
     undo_entry *redo_stack;
     size_t redo_count;
     size_t redo_cap;
+
+    uint64_t text_rev;
+    bool advance_valid;
+    uint64_t advance_rev;
+    bool (*advance_caret_fn)(void *userdata, const char *text, uint32_t length, uint32_t byte_offset,
+                             umber_text_caret_rect *out);
+    void *advance_userdata;
+    bool advance_is_umber;
+    ush_text_measure_umber_ctx advance_umber_ctx;
+    float cached_total_advance;
 };
 
 static bool umber_ops_hit(void *userdata, const char *text, uint32_t length, float x, umber_text_hit_result *out) {
@@ -309,6 +319,45 @@ static ush_status sanitize_single_line_alloc(const char *src, size_t src_len, ch
     return USH_OK;
 }
 
+static void invalidate_text_cache(ush_text_input *ti) {
+    ti->text_rev++;
+    ti->advance_valid = false;
+}
+
+static bool advance_cache_matches(const ush_text_input *ti, const ush_text_measure_ops *ops) {
+    if (!ti->advance_valid || ti->advance_rev != ti->text_rev) {
+        return false;
+    }
+    bool (*caret_fn)(void *, const char *, uint32_t, uint32_t, umber_text_caret_rect *) =
+        ops != NULL ? ops->caret : NULL;
+    void *ud = ops != NULL ? ops->userdata : NULL;
+    if (ti->advance_caret_fn != caret_fn || ti->advance_userdata != ud) {
+        return false;
+    }
+    if (ti->advance_is_umber && ud != NULL) {
+        const ush_text_measure_umber_ctx *ctx = ud;
+        if (ctx->core != ti->advance_umber_ctx.core || ctx->size != ti->advance_umber_ctx.size ||
+            ctx->weight != ti->advance_umber_ctx.weight || ctx->family != ti->advance_umber_ctx.family) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static void store_advance_cache(ush_text_input *ti, const ush_text_measure_ops *ops, float total_advance) {
+    ti->advance_valid = true;
+    ti->advance_rev = ti->text_rev;
+    ti->advance_caret_fn = ops != NULL ? ops->caret : NULL;
+    ti->advance_userdata = ops != NULL ? ops->userdata : NULL;
+    ti->advance_is_umber = (ti->advance_caret_fn == umber_ops_caret && ti->advance_userdata != NULL);
+    if (ti->advance_is_umber) {
+        ti->advance_umber_ctx = *(const ush_text_measure_umber_ctx *)ti->advance_userdata;
+    } else {
+        ti->advance_umber_ctx = (ush_text_measure_umber_ctx){0};
+    }
+    ti->cached_total_advance = total_advance;
+}
+
 static bool delete_range_raw(ush_text_input *ti, size_t start, size_t end) {
     if (end <= start || end > ti->len || ti->text == NULL) {
         return false;
@@ -321,6 +370,7 @@ static bool delete_range_raw(ush_text_input *ti, size_t start, size_t end) {
     ti->text[ti->len] = '\0';
     ti->caret = start;
     ti->anchor = start;
+    invalidate_text_cache(ti);
     return true;
 }
 
@@ -439,6 +489,7 @@ ush_status ush_text_input_set_text(ush_text_input *ti, const char *utf8, size_t 
     ti->dragging = false;
     ti->last_edit_kind = USH_EDIT_OTHER;
     ti->last_edit_caret = clean_len;
+    invalidate_text_cache(ti);
     ush_text_input_clear_preedit(ti);
     free_undo_stack(&ti->undo_stack, &ti->undo_count, &ti->undo_cap);
     free_undo_stack(&ti->redo_stack, &ti->redo_count, &ti->redo_cap);
@@ -469,6 +520,7 @@ ush_status ush_text_input_clear(ush_text_input *ti, bool *out_changed) {
     ti->anchor = 0U;
     ti->scroll_x = 0.0f;
     ti->last_edit_caret = 0U;
+    invalidate_text_cache(ti);
     if (out_changed != NULL) {
         *out_changed = true;
     }
@@ -500,6 +552,9 @@ void ush_text_input_set_focused(ush_text_input *ti, bool focused, uint64_t now_m
 void ush_text_input_clear_preedit(ush_text_input *ti) {
     if (ti == NULL) {
         return;
+    }
+    if (ti->preedit_len > 0U) {
+        invalidate_text_cache(ti);
     }
     ti->preedit_len = 0U;
     ti->preedit_cursor = 0;
@@ -582,17 +637,33 @@ void ush_text_input_ensure_caret_visible(ush_text_input *ti, float viewport_w, c
         }
     }
 
+    bool end_cached = advance_cache_matches(ti, ops);
     umber_text_caret_rect cr = {0};
-    umber_text_caret_rect end_cr = {0};
-    (void)geom_caret(ops, disp, disp_len, caret_byte, &cr);
-    (void)geom_caret(ops, disp, disp_len, disp_len, &end_cr);
+    float end_x = 0.0f;
+    if (caret_byte == disp_len && end_cached) {
+        cr.x = ti->cached_total_advance;
+        end_x = ti->cached_total_advance;
+    } else {
+        (void)geom_caret(ops, disp, disp_len, caret_byte, &cr);
+        if (end_cached) {
+            end_x = ti->cached_total_advance;
+        } else if (caret_byte == disp_len) {
+            end_x = cr.x;
+            store_advance_cache(ti, ops, end_x);
+        } else {
+            umber_text_caret_rect end_cr = {0};
+            (void)geom_caret(ops, disp, disp_len, disp_len, &end_cr);
+            end_x = end_cr.x;
+            store_advance_cache(ti, ops, end_x);
+        }
+    }
     free(composed);
 
     float usable_w = viewport_w - CARET_RIGHT_MARGIN_PX;
     if (usable_w < 8.0f) {
         usable_w = viewport_w;
     }
-    if (end_cr.x <= usable_w) {
+    if (end_x <= usable_w) {
         ti->scroll_x = 0.0f;
         return;
     }
@@ -601,7 +672,7 @@ void ush_text_input_ensure_caret_visible(ush_text_input *ti, float viewport_w, c
     } else if (cr.x > ti->scroll_x + usable_w) {
         ti->scroll_x = cr.x - usable_w;
     }
-    float max_scroll = end_cr.x - usable_w;
+    float max_scroll = end_x - usable_w;
     if (max_scroll < 0.0f) {
         max_scroll = 0.0f;
     }
@@ -648,6 +719,7 @@ ush_status ush_text_input_set_preedit(ush_text_input *ti, const char *preedit, s
     ti->preedit_len = clean_len;
     ti->preedit_cursor = cursor_cp;
     ti->preedit_sel_len = sel_len_cp;
+    invalidate_text_cache(ti);
     free(clean);
     ush_text_input_ensure_caret_visible(ti, viewport_w, ops);
     if (out_changed != NULL) {
@@ -763,6 +835,7 @@ static ush_status insert_utf8_internal(ush_text_input *ti, const char *utf8, siz
     ti->anchor = ti->caret;
     ti->last_edit_caret = ti->caret;
     ti->caret_reset_ms = now_ms;
+    invalidate_text_cache(ti);
     free(clean);
 
     ush_text_input_ensure_caret_visible(ti, viewport_w, ops);
@@ -811,6 +884,7 @@ static ush_status apply_history_transfer(ush_text_input *ti, undo_entry **from_s
     ti->last_edit_kind = USH_EDIT_OTHER;
     ti->last_edit_caret = ti->caret;
     ti->caret_reset_ms = now_ms;
+    invalidate_text_cache(ti);
     free(e.text);
     ush_text_input_ensure_caret_visible(ti, viewport_w, ops);
     if (out_changed != NULL) {
@@ -1146,6 +1220,7 @@ bool ush_text_input_mouse_move(ush_text_input *ti, float local_x, float viewport
     if (ti == NULL || !ti->dragging) {
         return false;
     }
+    float prev_scroll = ti->scroll_x;
     if (local_x < 0.0f) {
         ti->scroll_x += local_x * 0.45f;
         if (ti->scroll_x < 0.0f) {
@@ -1157,7 +1232,11 @@ bool ush_text_input_mouse_move(ush_text_input *ti, float local_x, float viewport
     const char *txt = ti->text != NULL ? ti->text : "";
     umber_text_hit_result hit = {0};
     (void)geom_hit(ops, txt, ti->len, local_x + ti->scroll_x, &hit);
-    ti->caret = umber_grapheme_snap(txt, ti->len, (size_t)hit.byte_offset);
+    size_t snapped = umber_grapheme_snap(txt, ti->len, (size_t)hit.byte_offset);
+    if (snapped == ti->caret && ti->scroll_x == prev_scroll) {
+        return true;
+    }
+    ti->caret = snapped;
     ush_text_input_ensure_caret_visible(ti, viewport_w, ops);
     return true;
 }

@@ -312,9 +312,37 @@ static void on_ptr_button(void *data, void *pointer, uint32_t serial, uint32_t t
     emit_pointer(layer, &ev);
 }
 
+static void flush_pending_axes(ush_layer *layer) {
+    for (uint32_t axis = 0U; axis < 2U; axis++) {
+        if (!layer->axis_pending[axis]) {
+            continue;
+        }
+        ush_layer_pointer_event ev = {
+            .kind = USH_LAYER_POINTER_AXIS,
+            .surface = layer->pointer_focus,
+            .x = layer->pointer_x,
+            .y = layer->pointer_y,
+            .time_ms = layer->axis_time[axis],
+            .axis = axis,
+            .axis_value = layer->axis_value[axis],
+            .axis_discrete = layer->axis_discrete[axis],
+        };
+        layer->axis_pending[axis] = false;
+        layer->axis_time[axis] = 0U;
+        layer->axis_value[axis] = 0.0;
+        layer->axis_discrete[axis] = 0;
+        emit_pointer(layer, &ev);
+    }
+}
+
 static void on_ptr_axis(void *data, void *pointer, uint32_t time_ms, uint32_t axis, int32_t value) {
-    (void)pointer;
     ush_layer *layer = data;
+    if (axis < 2U && layer->wl.proxy_get_version(pointer) >= 5U) {
+        layer->axis_pending[axis] = true;
+        layer->axis_time[axis] = time_ms;
+        layer->axis_value[axis] += (double)value / 256.0;
+        return;
+    }
     ush_layer_pointer_event ev = {
         .kind = USH_LAYER_POINTER_AXIS,
         .surface = layer->pointer_focus,
@@ -328,8 +356,9 @@ static void on_ptr_axis(void *data, void *pointer, uint32_t time_ms, uint32_t ax
 }
 
 static void on_ptr_frame(void *data, void *pointer) {
-    (void)data;
     (void)pointer;
+    ush_layer *layer = data;
+    flush_pending_axes(layer);
 }
 
 static void on_ptr_axis_source(void *data, void *pointer, uint32_t source) {
@@ -346,8 +375,12 @@ static void on_ptr_axis_stop(void *data, void *pointer, uint32_t time_ms, uint32
 }
 
 static void on_ptr_axis_discrete(void *data, void *pointer, uint32_t axis, int32_t discrete) {
-    (void)pointer;
     ush_layer *layer = data;
+    if (axis < 2U && layer->wl.proxy_get_version(pointer) >= 5U) {
+        layer->axis_pending[axis] = true;
+        layer->axis_discrete[axis] += discrete;
+        return;
+    }
     ush_layer_pointer_event ev = {
         .kind = USH_LAYER_POINTER_AXIS,
         .surface = layer->pointer_focus,
@@ -413,6 +446,7 @@ static void bind_output_global(ush_layer *layer, void *registry, uint32_t name, 
     out->scale = 1;
     out->next = layer->outputs;
     layer->outputs = out;
+    layer->outputs_bound_since_roundtrip = true;
     (void)ush_layer_internal_add_listener(&layer->wl, out->proxy, &layer->output_cb, out);
 }
 

@@ -60,6 +60,28 @@ static void test_live_wayland_layer_and_strips(void) {
         return;
     }
 
+    ush_layer_surface_config def = ush_layer_surface_config_default();
+    ush_layer_surface *def_surf = NULL;
+    assert(ush_layer_surface_open(layer, &def, &def_surf) == USH_OK);
+    assert(ush_layer_roundtrip(layer) == USH_OK);
+    assert(ush_layer_surface_is_configured(def_surf));
+    ush_layer_surface_close(def_surf);
+
+    ush_layer_surface_config bad = def;
+    bad.width = 0U;
+    ush_layer_surface *bad_surf = NULL;
+    assert(ush_layer_surface_open(layer, &bad, &bad_surf) == USH_ERR_INVALID_ARG);
+    bad = def;
+    bad.plane = (ush_layer_plane)7;
+    assert(ush_layer_surface_open(layer, &bad, &bad_surf) == USH_ERR_INVALID_ARG);
+    bad = def;
+    bad.anchor = 0x20U;
+    assert(ush_layer_surface_open(layer, &bad, &bad_surf) == USH_ERR_INVALID_ARG);
+    bad = def;
+    bad.output_name = "USH-NO-SUCH-MONITOR-999";
+    assert(ush_layer_surface_open(layer, &bad, &bad_surf) == USH_ERR_UNAVAILABLE);
+    assert(ush_layer_roundtrip(layer) == USH_OK);
+
     ush_layer_surface_config cfg = ush_layer_surface_config_default();
     cfg.namespace_name = "ush-layer-test";
     cfg.plane = USH_LAYER_OVERLAY;
@@ -72,6 +94,7 @@ static void test_live_wayland_layer_and_strips(void) {
 
     ush_layer_surface *surf = NULL;
     assert(ush_layer_surface_open(layer, &cfg, &surf) == USH_OK);
+    assert(ush_layer_surface_set_size(surf, 0U, 16U) == USH_ERR_INVALID_ARG);
     assert(ush_layer_roundtrip(layer) == USH_OK);
     assert(ush_layer_surface_is_configured(surf));
     assert(!ush_layer_surface_is_closed(surf));

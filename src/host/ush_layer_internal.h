@@ -232,6 +232,7 @@ struct ush_layer {
     void *pointer;
     void *sync_callback;
     bool sync_complete;
+    bool outputs_bound_since_roundtrip;
 
     ush_layer_output *outputs;
     ush_layer_output *removed_outputs;
@@ -240,6 +241,10 @@ struct ush_layer {
     ush_layer_surface *pointer_focus;
     double pointer_x;
     double pointer_y;
+    bool axis_pending[2];
+    uint32_t axis_time[2];
+    double axis_value[2];
+    int32_t axis_discrete[2];
     ush_layer_pointer_fn pointer_fn;
     void *pointer_user_data;
 };
@@ -257,6 +262,7 @@ struct ush_layer_surface {
     uint32_t requested_h;
     uint32_t configured_w;
     uint32_t configured_h;
+    uint32_t anchor;
     uint32_t fractional_scale;
     int32_t preferred_scale;
     bool configured;

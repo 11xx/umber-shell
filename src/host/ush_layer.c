@@ -291,6 +291,12 @@ ush_status ush_layer_roundtrip(ush_layer *layer) {
     if (layer->wl.display_roundtrip(layer->display) < 0) {
         return USH_ERR_IO;
     }
+    if (layer->outputs_bound_since_roundtrip) {
+        layer->outputs_bound_since_roundtrip = false;
+        if (layer->wl.display_roundtrip(layer->display) < 0) {
+            return USH_ERR_IO;
+        }
+    }
     ush_layer_internal_free_outputs(layer, &layer->removed_outputs);
     return USH_OK;
 }
@@ -324,11 +330,11 @@ void ush_layer_cancel_sync(ush_layer *layer) {
     }
 }
 
-int ush_layer_prepare_read(ush_layer *layer) {
+ush_status ush_layer_prepare_read(ush_layer *layer) {
     if (layer == NULL || layer->display == NULL) {
-        return -1;
+        return USH_ERR_INVALID_ARG;
     }
-    return layer->wl.display_prepare_read(layer->display) == 0 ? 0 : 1;
+    return layer->wl.display_prepare_read(layer->display) == 0 ? USH_OK : USH_ERR_BUSY;
 }
 
 void ush_layer_cancel_read(ush_layer *layer) {
@@ -337,15 +343,14 @@ void ush_layer_cancel_read(ush_layer *layer) {
     }
 }
 
-int ush_layer_flush(ush_layer *layer) {
+ush_status ush_layer_flush(ush_layer *layer) {
     if (layer == NULL || layer->display == NULL) {
-        return -2;
+        return USH_ERR_INVALID_ARG;
     }
-    int rc = layer->wl.display_flush(layer->display);
-    if (rc >= 0) {
-        return rc;
+    if (layer->wl.display_flush(layer->display) >= 0) {
+        return USH_OK;
     }
-    return errno == EAGAIN ? -1 : -2;
+    return errno == EAGAIN ? USH_ERR_BUSY : USH_ERR_IO;
 }
 
 ush_status ush_layer_read_events(ush_layer *layer) {
@@ -381,8 +386,8 @@ ush_layer_surface_config ush_layer_surface_config_default(void) {
         .plane = USH_LAYER_OVERLAY,
         .anchor = 0U,
         .margins = {0, 0, 0, 0},
-        .width = 0U,
-        .height = 0U,
+        .width = 1U,
+        .height = 1U,
         .exclusive_zone = 0,
         .keyboard = USH_LAYER_KEYBOARD_NONE,
         .input_mode = USH_LAYER_INPUT_NONE,
@@ -390,6 +395,39 @@ ush_layer_surface_config ush_layer_surface_config_default(void) {
         .input_rect_count = 0U,
     };
     return cfg;
+}
+
+static bool valid_size_for_anchor(uint32_t anchor, uint32_t width, uint32_t height) {
+    const uint32_t horiz = USH_LAYER_ANCHOR_LEFT | USH_LAYER_ANCHOR_RIGHT;
+    const uint32_t vert = USH_LAYER_ANCHOR_TOP | USH_LAYER_ANCHOR_BOTTOM;
+    if (width == 0U && (anchor & horiz) != horiz) {
+        return false;
+    }
+    if (height == 0U && (anchor & vert) != vert) {
+        return false;
+    }
+    return width <= (uint32_t)INT32_MAX && height <= (uint32_t)INT32_MAX;
+}
+
+static bool valid_surface_config(const ush_layer_surface_config *cfg) {
+    const uint32_t all_anchors =
+        USH_LAYER_ANCHOR_TOP | USH_LAYER_ANCHOR_BOTTOM | USH_LAYER_ANCHOR_LEFT | USH_LAYER_ANCHOR_RIGHT;
+    if ((uint32_t)cfg->plane >= (uint32_t)USH_LAYER_PLANE_COUNT) {
+        return false;
+    }
+    if ((uint32_t)cfg->keyboard >= (uint32_t)USH_LAYER_KEYBOARD_COUNT) {
+        return false;
+    }
+    if ((uint32_t)cfg->input_mode >= (uint32_t)USH_LAYER_INPUT_MODE_COUNT) {
+        return false;
+    }
+    if ((cfg->anchor & ~all_anchors) != 0U) {
+        return false;
+    }
+    if (cfg->input_mode == USH_LAYER_INPUT_RECTS && cfg->input_rect_count > 0U && cfg->input_rects == NULL) {
+        return false;
+    }
+    return valid_size_for_anchor(cfg->anchor, cfg->width, cfg->height);
 }
 
 static ush_status apply_input_region(ush_layer *layer, void *wl_surface, ush_layer_input_mode mode,
@@ -464,11 +502,18 @@ static ush_status configure_layer_surface(ush_layer_surface *s, const ush_layer_
 }
 
 ush_status ush_layer_surface_open(ush_layer *layer, const ush_layer_surface_config *cfg, ush_layer_surface **out) {
-    if (layer == NULL || cfg == NULL || out == NULL) {
+    if (layer == NULL || cfg == NULL || out == NULL || !valid_surface_config(cfg)) {
         return USH_ERR_INVALID_ARG;
     }
     if (!ush_layer_has_shell(layer)) {
         return USH_ERR_UNAVAILABLE;
+    }
+    void *output_proxy = NULL;
+    if (cfg->output_name != NULL && cfg->output_name[0] != '\0') {
+        output_proxy = ush_layer_internal_find_output_proxy(layer, cfg->output_name);
+        if (output_proxy == NULL) {
+            return USH_ERR_UNAVAILABLE;
+        }
     }
     ush_layer_surface *s = calloc(1U, sizeof *s);
     if (s == NULL) {
@@ -479,6 +524,7 @@ ush_status ush_layer_surface_open(ush_layer *layer, const ush_layer_surface_conf
     s->requested_h = cfg->height;
     s->configured_w = cfg->width;
     s->configured_h = cfg->height;
+    s->anchor = cfg->anchor;
 
     const ush_wl_api *wl = &layer->wl;
     uint32_t cver = wl->proxy_get_version(layer->compositor);
@@ -488,7 +534,6 @@ ush_status ush_layer_surface_open(ush_layer *layer, const ush_layer_surface_conf
         ush_layer_surface_close(s);
         return USH_ERR_IO;
     }
-    void *output_proxy = ush_layer_internal_find_output_proxy(layer, cfg->output_name);
     const char *ns =
         (cfg->namespace_name != NULL && cfg->namespace_name[0] != '\0') ? cfg->namespace_name : "umber-shell";
     uint32_t shver = wl->proxy_get_version(layer->shell);
@@ -507,7 +552,7 @@ ush_status ush_layer_surface_open(ush_layer *layer, const ush_layer_surface_conf
     s->next = layer->surfaces;
     layer->surfaces = s;
     (void)ush_layer_surface_commit(s);
-    if (ush_layer_flush(layer) == -2) {
+    if (ush_layer_flush(layer) == USH_ERR_IO) {
         ush_layer_surface_close(s);
         return USH_ERR_IO;
     }
@@ -654,7 +699,7 @@ ush_status ush_layer_surface_set_margin(ush_layer_surface *surface, ush_layer_ma
 }
 
 ush_status ush_layer_surface_set_size(ush_layer_surface *surface, uint32_t width, uint32_t height) {
-    if (surface == NULL || surface->zwlr_surface == NULL) {
+    if (surface == NULL || surface->zwlr_surface == NULL || !valid_size_for_anchor(surface->anchor, width, height)) {
         return USH_ERR_INVALID_ARG;
     }
     const ush_wl_api *wl = &surface->layer->wl;
@@ -759,8 +804,7 @@ static VkSurfaceKHR make_vk_wayland_surface(void *data, VkInstance instance) {
 }
 
 ush_status ush_layer_surface_open_umber_target(ush_layer_surface *surface, umber_backend *backend, bool transparent,
-                                               bool vsync, uint32_t scale_num, umber_target **out_target, char *why,
-                                               size_t why_cap) {
+                                               bool vsync, uint32_t scale_num, umber_target **out_target) {
     if (surface == NULL || backend == NULL || out_target == NULL) {
         return USH_ERR_INVALID_ARG;
     }
@@ -786,7 +830,8 @@ ush_status ush_layer_surface_open_umber_target(ush_layer_surface *surface, umber
         .make_surface = make_vk_wayland_surface,
         .surface_context = surface,
     };
-    umber_target *target = umber_window_target(backend, vk_surf, &opts, why, why_cap);
+    char why[256] = {0};
+    umber_target *target = umber_window_target(backend, vk_surf, &opts, why, sizeof why);
     if (target == NULL) {
         return USH_ERR_IO;
     }

@@ -11,8 +11,11 @@
  *   (`ush_layer`, `ush_layer_surface`, `ush_layer_strip`).
  * - Runtime loading: `libwayland-client.so.0` is loaded via `dlopen()` on
  *   `ush_layer_open()`; non-Wayland environments return `USH_ERR_UNAVAILABLE`.
- * - Ownership: close all `ush_layer_strip` handles before their parent
- *   `ush_layer_surface`, and close all surfaces before `ush_layer_close()`.
+ * - Ownership: close all `ush_layer_strip` handles and any `umber_target`
+ *   created from a surface before `ush_layer_surface_close()`, and close all
+ *   surfaces before `ush_layer_close()`.
+ * - Vulkan targets: `ush_layer_surface_open_umber_target()` requires a Vulkan
+ *   `umber_backend` created with `VK_KHR_surface` and `VK_KHR_wayland_surface`.
  * - Threading: drive a `ush_layer` handle and its surfaces from one owner
  *   thread. `ush_layer_display_fd()` integrates cleanly with caller `poll()`.
  * - Units: surface sizes, margins, pointer positions, and strip geometry use
@@ -154,11 +157,11 @@ ush_status ush_layer_request_sync(ush_layer *layer);
 bool ush_layer_sync_done(const ush_layer *layer);
 void ush_layer_cancel_sync(ush_layer *layer);
 
-/* Returns 0 when ready to poll fd, 1 when pending events need dispatch first, or -1 on error. */
-int ush_layer_prepare_read(ush_layer *layer);
+/* Returns USH_OK when ready to poll fd, or USH_ERR_BUSY when pending events need dispatch first. */
+ush_status ush_layer_prepare_read(ush_layer *layer);
 void ush_layer_cancel_read(ush_layer *layer);
-/* Returns >=0 on success, -1 with EAGAIN when POLLOUT is needed, or -2 on fatal display error. */
-int ush_layer_flush(ush_layer *layer);
+/* Returns USH_OK on success, USH_ERR_BUSY when POLLOUT is needed (EAGAIN), or USH_ERR_IO on error. */
+ush_status ush_layer_flush(ush_layer *layer);
 ush_status ush_layer_read_events(ush_layer *layer);
 ush_status ush_layer_dispatch(ush_layer *layer);
 
@@ -193,8 +196,7 @@ bool ush_layer_surface_frame_pending(const ush_layer_surface *surface);
 /* Applies integer buffer scale when viewporter is unavailable; no-op when viewporter is active. */
 ush_status ush_layer_surface_apply_buffer_scale(ush_layer_surface *surface, uint32_t scale_num);
 ush_status ush_layer_surface_open_umber_target(ush_layer_surface *surface, umber_backend *backend, bool transparent,
-                                               bool vsync, uint32_t scale_num, umber_target **out_target, char *why,
-                                               size_t why_cap);
+                                               bool vsync, uint32_t scale_num, umber_target **out_target);
 ush_status ush_layer_surface_resize_umber_target(ush_layer_surface *surface, umber_target *target, uint32_t scale_num);
 
 ush_status ush_layer_strip_open(ush_layer_surface *parent, const ush_layer_strip_spec *spec, ush_layer_strip **out);

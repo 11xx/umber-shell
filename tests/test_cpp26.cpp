@@ -84,6 +84,12 @@ int main() {
     assert(ush_snap_font_px(13.0f, 1.5f) == 20.0f);
     assert(ush_layer_scale_pixels(200U, 150U) == 250U);
     assert(ush_layer_rgba_to_premul_argb(0xFF0000FFU) == 0xFFFF0000U);
+    ush_layer_cpu_config cpu_cfg = ush_layer_cpu_config_default();
+    assert(cpu_cfg.transparent && !cpu_cfg.text_quarter);
+    assert(ush_layer_cpu_target_is_shed(nullptr));
+    assert(ush_layer_cpu_target_measure_core(nullptr) == nullptr);
+    assert(ush_layer_cpu_target_cpu(nullptr) == nullptr);
+    ush_layer_cpu_target_close(nullptr);
     assert(!ush_layer_has_keyboard(nullptr));
     assert(!ush_layer_has_cursor_shape(nullptr));
     assert(ush_layer_repeat_timeout_ms(nullptr, 0ULL) == -1);

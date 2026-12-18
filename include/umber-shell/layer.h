@@ -26,6 +26,7 @@
 #include <umber-shell/controls.h>
 
 #include <umber.h>
+#include <umber/cpu.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -34,6 +35,7 @@ extern "C" {
 typedef struct ush_layer ush_layer;
 typedef struct ush_layer_surface ush_layer_surface;
 typedef struct ush_layer_strip ush_layer_strip;
+typedef struct ush_layer_cpu_target ush_layer_cpu_target;
 
 enum {
     USH_LAYER_SCALE_UNIT = 120,
@@ -183,6 +185,32 @@ typedef struct ush_layer_strip_spec {
     bool visible;
 } ush_layer_strip_spec;
 
+typedef struct ush_layer_cpu_config {
+    const umber_face *faces; /* Borrowed during open; copied internally for shed/restore. */
+    int face_count;
+    bool transparent; /* True: premultiplied ARGB8888; false: opaque XRGB8888. */
+    bool text_quarter; /* Enables quarter-pixel placement on CPU rasterizer and measure core. */
+    uint32_t scale_num; /* Optional initial scale in 1/120ths; 0 follows surface scale. */
+} ush_layer_cpu_config;
+
+typedef struct ush_layer_cpu_stats {
+    uint64_t frames_drawn;
+    uint64_t frames_skipped_unchanged;
+    uint64_t full_redraws;
+    uint64_t partial_redraws;
+    uint64_t buffers_created;
+    uint64_t buffers_reused;
+    uint64_t buffers_released;
+    uint32_t active_slots;
+    uint32_t retired_slots;
+    uint32_t last_damage_count;
+    uint64_t last_damage_pixels;
+    uint32_t pixel_width;
+    uint32_t pixel_height;
+    uint32_t scale_num;
+    bool shed;
+} ush_layer_cpu_stats;
+
 /* Connects to Wayland and binds registry without blocking; call roundtrip or sync before opening surfaces. */
 ush_status ush_layer_open(const char *display_name, ush_layer **out);
 void ush_layer_close(ush_layer *layer);
@@ -257,6 +285,24 @@ ush_status ush_layer_surface_apply_buffer_scale(ush_layer_surface *surface, uint
 ush_status ush_layer_surface_open_umber_target(ush_layer_surface *surface, umber_backend *backend, bool transparent,
                                                bool vsync, uint32_t scale_num, umber_target **out_target);
 ush_status ush_layer_surface_resize_umber_target(ush_layer_surface *surface, umber_target *target, uint32_t scale_num);
+
+ush_layer_cpu_config ush_layer_cpu_config_default(void);
+/* Opens a wl_shm CPU target on SURFACE with native ARGB8888/XRGB8888 output and GPU-free text metrics. */
+ush_status ush_layer_surface_open_cpu_target(ush_layer_surface *surface, const ush_layer_cpu_config *cfg,
+                                             ush_layer_cpu_target **out_target);
+ush_status ush_layer_cpu_target_resize(ush_layer_cpu_target *target, uint32_t scale_num);
+ush_status ush_layer_cpu_target_draw(ush_layer_cpu_target *target, const umber_frame *frame);
+ush_status ush_layer_cpu_target_draw_damaged(ush_layer_cpu_target *target, const umber_frame *frame,
+                                             const umber_cpu_rect *damage, uint32_t damage_count);
+void ush_layer_cpu_target_invalidate(ush_layer_cpu_target *target);
+void ush_layer_cpu_target_shed(ush_layer_cpu_target *target);
+/* Rebuilds rasterizer and measure core after shed; optional SURFACE rebinds a reopened layer surface. */
+ush_status ush_layer_cpu_target_restore(ush_layer_cpu_target *target, ush_layer_surface *surface);
+bool ush_layer_cpu_target_is_shed(const ush_layer_cpu_target *target);
+umber *ush_layer_cpu_target_measure_core(ush_layer_cpu_target *target);
+umber_cpu *ush_layer_cpu_target_cpu(ush_layer_cpu_target *target);
+void ush_layer_cpu_target_stats(const ush_layer_cpu_target *target, ush_layer_cpu_stats *out_stats);
+void ush_layer_cpu_target_close(ush_layer_cpu_target *target);
 
 ush_status ush_layer_strip_open(ush_layer_surface *parent, const ush_layer_strip_spec *spec, ush_layer_strip **out);
 ush_status ush_layer_strip_update(ush_layer_strip *strip, const ush_layer_strip_spec *spec);

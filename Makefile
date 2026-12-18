@@ -64,6 +64,10 @@ HAVE_JSON_C := $(shell $(PKG_CONFIG) --exists json-c && echo 1 || echo 0)
 JSON_C_CFLAGS := -DUSH_HAVE_JSON_C=$(HAVE_JSON_C) $(if $(filter 1,$(HAVE_JSON_C)),$(shell $(PKG_CONFIG) --cflags json-c),)
 JSON_C_LIBS := $(if $(filter 1,$(HAVE_JSON_C)),$(shell $(PKG_CONFIG) --libs json-c),)
 
+HAVE_WAYLAND_SERVER := $(shell $(PKG_CONFIG) --exists wayland-server && echo 1 || echo 0)
+WL_SERVER_CFLAGS := $(if $(filter 1,$(HAVE_WAYLAND_SERVER)),$(shell $(PKG_CONFIG) --cflags wayland-server),)
+WL_SERVER_LIBS := $(if $(filter 1,$(HAVE_WAYLAND_SERVER)),$(shell $(PKG_CONFIG) --libs wayland-server),)
+
 HAVE_JXL := $(shell $(PKG_CONFIG) --exists libjxl && echo 1 || echo 0)
 JXL_SONAME := $(if $(filter 1,$(HAVE_JXL)),$(shell s="$$(readelf -d "$$($(PKG_CONFIG) --variable=libdir libjxl)/libjxl.so" 2>/dev/null | sed -n 's/.*SONAME.*\[\(.*\)\].*/\1/p' | head -n 1)"; echo "$${s:-libjxl.so}"),)
 JXL_CFLAGS := $(if $(filter 1,$(HAVE_JXL)),-DUSH_HAVE_JXL=1 -DUSH_JXL_SONAME=\"$(JXL_SONAME)\" $(shell $(PKG_CONFIG) --cflags libjxl),-DUSH_HAVE_JXL=0)
@@ -104,7 +108,7 @@ MEDIA_SRCS := src/media/ush_image_decode.c src/media/ush_image_bmp_gif.c \
 DSL_SRCS := src/dsl/ush_dsl_color.c src/dsl/ush_dsl.c src/dsl/ush_dsl_format.c
 HOST_SRCS := src/host/ush_desktop.c src/host/ush_host.c src/host/ush_render_thread.c \
 	src/host/ush_events.c src/host/ush_see_through.c \
-	src/host/ush_layer_proto.c src/host/ush_layer_input.c src/host/ush_layer.c \
+	src/host/ush_layer_proto.c src/host/ush_layer_input.c src/host/ush_layer.c src/host/ush_layer_cpu.c \
 	src/host/ush_studio_window.c
 
 OBJ_DIR := $(BUILD_DIR)/obj
@@ -231,6 +235,10 @@ endif
 	$(BUILD_DIR)/test_host_p1
 	$(CC_GCC) $(C11_GCC_FLAGS) -O2 $(HOST_CFLAGS) tests/test_layer.c $(BUILD_DIR)/libush_host.a $(UMBER_HOST_LIBS) $(SDL3_LIBS) $(PNG_LIBS) -lm -pthread -ldl -o $(BUILD_DIR)/test_layer
 	$(BUILD_DIR)/test_layer
+ifeq ($(HAVE_WAYLAND_SERVER),1)
+	$(CC_GCC) $(C11_GCC_FLAGS) -O2 $(HOST_CFLAGS) $(CONTROLS_CFLAGS) $(WL_SERVER_CFLAGS) tests/test_layer_cpu.c $(BUILD_DIR)/libush_host.a $(BUILD_DIR)/libush_controls.a $(UMBER_HOST_LIBS) $(GISHUR_LIBS) $(WL_SERVER_LIBS) -lm -pthread -ldl -o $(BUILD_DIR)/test_layer_cpu
+	$(BUILD_DIR)/test_layer_cpu
+endif
 	$(MAKE) --no-print-directory CC="$(CC_GCC)" test-p2
 
 test-p2: $(BUILD_DIR)/libush_host.a $(BUILD_DIR)/libush_plat.a
@@ -262,8 +270,12 @@ endif
 	$(BUILD_DIR)/test_media_asan
 	$(CC_CLANG) $(C11_CLANG_FLAGS) $(SAN_FLAGS) $(DSL_CFLAGS) $(DSL_SRCS) tests/test_dsl.c -lm -o $(BUILD_DIR)/test_dsl_asan
 	$(BUILD_DIR)/test_dsl_asan
-	$(CC_CLANG) $(C11_CLANG_FLAGS) $(SAN_FLAGS) $(HOST_CFLAGS) src/host/ush_layer_proto.c src/host/ush_layer_input.c src/host/ush_layer.c tests/test_layer.c $(UMBER_HOST_LIBS) -lm -pthread -ldl -o $(BUILD_DIR)/test_layer_asan
+	$(CC_CLANG) $(C11_CLANG_FLAGS) $(SAN_FLAGS) $(HOST_CFLAGS) src/host/ush_layer_proto.c src/host/ush_layer_input.c src/host/ush_layer.c src/host/ush_layer_cpu.c tests/test_layer.c $(UMBER_HOST_LIBS) -lm -pthread -ldl -o $(BUILD_DIR)/test_layer_asan
 	ASAN_OPTIONS="detect_leaks=1" $(BUILD_DIR)/test_layer_asan
+ifeq ($(HAVE_WAYLAND_SERVER),1)
+	$(CC_CLANG) $(C11_CLANG_FLAGS) $(SAN_FLAGS) $(HOST_CFLAGS) $(CONTROLS_CFLAGS) $(WL_SERVER_CFLAGS) src/host/ush_layer_proto.c src/host/ush_layer_input.c src/host/ush_layer.c src/host/ush_layer_cpu.c $(CONTROLS_SRCS) tests/test_layer_cpu.c $(UMBER_HOST_LIBS) $(GISHUR_LIBS) $(WL_SERVER_LIBS) -lm -pthread -ldl -o $(BUILD_DIR)/test_layer_cpu_asan
+	ASAN_OPTIONS="detect_leaks=1" $(BUILD_DIR)/test_layer_cpu_asan
+endif
 	$(CC_CLANG) $(C11_CLANG_FLAGS) $(SAN_FLAGS) $(HOST_CFLAGS) $(PLAT_CFLAGS) $(MEDIA_CFLAGS) $(HOST_SRCS) $(PLAT_SRCS) $(MEDIA_SRCS) tests/test_host.c $(UMBER_HOST_LIBS) $(SDL3_LIBS) $(FONTCONFIG_LIBS) $(SDBUS_LIBS) $(JSON_C_LIBS) $(PNG_LIBS) $(JPEG_LIBS) $(WEBP_LIBS) -lm -pthread -ldl -o $(BUILD_DIR)/test_host_asan
 	$(CC_CLANG) $(C11_CLANG_FLAGS) $(SAN_FLAGS) $(HOST_CFLAGS) $(PLAT_CFLAGS) $(MEDIA_CFLAGS) $(HOST_SRCS) $(PLAT_SRCS) $(MEDIA_SRCS) tests/test_host_p0.c $(UMBER_HOST_LIBS) $(SDL3_LIBS) $(FONTCONFIG_LIBS) $(SDBUS_LIBS) $(JSON_C_LIBS) $(PNG_LIBS) $(JPEG_LIBS) $(WEBP_LIBS) $(P0_WRAP_FLAGS) -lm -pthread -ldl -o $(BUILD_DIR)/test_host_p0_asan
 	$(CC_CLANG) $(C11_CLANG_FLAGS) $(SAN_FLAGS) $(HOST_CFLAGS) $(PLAT_CFLAGS) $(MEDIA_CFLAGS) $(HOST_SRCS) $(PLAT_SRCS) $(MEDIA_SRCS) tests/test_host_p1.c $(UMBER_HOST_LIBS) $(SDL3_LIBS) $(FONTCONFIG_LIBS) $(SDBUS_LIBS) $(JSON_C_LIBS) $(PNG_LIBS) $(JPEG_LIBS) $(WEBP_LIBS) $(P1_WRAP_FLAGS) -lm -pthread -ldl -o $(BUILD_DIR)/test_host_p1_asan
@@ -306,6 +318,10 @@ endif
 	$(BUILD_DIR)/clang/test_host_p1
 	$(CC_CLANG) $(C11_CLANG_FLAGS) -O2 $(HOST_CFLAGS) tests/test_layer.c $(BUILD_DIR)/clang/libush_host.a $(UMBER_HOST_LIBS) $(SDL3_LIBS) $(PNG_LIBS) -lm -pthread -ldl -o $(BUILD_DIR)/clang/test_layer
 	$(BUILD_DIR)/clang/test_layer
+ifeq ($(HAVE_WAYLAND_SERVER),1)
+	$(CC_CLANG) $(C11_CLANG_FLAGS) -O2 $(HOST_CFLAGS) $(CONTROLS_CFLAGS) $(WL_SERVER_CFLAGS) tests/test_layer_cpu.c $(BUILD_DIR)/clang/libush_host.a $(BUILD_DIR)/clang/libush_controls.a $(UMBER_HOST_LIBS) $(GISHUR_LIBS) $(WL_SERVER_LIBS) -lm -pthread -ldl -o $(BUILD_DIR)/clang/test_layer_cpu
+	$(BUILD_DIR)/clang/test_layer_cpu
+endif
 	$(MAKE) --no-print-directory CC="$(CC_CLANG)" BUILD_DIR="$(BUILD_DIR)/clang" test-p2
 
 check-cpp26: $(ARCHIVES) | $(BUILD_DIR)

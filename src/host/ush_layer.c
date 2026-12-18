@@ -613,6 +613,7 @@ void ush_layer_surface_close(ush_layer_surface *surface) {
             break;
         }
     }
+    ush_layer_internal_detach_cpu_targets(surface);
     ush_layer_surface_cancel_frame(surface);
     if (surface->frac_scale != NULL) {
         (void)wl->proxy_marshal_flags(surface->frac_scale, USH_WP_FRAC_SCALE_DESTROY, NULL, 1U,

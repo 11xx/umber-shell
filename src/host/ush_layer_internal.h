@@ -42,6 +42,7 @@ enum {
     USH_WL_SHM_POOL_DESTROY = 1,
     USH_WL_BUFFER_DESTROY = 0,
     USH_WL_SHM_FORMAT_ARGB8888 = 0,
+    USH_WL_SHM_FORMAT_XRGB8888 = 1,
 
     USH_WL_SEAT_GET_POINTER = 0,
     USH_WL_SEAT_GET_KEYBOARD = 1,
@@ -368,6 +369,7 @@ struct ush_layer_surface {
     bool dirty;
     ush_layer_output *configured_output;
     ush_layer_entered *entered;
+    ush_layer_cpu_target *cpu_targets;
 };
 
 struct ush_layer_strip {
@@ -397,5 +399,6 @@ void ush_layer_internal_destroy_keyboard(ush_layer *layer);
 void ush_layer_internal_cancel_repeat(ush_layer *layer);
 void ush_layer_internal_destroy_cursor_dev(ush_layer *layer);
 ush_layer_surface *ush_layer_internal_find_surface_by_wl(const ush_layer *layer, const void *wl_surface);
+void ush_layer_internal_detach_cpu_targets(ush_layer_surface *surface);
 
 #endif

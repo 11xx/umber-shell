@@ -13,6 +13,7 @@ static void test_math_helpers(void) {
     assert(ush_layer_scale_pixels(200U, 150U) == 250U);
     assert(ush_layer_scale_pixels(100U, 180U) == 150U);
     assert(ush_layer_scale_pixels(1U, 1U) == 1U);
+    assert(ush_layer_scale_pixels(132U, UINT32_MAX) == 0U);
 
     assert(ush_layer_rgba_to_premul_argb(0xFF0000FFU) == 0xFFFF0000U);
     assert(ush_layer_rgba_to_premul_argb(0xFF00FF00U) == 0xFF00FF00U);

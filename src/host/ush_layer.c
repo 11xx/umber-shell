@@ -134,7 +134,7 @@ uint32_t ush_layer_scale_pixels(uint32_t logical, uint32_t scale_num) {
         return 1U;
     }
     if (scaled > (uint64_t)INT32_MAX) {
-        return (uint32_t)INT32_MAX;
+        return 0U;
     }
     return (uint32_t)scaled;
 }

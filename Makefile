@@ -88,6 +88,7 @@ BASE_CFLAGS := $(strip $(CFLAGS) $(C11_COMMON_FLAGS) $(if $(IS_CLANG),-Wcomma) -
 PUB_HEADERS := include/umber-shell/common.h include/umber-shell/controls.h \
 	include/umber-shell/plat.h include/umber-shell/media.h include/umber-shell/dsl.h \
 	include/umber-shell/host.h include/umber-shell/host_testing.h \
+	include/umber-shell/layer.h \
 	include/umber-shell/access.h include/umber-shell/atspi.h
 PUB_HEADERS += include/umber-shell/protocol.h
 
@@ -103,6 +104,7 @@ MEDIA_SRCS := src/media/ush_image_decode.c src/media/ush_image_bmp_gif.c \
 DSL_SRCS := src/dsl/ush_dsl_color.c src/dsl/ush_dsl.c src/dsl/ush_dsl_format.c
 HOST_SRCS := src/host/ush_desktop.c src/host/ush_host.c src/host/ush_render_thread.c \
 	src/host/ush_events.c src/host/ush_see_through.c \
+	src/host/ush_layer_proto.c src/host/ush_layer.c \
 	src/host/ush_studio_window.c
 
 OBJ_DIR := $(BUILD_DIR)/obj
@@ -140,7 +142,7 @@ $(OBJ_DIR)/src/dsl/%.o: src/dsl/%.c $(PUB_HEADERS) src/dsl/ush_dsl_internal.h
 	@mkdir -p $(dir $@)
 	$(CC) $(BASE_CFLAGS) $(DSL_CFLAGS) -c $< -o $@
 
-$(OBJ_DIR)/src/host/%.o: src/host/%.c $(PUB_HEADERS) src/host/ush_host_internal.h
+$(OBJ_DIR)/src/host/%.o: src/host/%.c $(PUB_HEADERS) src/host/ush_host_internal.h src/host/ush_layer_internal.h
 	@mkdir -p $(dir $@)
 	$(CC) $(BASE_CFLAGS) $(HOST_CFLAGS) -c $< -o $@
 
@@ -225,6 +227,8 @@ endif
 	$(BUILD_DIR)/test_host_p0
 	$(CC_GCC) $(C11_GCC_FLAGS) -O2 $(HOST_CFLAGS) $(PLAT_CFLAGS) $(MEDIA_CFLAGS) tests/test_host_p1.c $(BUILD_DIR)/libush_host.a $(BUILD_DIR)/libush_plat.a $(BUILD_DIR)/libush_media.a $(UMBER_HOST_LIBS) $(SDL3_LIBS) $(FONTCONFIG_LIBS) $(SDBUS_LIBS) $(JSON_C_LIBS) $(PNG_LIBS) $(JPEG_LIBS) $(WEBP_LIBS) $(P1_WRAP_FLAGS) $(P1_OOM_WRAP_FLAGS) -lm -pthread -ldl -o $(BUILD_DIR)/test_host_p1
 	$(BUILD_DIR)/test_host_p1
+	$(CC_GCC) $(C11_GCC_FLAGS) -O2 $(HOST_CFLAGS) tests/test_layer.c $(BUILD_DIR)/libush_host.a $(UMBER_HOST_LIBS) $(SDL3_LIBS) $(PNG_LIBS) -lm -pthread -ldl -o $(BUILD_DIR)/test_layer
+	$(BUILD_DIR)/test_layer
 	$(MAKE) --no-print-directory CC="$(CC_GCC)" test-p2
 
 test-p2: $(BUILD_DIR)/libush_host.a $(BUILD_DIR)/libush_plat.a
@@ -254,6 +258,8 @@ endif
 	$(BUILD_DIR)/test_media_asan
 	$(CC_CLANG) $(C11_CLANG_FLAGS) $(SAN_FLAGS) $(DSL_CFLAGS) $(DSL_SRCS) tests/test_dsl.c -lm -o $(BUILD_DIR)/test_dsl_asan
 	$(BUILD_DIR)/test_dsl_asan
+	$(CC_CLANG) $(C11_CLANG_FLAGS) $(SAN_FLAGS) $(HOST_CFLAGS) src/host/ush_layer_proto.c src/host/ush_layer.c tests/test_layer.c $(UMBER_HOST_LIBS) -lm -pthread -ldl -o $(BUILD_DIR)/test_layer_asan
+	ASAN_OPTIONS="detect_leaks=1" $(BUILD_DIR)/test_layer_asan
 	$(CC_CLANG) $(C11_CLANG_FLAGS) $(SAN_FLAGS) $(HOST_CFLAGS) $(PLAT_CFLAGS) $(MEDIA_CFLAGS) $(HOST_SRCS) $(PLAT_SRCS) $(MEDIA_SRCS) tests/test_host.c $(UMBER_HOST_LIBS) $(SDL3_LIBS) $(FONTCONFIG_LIBS) $(SDBUS_LIBS) $(JSON_C_LIBS) $(PNG_LIBS) $(JPEG_LIBS) $(WEBP_LIBS) -lm -pthread -ldl -o $(BUILD_DIR)/test_host_asan
 	$(CC_CLANG) $(C11_CLANG_FLAGS) $(SAN_FLAGS) $(HOST_CFLAGS) $(PLAT_CFLAGS) $(MEDIA_CFLAGS) $(HOST_SRCS) $(PLAT_SRCS) $(MEDIA_SRCS) tests/test_host_p0.c $(UMBER_HOST_LIBS) $(SDL3_LIBS) $(FONTCONFIG_LIBS) $(SDBUS_LIBS) $(JSON_C_LIBS) $(PNG_LIBS) $(JPEG_LIBS) $(WEBP_LIBS) $(P0_WRAP_FLAGS) -lm -pthread -ldl -o $(BUILD_DIR)/test_host_p0_asan
 	$(CC_CLANG) $(C11_CLANG_FLAGS) $(SAN_FLAGS) $(HOST_CFLAGS) $(PLAT_CFLAGS) $(MEDIA_CFLAGS) $(HOST_SRCS) $(PLAT_SRCS) $(MEDIA_SRCS) tests/test_host_p1.c $(UMBER_HOST_LIBS) $(SDL3_LIBS) $(FONTCONFIG_LIBS) $(SDBUS_LIBS) $(JSON_C_LIBS) $(PNG_LIBS) $(JPEG_LIBS) $(WEBP_LIBS) $(P1_WRAP_FLAGS) -lm -pthread -ldl -o $(BUILD_DIR)/test_host_p1_asan
@@ -292,6 +298,8 @@ endif
 	$(BUILD_DIR)/clang/test_host_p0
 	$(CC_CLANG) $(C11_CLANG_FLAGS) -O2 $(HOST_CFLAGS) $(PLAT_CFLAGS) $(MEDIA_CFLAGS) tests/test_host_p1.c $(BUILD_DIR)/clang/libush_host.a $(BUILD_DIR)/clang/libush_plat.a $(BUILD_DIR)/clang/libush_media.a $(UMBER_HOST_LIBS) $(SDL3_LIBS) $(FONTCONFIG_LIBS) $(SDBUS_LIBS) $(JSON_C_LIBS) $(PNG_LIBS) $(JPEG_LIBS) $(WEBP_LIBS) $(P1_WRAP_FLAGS) $(P1_OOM_WRAP_FLAGS) -lm -pthread -ldl -o $(BUILD_DIR)/clang/test_host_p1
 	$(BUILD_DIR)/clang/test_host_p1
+	$(CC_CLANG) $(C11_CLANG_FLAGS) -O2 $(HOST_CFLAGS) tests/test_layer.c $(BUILD_DIR)/clang/libush_host.a $(UMBER_HOST_LIBS) $(SDL3_LIBS) $(PNG_LIBS) -lm -pthread -ldl -o $(BUILD_DIR)/clang/test_layer
+	$(BUILD_DIR)/clang/test_layer
 	$(MAKE) --no-print-directory CC="$(CC_CLANG)" BUILD_DIR="$(BUILD_DIR)/clang" test-p2
 
 check-cpp26: $(ARCHIVES) | $(BUILD_DIR)
@@ -315,7 +323,7 @@ check-install: $(ARCHIVES) | $(BUILD_DIR)
 	stage_pcdir="$$stage_prefix/lib/pkgconfig"; \
 	$(MAKE) --no-print-directory DESTDIR="" PREFIX="$$stage_prefix" LIBDIR="$$stage_prefix/lib" \
 		INCLUDEDIR="$$stage_prefix/include" PKGCONFIGDIR="$$stage_pcdir" install; \
-	for h in access.h atspi.h protocol.h common.h controls.h plat.h media.h dsl.h host.h; do \
+	for h in access.h atspi.h protocol.h common.h controls.h plat.h media.h dsl.h host.h layer.h; do \
 		test -f "$$stage_prefix/include/umber-shell/$$h"; \
 	done; \
 	for lib in libush_controls.a libush_plat.a libush_media.a libush_dsl.a libush_host.a; do \

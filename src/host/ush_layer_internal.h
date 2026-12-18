@@ -1,0 +1,290 @@
+#ifndef USH_LAYER_INTERNAL_H
+#define USH_LAYER_INTERNAL_H
+
+#include <umber-shell/layer.h>
+
+#include <stdint.h>
+
+enum {
+    USH_WL_MARSHAL_FLAG_DESTROY = 1,
+
+    USH_WL_DISPLAY_SYNC = 0,
+    USH_WL_DISPLAY_GET_REGISTRY = 1,
+    USH_WL_REGISTRY_BIND = 0,
+
+    USH_WL_COMPOSITOR_CREATE_SURFACE = 0,
+    USH_WL_COMPOSITOR_CREATE_REGION = 1,
+
+    USH_WL_SURFACE_DESTROY = 0,
+    USH_WL_SURFACE_ATTACH = 1,
+    USH_WL_SURFACE_DAMAGE = 2,
+    USH_WL_SURFACE_FRAME = 3,
+    USH_WL_SURFACE_SET_INPUT_REGION = 5,
+    USH_WL_SURFACE_COMMIT = 6,
+    USH_WL_SURFACE_SET_BUFFER_SCALE = 8,
+    USH_WL_SURFACE_DAMAGE_BUFFER = 9,
+
+    USH_WL_REGION_DESTROY = 0,
+    USH_WL_REGION_ADD = 1,
+
+    USH_WL_OUTPUT_RELEASE = 0,
+
+    USH_WL_SUBCOMPOSITOR_DESTROY = 0,
+    USH_WL_SUBCOMPOSITOR_GET_SUBSURFACE = 1,
+
+    USH_WL_SUBSURFACE_DESTROY = 0,
+    USH_WL_SUBSURFACE_SET_POSITION = 1,
+    USH_WL_SUBSURFACE_SET_SYNC = 4,
+
+    USH_WL_SHM_CREATE_POOL = 0,
+    USH_WL_SHM_POOL_CREATE_BUFFER = 0,
+    USH_WL_SHM_POOL_DESTROY = 1,
+    USH_WL_BUFFER_DESTROY = 0,
+    USH_WL_SHM_FORMAT_ARGB8888 = 0,
+
+    USH_WL_SEAT_GET_POINTER = 0,
+    USH_WL_SEAT_RELEASE = 3,
+    USH_WL_SEAT_CAP_POINTER = 1,
+    USH_WL_POINTER_RELEASE = 1,
+
+    USH_ZWLR_SHELL_GET_LAYER_SURFACE = 0,
+    USH_ZWLR_SHELL_DESTROY = 1,
+
+    USH_ZWLR_SURFACE_SET_SIZE = 0,
+    USH_ZWLR_SURFACE_SET_ANCHOR = 1,
+    USH_ZWLR_SURFACE_SET_EXCLUSIVE_ZONE = 2,
+    USH_ZWLR_SURFACE_SET_MARGIN = 3,
+    USH_ZWLR_SURFACE_SET_KEYBOARD = 4,
+    USH_ZWLR_SURFACE_ACK_CONFIGURE = 6,
+    USH_ZWLR_SURFACE_DESTROY = 7,
+
+    USH_WP_VIEWPORTER_DESTROY = 0,
+    USH_WP_VIEWPORTER_GET_VIEWPORT = 1,
+    USH_WP_VIEWPORT_DESTROY = 0,
+    USH_WP_VIEWPORT_SET_DESTINATION = 2,
+
+    USH_WP_FRAC_MGR_DESTROY = 0,
+    USH_WP_FRAC_MGR_GET_SCALE = 1,
+    USH_WP_FRAC_SCALE_DESTROY = 0,
+
+    USH_LAYER_OUTPUT_NAME_CAP = 128,
+};
+
+typedef struct ush_wl_iface ush_wl_iface;
+
+typedef struct ush_wl_msg {
+    const char *name;
+    const char *signature;
+    const ush_wl_iface **types;
+} ush_wl_msg;
+
+struct ush_wl_iface {
+    const char *name;
+    int version;
+    int method_count;
+    const ush_wl_msg *methods;
+    int event_count;
+    const ush_wl_msg *events;
+};
+
+typedef struct ush_wl_api {
+    void *lib;
+    void *(*display_connect)(const char *name);
+    void (*display_disconnect)(void *display);
+    int (*display_get_fd)(void *display);
+    int (*display_roundtrip)(void *display);
+    int (*display_flush)(void *display);
+    int (*display_dispatch_pending)(void *display);
+    int (*display_prepare_read)(void *display);
+    void (*display_cancel_read)(void *display);
+    int (*display_read_events)(void *display);
+    int (*proxy_add_listener)(void *proxy, void (**impl)(void), void *data);
+    uint32_t (*proxy_get_version)(void *proxy);
+    void *(*proxy_marshal_flags)(void *proxy, uint32_t opcode, const ush_wl_iface *iface, uint32_t version,
+                                 uint32_t flags, ...);
+    void (*proxy_destroy)(void *proxy);
+    const ush_wl_iface *registry_iface;
+    const ush_wl_iface *compositor_iface;
+    const ush_wl_iface *surface_iface;
+    const ush_wl_iface *region_iface;
+    const ush_wl_iface *callback_iface;
+    const ush_wl_iface *output_iface;
+    const ush_wl_iface *subcompositor_iface;
+    const ush_wl_iface *subsurface_iface;
+    const ush_wl_iface *shm_iface;
+    const ush_wl_iface *shm_pool_iface;
+    const ush_wl_iface *buffer_iface;
+    const ush_wl_iface *seat_iface;
+    const ush_wl_iface *pointer_iface;
+} ush_wl_api;
+
+typedef struct ush_wl_registry_cb {
+    void (*global)(void *data, void *registry, uint32_t name, const char *interface, uint32_t version);
+    void (*global_remove)(void *data, void *registry, uint32_t name);
+} ush_wl_registry_cb;
+
+typedef struct ush_wl_callback_cb {
+    void (*done)(void *data, void *callback, uint32_t callback_data);
+} ush_wl_callback_cb;
+
+typedef struct ush_wl_output_cb {
+    void (*geometry)(void *data, void *output, int32_t x, int32_t y, int32_t phys_w, int32_t phys_h, int32_t subpixel,
+                     const char *make, const char *model, int32_t transform);
+    void (*mode)(void *data, void *output, uint32_t flags, int32_t w, int32_t h, int32_t refresh);
+    void (*done)(void *data, void *output);
+    void (*scale)(void *data, void *output, int32_t factor);
+    void (*name)(void *data, void *output, const char *name);
+    void (*description)(void *data, void *output, const char *desc);
+} ush_wl_output_cb;
+
+typedef struct ush_wl_surface_cb {
+    void (*enter)(void *data, void *surface, void *output);
+    void (*leave)(void *data, void *surface, void *output);
+    void (*preferred_scale)(void *data, void *surface, int32_t factor);
+    void (*preferred_transform)(void *data, void *surface, uint32_t transform);
+} ush_wl_surface_cb;
+
+typedef struct ush_wl_layer_surface_cb {
+    void (*configure)(void *data, void *layer_surface, uint32_t serial, uint32_t width, uint32_t height);
+    void (*closed)(void *data, void *layer_surface);
+} ush_wl_layer_surface_cb;
+
+typedef struct ush_wl_frac_scale_cb {
+    void (*preferred_scale)(void *data, void *frac, uint32_t scale);
+} ush_wl_frac_scale_cb;
+
+typedef struct ush_wl_seat_cb {
+    void (*capabilities)(void *data, void *seat, uint32_t capabilities);
+    void (*name)(void *data, void *seat, const char *name);
+} ush_wl_seat_cb;
+
+typedef struct ush_wl_pointer_cb {
+    void (*enter)(void *data, void *pointer, uint32_t serial, void *surface, int32_t sx, int32_t sy);
+    void (*leave)(void *data, void *pointer, uint32_t serial, void *surface);
+    void (*motion)(void *data, void *pointer, uint32_t time_ms, int32_t sx, int32_t sy);
+    void (*button)(void *data, void *pointer, uint32_t serial, uint32_t time_ms, uint32_t button, uint32_t state);
+    void (*axis)(void *data, void *pointer, uint32_t time_ms, uint32_t axis, int32_t value);
+    void (*frame)(void *data, void *pointer);
+    void (*axis_source)(void *data, void *pointer, uint32_t source);
+    void (*axis_stop)(void *data, void *pointer, uint32_t time_ms, uint32_t axis);
+    void (*axis_discrete)(void *data, void *pointer, uint32_t axis, int32_t discrete);
+} ush_wl_pointer_cb;
+
+typedef struct ush_wl_buffer_cb {
+    void (*release)(void *data, void *buffer);
+} ush_wl_buffer_cb;
+
+typedef struct ush_layer_proto {
+    const ush_wl_iface *types[14];
+    ush_wl_msg shell_reqs[2];
+    ush_wl_iface shell_iface;
+    ush_wl_msg lsurf_reqs[9];
+    ush_wl_msg lsurf_evts[2];
+    ush_wl_iface lsurf_iface;
+    ush_wl_msg vp_mgr_reqs[2];
+    ush_wl_iface vp_mgr_iface;
+    ush_wl_msg vp_reqs[3];
+    ush_wl_iface vp_iface;
+    ush_wl_msg frac_mgr_reqs[2];
+    ush_wl_iface frac_mgr_iface;
+    ush_wl_msg frac_reqs[1];
+    ush_wl_msg frac_evts[1];
+    ush_wl_iface frac_iface;
+} ush_layer_proto;
+
+typedef struct ush_layer_output {
+    struct ush_layer_output *next;
+    ush_layer *layer;
+    void *proxy;
+    uint32_t global_name;
+    int32_t scale;
+    char name[USH_LAYER_OUTPUT_NAME_CAP];
+} ush_layer_output;
+
+typedef struct ush_layer_entered {
+    struct ush_layer_entered *next;
+    ush_layer_output *output;
+} ush_layer_entered;
+
+struct ush_layer {
+    ush_wl_api wl;
+    ush_layer_proto proto;
+    ush_wl_registry_cb reg_cb;
+    ush_wl_callback_cb sync_cb;
+    ush_wl_callback_cb frame_cb;
+    ush_wl_output_cb output_cb;
+    ush_wl_surface_cb surface_cb;
+    ush_wl_layer_surface_cb layer_surface_cb;
+    ush_wl_frac_scale_cb frac_cb;
+    ush_wl_seat_cb seat_cb;
+    ush_wl_pointer_cb pointer_cb;
+    ush_wl_buffer_cb buffer_cb;
+
+    void *display;
+    void *registry;
+    void *compositor;
+    void *shell;
+    void *viewporter;
+    void *frac_mgr;
+    void *subcompositor;
+    void *shm;
+    void *seat;
+    void *pointer;
+    void *sync_callback;
+    bool sync_complete;
+
+    ush_layer_output *outputs;
+    ush_layer_output *removed_outputs;
+    ush_layer_surface *surfaces;
+
+    ush_layer_surface *pointer_focus;
+    double pointer_x;
+    double pointer_y;
+    ush_layer_pointer_fn pointer_fn;
+    void *pointer_user_data;
+};
+
+struct ush_layer_surface {
+    struct ush_layer_surface *next;
+    ush_layer *layer;
+    void *wl_surface;
+    void *zwlr_surface;
+    void *viewport;
+    void *frac_scale;
+    void *frame_callback;
+
+    uint32_t requested_w;
+    uint32_t requested_h;
+    uint32_t configured_w;
+    uint32_t configured_h;
+    uint32_t fractional_scale;
+    int32_t preferred_scale;
+    bool configured;
+    bool closed;
+    bool dirty;
+    ush_layer_entered *entered;
+};
+
+struct ush_layer_strip {
+    ush_layer_surface *parent;
+    void *wl_surface;
+    void *wl_subsurface;
+    void *viewport;
+    void *wl_buffer;
+    uint32_t buf_w;
+    uint32_t buf_h;
+    uint32_t argb;
+    ush_layer_strip_spec spec;
+};
+
+bool ush_layer_internal_load_wl(ush_wl_api *wl);
+void ush_layer_internal_unload_wl(ush_wl_api *wl);
+void ush_layer_internal_init_proto(ush_layer *layer);
+int ush_layer_internal_add_listener(const ush_wl_api *wl, void *proxy, const void *cb_struct, void *data);
+void ush_layer_internal_free_outputs(ush_layer *layer, ush_layer_output **list);
+void *ush_layer_internal_find_output_proxy(const ush_layer *layer, const char *name);
+void ush_layer_internal_drop_output_refs(ush_layer *layer, const ush_layer_output *output);
+ush_status ush_layer_internal_make_shm_buffer(ush_layer *layer, uint32_t width, uint32_t height, uint32_t argb,
+                                              void **out_buffer);
+
+#endif

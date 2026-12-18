@@ -2,6 +2,7 @@
 #include <umber-shell/controls.h>
 #include <umber-shell/dsl.h>
 #include <umber-shell/host.h>
+#include <umber-shell/layer.h>
 #include <umber-shell/media.h>
 #include <umber-shell/plat.h>
 
@@ -75,6 +76,8 @@ int main() {
     ush_dsl_doc_close(doc);
 
     assert(ush_snap_font_px(13.0f, 1.5f) == 20.0f);
+    assert(ush_layer_scale_pixels(200U, 150U) == 250U);
+    assert(ush_layer_rgba_to_premul_argb(0xFF0000FFU) == 0xFFFF0000U);
     assert(ush_snap_text_scale(1001.0f / 801.0f, 801.0f, 1.0f) == 1.25f);
     assert(ush_snap_text_scale(1402.0f / 801.0f, 801.0f, 1.25f) == 1.75f);
     ush_host_config hcfg = ush_host_config_default();

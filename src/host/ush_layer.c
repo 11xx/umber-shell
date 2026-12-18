@@ -1,0 +1,941 @@
+#define _GNU_SOURCE
+#define VK_USE_PLATFORM_WAYLAND_KHR
+
+#include "ush_layer_internal.h"
+
+#include <dlfcn.h>
+#include <errno.h>
+#include <limits.h>
+#include <stdlib.h>
+#include <string.h>
+#include <umber_vulkan.h>
+
+static void on_sync_done(void *data, void *callback, uint32_t callback_data) {
+    (void)callback;
+    (void)callback_data;
+    ush_layer *layer = data;
+    layer->sync_complete = true;
+}
+
+static void on_frame_done(void *data, void *callback, uint32_t callback_data) {
+    (void)callback;
+    (void)callback_data;
+    ush_layer_surface *s = data;
+    ush_layer_surface_cancel_frame(s);
+    s->dirty = true;
+}
+
+static ush_layer_output *find_output_by_proxy(const ush_layer *layer, const void *proxy) {
+    for (ush_layer_output *o = layer->outputs; o != NULL; o = o->next) {
+        if (o->proxy == proxy) {
+            return o;
+        }
+    }
+    return NULL;
+}
+
+static void on_surface_enter(void *data, void *wl_surface, void *output_proxy) {
+    (void)wl_surface;
+    ush_layer_surface *s = data;
+    ush_layer_output *out = find_output_by_proxy(s->layer, output_proxy);
+    if (out == NULL) {
+        return;
+    }
+    for (ush_layer_entered *e = s->entered; e != NULL; e = e->next) {
+        if (e->output == out) {
+            return;
+        }
+    }
+    ush_layer_entered *node = calloc(1U, sizeof *node);
+    if (node == NULL) {
+        return;
+    }
+    node->output = out;
+    node->next = s->entered;
+    s->entered = node;
+    s->dirty = true;
+}
+
+static void on_surface_leave(void *data, void *wl_surface, void *output_proxy) {
+    (void)wl_surface;
+    ush_layer_surface *s = data;
+    ush_layer_output *out = find_output_by_proxy(s->layer, output_proxy);
+    if (out == NULL) {
+        return;
+    }
+    for (ush_layer_entered **e = &s->entered; *e != NULL; e = &(*e)->next) {
+        if ((*e)->output == out) {
+            ush_layer_entered *dead = *e;
+            *e = dead->next;
+            free(dead);
+            s->dirty = true;
+            break;
+        }
+    }
+}
+
+static void on_surface_preferred_scale(void *data, void *wl_surface, int32_t factor) {
+    (void)wl_surface;
+    ush_layer_surface *s = data;
+    if (factor > 0 && factor != s->preferred_scale) {
+        s->preferred_scale = factor;
+        s->dirty = true;
+    }
+}
+
+static void on_surface_preferred_transform(void *data, void *wl_surface, uint32_t transform) {
+    (void)data;
+    (void)wl_surface;
+    (void)transform;
+}
+
+static void on_layer_configure(void *data, void *zwlr_surface, uint32_t serial, uint32_t width, uint32_t height) {
+    ush_layer_surface *s = data;
+    const ush_wl_api *wl = &s->layer->wl;
+    (void)wl->proxy_marshal_flags(zwlr_surface, USH_ZWLR_SURFACE_ACK_CONFIGURE, NULL,
+                                  wl->proxy_get_version(zwlr_surface), 0U, serial);
+    uint32_t eff_w = width != 0U ? width : s->requested_w;
+    uint32_t eff_h = height != 0U ? height : s->requested_h;
+    bool changed = !s->configured || eff_w != s->configured_w || eff_h != s->configured_h;
+    s->configured = true;
+    s->configured_w = eff_w;
+    s->configured_h = eff_h;
+    if (s->viewport != NULL && eff_w > 0U && eff_h > 0U) {
+        (void)wl->proxy_marshal_flags(s->viewport, USH_WP_VIEWPORT_SET_DESTINATION, NULL, 1U, 0U, (int32_t)eff_w,
+                                      (int32_t)eff_h);
+    }
+    if (changed) {
+        s->dirty = true;
+    }
+}
+
+static void on_layer_closed(void *data, void *zwlr_surface) {
+    (void)zwlr_surface;
+    ush_layer_surface *s = data;
+    s->closed = true;
+}
+
+static void on_frac_scale(void *data, void *frac, uint32_t scale) {
+    (void)frac;
+    ush_layer_surface *s = data;
+    if (scale != 0U && scale != s->fractional_scale) {
+        s->fractional_scale = scale;
+        s->dirty = true;
+    }
+}
+
+uint32_t ush_layer_scale_pixels(uint32_t logical, uint32_t scale_num) {
+    if (logical == 0U || scale_num == 0U) {
+        return 0U;
+    }
+    uint64_t scaled = ((uint64_t)logical * (uint64_t)scale_num + (uint64_t)(USH_LAYER_SCALE_UNIT / 2)) /
+                      (uint64_t)USH_LAYER_SCALE_UNIT;
+    if (scaled == 0U) {
+        return 1U;
+    }
+    if (scaled > (uint64_t)INT32_MAX) {
+        return (uint32_t)INT32_MAX;
+    }
+    return (uint32_t)scaled;
+}
+
+uint32_t ush_layer_rgba_to_premul_argb(uint32_t rgba) {
+    uint32_t r = rgba & 0xFFU;
+    uint32_t g = (rgba >> 8U) & 0xFFU;
+    uint32_t b = (rgba >> 16U) & 0xFFU;
+    uint32_t a = (rgba >> 24U) & 0xFFU;
+    uint32_t pr = (r * a + 127U) / 255U;
+    uint32_t pg = (g * a + 127U) / 255U;
+    uint32_t pb = (b * a + 127U) / 255U;
+    return (a << 24U) | (pr << 16U) | (pg << 8U) | pb;
+}
+
+ush_status ush_layer_open(const char *display_name, ush_layer **out) {
+    if (out == NULL) {
+        return USH_ERR_INVALID_ARG;
+    }
+    ush_layer *layer = calloc(1U, sizeof *layer);
+    if (layer == NULL) {
+        return USH_ERR_NO_MEMORY;
+    }
+    if (!ush_layer_internal_load_wl(&layer->wl)) {
+        free(layer);
+        return USH_ERR_UNAVAILABLE;
+    }
+    ush_layer_internal_init_proto(layer);
+    layer->sync_cb.done = on_sync_done;
+    layer->frame_cb.done = on_frame_done;
+    layer->surface_cb.enter = on_surface_enter;
+    layer->surface_cb.leave = on_surface_leave;
+    layer->surface_cb.preferred_scale = on_surface_preferred_scale;
+    layer->surface_cb.preferred_transform = on_surface_preferred_transform;
+    layer->layer_surface_cb.configure = on_layer_configure;
+    layer->layer_surface_cb.closed = on_layer_closed;
+    layer->frac_cb.preferred_scale = on_frac_scale;
+
+    layer->display = layer->wl.display_connect(display_name);
+    if (layer->display == NULL) {
+        ush_layer_internal_unload_wl(&layer->wl);
+        free(layer);
+        return USH_ERR_UNAVAILABLE;
+    }
+    layer->registry = layer->wl.proxy_marshal_flags(layer->display, USH_WL_DISPLAY_GET_REGISTRY,
+                                                    layer->wl.registry_iface, 1U, 0U, NULL);
+    if (layer->registry == NULL ||
+        ush_layer_internal_add_listener(&layer->wl, layer->registry, &layer->reg_cb, layer) < 0) {
+        ush_layer_close(layer);
+        return USH_ERR_IO;
+    }
+    *out = layer;
+    return USH_OK;
+}
+
+static void destroy_globals(ush_layer *layer) {
+    const ush_wl_api *wl = &layer->wl;
+    if (layer->pointer != NULL) {
+        uint32_t v = wl->proxy_get_version(layer->pointer);
+        if (v >= 3U) {
+            (void)wl->proxy_marshal_flags(layer->pointer, USH_WL_POINTER_RELEASE, NULL, v, USH_WL_MARSHAL_FLAG_DESTROY);
+        } else {
+            wl->proxy_destroy(layer->pointer);
+        }
+    }
+    if (layer->seat != NULL) {
+        uint32_t v = wl->proxy_get_version(layer->seat);
+        if (v >= 5U) {
+            (void)wl->proxy_marshal_flags(layer->seat, USH_WL_SEAT_RELEASE, NULL, v, USH_WL_MARSHAL_FLAG_DESTROY);
+        } else {
+            wl->proxy_destroy(layer->seat);
+        }
+    }
+    if (layer->shm != NULL) {
+        wl->proxy_destroy(layer->shm);
+    }
+    if (layer->subcompositor != NULL) {
+        (void)wl->proxy_marshal_flags(layer->subcompositor, USH_WL_SUBCOMPOSITOR_DESTROY, NULL, 1U,
+                                      USH_WL_MARSHAL_FLAG_DESTROY);
+    }
+    if (layer->frac_mgr != NULL) {
+        (void)wl->proxy_marshal_flags(layer->frac_mgr, USH_WP_FRAC_MGR_DESTROY, NULL, 1U, USH_WL_MARSHAL_FLAG_DESTROY);
+    }
+    if (layer->viewporter != NULL) {
+        (void)wl->proxy_marshal_flags(layer->viewporter, USH_WP_VIEWPORTER_DESTROY, NULL, 1U,
+                                      USH_WL_MARSHAL_FLAG_DESTROY);
+    }
+    if (layer->shell != NULL) {
+        uint32_t v = wl->proxy_get_version(layer->shell);
+        if (v >= 3U) {
+            (void)wl->proxy_marshal_flags(layer->shell, USH_ZWLR_SHELL_DESTROY, NULL, v, USH_WL_MARSHAL_FLAG_DESTROY);
+        } else {
+            wl->proxy_destroy(layer->shell);
+        }
+    }
+    if (layer->compositor != NULL) {
+        wl->proxy_destroy(layer->compositor);
+    }
+    if (layer->registry != NULL) {
+        wl->proxy_destroy(layer->registry);
+    }
+}
+
+void ush_layer_close(ush_layer *layer) {
+    if (layer == NULL) {
+        return;
+    }
+    while (layer->surfaces != NULL) {
+        ush_layer_surface_close(layer->surfaces);
+    }
+    ush_layer_cancel_sync(layer);
+    ush_layer_internal_free_outputs(layer, &layer->outputs);
+    ush_layer_internal_free_outputs(layer, &layer->removed_outputs);
+    destroy_globals(layer);
+    if (layer->display != NULL) {
+        (void)layer->wl.display_flush(layer->display);
+        layer->wl.display_disconnect(layer->display);
+    }
+    ush_layer_internal_unload_wl(&layer->wl);
+    free(layer);
+}
+
+int ush_layer_display_fd(const ush_layer *layer) {
+    if (layer == NULL || layer->display == NULL) {
+        return -1;
+    }
+    return layer->wl.display_get_fd(layer->display);
+}
+
+void *ush_layer_wl_display(const ush_layer *layer) {
+    return layer != NULL ? layer->display : NULL;
+}
+
+bool ush_layer_has_shell(const ush_layer *layer) {
+    return layer != NULL && layer->compositor != NULL && layer->shell != NULL;
+}
+
+bool ush_layer_has_subcompositor(const ush_layer *layer) {
+    return layer != NULL && layer->compositor != NULL && layer->subcompositor != NULL;
+}
+
+bool ush_layer_has_shm(const ush_layer *layer) {
+    return layer != NULL && layer->shm != NULL;
+}
+
+bool ush_layer_has_fractional_scale(const ush_layer *layer) {
+    return layer != NULL && layer->frac_mgr != NULL && layer->viewporter != NULL;
+}
+
+ush_status ush_layer_roundtrip(ush_layer *layer) {
+    if (layer == NULL || layer->display == NULL) {
+        return USH_ERR_INVALID_ARG;
+    }
+    if (layer->wl.display_roundtrip(layer->display) < 0) {
+        return USH_ERR_IO;
+    }
+    ush_layer_internal_free_outputs(layer, &layer->removed_outputs);
+    return USH_OK;
+}
+
+ush_status ush_layer_request_sync(ush_layer *layer) {
+    if (layer == NULL || layer->display == NULL) {
+        return USH_ERR_INVALID_ARG;
+    }
+    ush_layer_cancel_sync(layer);
+    layer->sync_complete = false;
+    layer->sync_callback =
+        layer->wl.proxy_marshal_flags(layer->display, USH_WL_DISPLAY_SYNC, layer->wl.callback_iface, 1U, 0U, NULL);
+    if (layer->sync_callback == NULL) {
+        return USH_ERR_NO_MEMORY;
+    }
+    if (ush_layer_internal_add_listener(&layer->wl, layer->sync_callback, &layer->sync_cb, layer) < 0) {
+        ush_layer_cancel_sync(layer);
+        return USH_ERR_IO;
+    }
+    return USH_OK;
+}
+
+bool ush_layer_sync_done(const ush_layer *layer) {
+    return layer != NULL && layer->sync_complete;
+}
+
+void ush_layer_cancel_sync(ush_layer *layer) {
+    if (layer != NULL && layer->sync_callback != NULL) {
+        layer->wl.proxy_destroy(layer->sync_callback);
+        layer->sync_callback = NULL;
+    }
+}
+
+int ush_layer_prepare_read(ush_layer *layer) {
+    if (layer == NULL || layer->display == NULL) {
+        return -1;
+    }
+    return layer->wl.display_prepare_read(layer->display) == 0 ? 0 : 1;
+}
+
+void ush_layer_cancel_read(ush_layer *layer) {
+    if (layer != NULL && layer->display != NULL) {
+        layer->wl.display_cancel_read(layer->display);
+    }
+}
+
+int ush_layer_flush(ush_layer *layer) {
+    if (layer == NULL || layer->display == NULL) {
+        return -2;
+    }
+    int rc = layer->wl.display_flush(layer->display);
+    if (rc >= 0) {
+        return rc;
+    }
+    return errno == EAGAIN ? -1 : -2;
+}
+
+ush_status ush_layer_read_events(ush_layer *layer) {
+    if (layer == NULL || layer->display == NULL) {
+        return USH_ERR_INVALID_ARG;
+    }
+    return layer->wl.display_read_events(layer->display) < 0 ? USH_ERR_IO : USH_OK;
+}
+
+ush_status ush_layer_dispatch(ush_layer *layer) {
+    if (layer == NULL || layer->display == NULL) {
+        return USH_ERR_INVALID_ARG;
+    }
+    if (layer->wl.display_dispatch_pending(layer->display) < 0) {
+        return USH_ERR_IO;
+    }
+    ush_layer_internal_free_outputs(layer, &layer->removed_outputs);
+    return USH_OK;
+}
+
+void ush_layer_set_pointer_callback(ush_layer *layer, ush_layer_pointer_fn fn, void *user_data) {
+    if (layer == NULL) {
+        return;
+    }
+    layer->pointer_fn = fn;
+    layer->pointer_user_data = user_data;
+}
+
+ush_layer_surface_config ush_layer_surface_config_default(void) {
+    ush_layer_surface_config cfg = {
+        .namespace_name = "umber-shell",
+        .output_name = NULL,
+        .plane = USH_LAYER_OVERLAY,
+        .anchor = 0U,
+        .margins = {0, 0, 0, 0},
+        .width = 0U,
+        .height = 0U,
+        .exclusive_zone = 0,
+        .keyboard = USH_LAYER_KEYBOARD_NONE,
+        .input_mode = USH_LAYER_INPUT_NONE,
+        .input_rects = NULL,
+        .input_rect_count = 0U,
+    };
+    return cfg;
+}
+
+static ush_status apply_input_region(ush_layer *layer, void *wl_surface, ush_layer_input_mode mode,
+                                     const ush_layer_rect *rects, uint32_t count) {
+    const ush_wl_api *wl = &layer->wl;
+    uint32_t sver = wl->proxy_get_version(wl_surface);
+    if (mode == USH_LAYER_INPUT_FULL) {
+        (void)wl->proxy_marshal_flags(wl_surface, USH_WL_SURFACE_SET_INPUT_REGION, NULL, sver, 0U, NULL);
+        return USH_OK;
+    }
+    if (mode == USH_LAYER_INPUT_RECTS && count > 0U && rects == NULL) {
+        return USH_ERR_INVALID_ARG;
+    }
+    if (count > (uint32_t)USH_LAYER_MAX_INPUT_RECTS) {
+        return USH_ERR_CAPACITY;
+    }
+    void *region =
+        wl->proxy_marshal_flags(layer->compositor, USH_WL_COMPOSITOR_CREATE_REGION, wl->region_iface, 1U, 0U, NULL);
+    if (region == NULL) {
+        return USH_ERR_NO_MEMORY;
+    }
+    if (mode == USH_LAYER_INPUT_RECTS) {
+        for (uint32_t i = 0U; i < count; i++) {
+            if (rects[i].width > 0 && rects[i].height > 0) {
+                (void)wl->proxy_marshal_flags(region, USH_WL_REGION_ADD, NULL, 1U, 0U, rects[i].x, rects[i].y,
+                                              rects[i].width, rects[i].height);
+            }
+        }
+    }
+    (void)wl->proxy_marshal_flags(wl_surface, USH_WL_SURFACE_SET_INPUT_REGION, NULL, sver, 0U, region);
+    (void)wl->proxy_marshal_flags(region, USH_WL_REGION_DESTROY, NULL, 1U, USH_WL_MARSHAL_FLAG_DESTROY);
+    return USH_OK;
+}
+
+static ush_status configure_layer_surface(ush_layer_surface *s, const ush_layer_surface_config *cfg) {
+    const ush_wl_api *wl = &s->layer->wl;
+    uint32_t lver = wl->proxy_get_version(s->zwlr_surface);
+    (void)wl->proxy_marshal_flags(s->zwlr_surface, USH_ZWLR_SURFACE_SET_SIZE, NULL, lver, 0U, cfg->width, cfg->height);
+    (void)wl->proxy_marshal_flags(s->zwlr_surface, USH_ZWLR_SURFACE_SET_ANCHOR, NULL, lver, 0U, cfg->anchor);
+    (void)wl->proxy_marshal_flags(s->zwlr_surface, USH_ZWLR_SURFACE_SET_EXCLUSIVE_ZONE, NULL, lver, 0U,
+                                  cfg->exclusive_zone);
+    (void)wl->proxy_marshal_flags(s->zwlr_surface, USH_ZWLR_SURFACE_SET_MARGIN, NULL, lver, 0U, cfg->margins.top,
+                                  cfg->margins.right, cfg->margins.bottom, cfg->margins.left);
+    uint32_t kb = (uint32_t)cfg->keyboard;
+    if (cfg->keyboard == USH_LAYER_KEYBOARD_ON_DEMAND && lver < 4U) {
+        kb = (uint32_t)USH_LAYER_KEYBOARD_NONE;
+    }
+    (void)wl->proxy_marshal_flags(s->zwlr_surface, USH_ZWLR_SURFACE_SET_KEYBOARD, NULL, lver, 0U, kb);
+
+    ush_status st =
+        apply_input_region(s->layer, s->wl_surface, cfg->input_mode, cfg->input_rects, cfg->input_rect_count);
+    if (st != USH_OK) {
+        return st;
+    }
+    if (s->layer->frac_mgr != NULL && s->layer->viewporter != NULL) {
+        s->viewport = wl->proxy_marshal_flags(s->layer->viewporter, USH_WP_VIEWPORTER_GET_VIEWPORT,
+                                              &s->layer->proto.vp_iface, 1U, 0U, NULL, s->wl_surface);
+        s->frac_scale = wl->proxy_marshal_flags(s->layer->frac_mgr, USH_WP_FRAC_MGR_GET_SCALE,
+                                                &s->layer->proto.frac_iface, 1U, 0U, NULL, s->wl_surface);
+        if (s->viewport == NULL || s->frac_scale == NULL) {
+            return USH_ERR_NO_MEMORY;
+        }
+        if (cfg->width > 0U && cfg->height > 0U) {
+            (void)wl->proxy_marshal_flags(s->viewport, USH_WP_VIEWPORT_SET_DESTINATION, NULL, 1U, 0U,
+                                          (int32_t)cfg->width, (int32_t)cfg->height);
+        }
+        if (ush_layer_internal_add_listener(wl, s->frac_scale, &s->layer->frac_cb, s) < 0) {
+            return USH_ERR_IO;
+        }
+    }
+    return USH_OK;
+}
+
+ush_status ush_layer_surface_open(ush_layer *layer, const ush_layer_surface_config *cfg, ush_layer_surface **out) {
+    if (layer == NULL || cfg == NULL || out == NULL) {
+        return USH_ERR_INVALID_ARG;
+    }
+    if (!ush_layer_has_shell(layer)) {
+        return USH_ERR_UNAVAILABLE;
+    }
+    ush_layer_surface *s = calloc(1U, sizeof *s);
+    if (s == NULL) {
+        return USH_ERR_NO_MEMORY;
+    }
+    s->layer = layer;
+    s->requested_w = cfg->width;
+    s->requested_h = cfg->height;
+    s->configured_w = cfg->width;
+    s->configured_h = cfg->height;
+
+    const ush_wl_api *wl = &layer->wl;
+    uint32_t cver = wl->proxy_get_version(layer->compositor);
+    s->wl_surface =
+        wl->proxy_marshal_flags(layer->compositor, USH_WL_COMPOSITOR_CREATE_SURFACE, wl->surface_iface, cver, 0U, NULL);
+    if (s->wl_surface == NULL || ush_layer_internal_add_listener(wl, s->wl_surface, &layer->surface_cb, s) < 0) {
+        ush_layer_surface_close(s);
+        return USH_ERR_IO;
+    }
+    void *output_proxy = ush_layer_internal_find_output_proxy(layer, cfg->output_name);
+    const char *ns =
+        (cfg->namespace_name != NULL && cfg->namespace_name[0] != '\0') ? cfg->namespace_name : "umber-shell";
+    uint32_t shver = wl->proxy_get_version(layer->shell);
+    s->zwlr_surface = wl->proxy_marshal_flags(layer->shell, USH_ZWLR_SHELL_GET_LAYER_SURFACE, &layer->proto.lsurf_iface,
+                                              shver, 0U, NULL, s->wl_surface, output_proxy, (uint32_t)cfg->plane, ns);
+    if (s->zwlr_surface == NULL ||
+        ush_layer_internal_add_listener(wl, s->zwlr_surface, &layer->layer_surface_cb, s) < 0) {
+        ush_layer_surface_close(s);
+        return USH_ERR_IO;
+    }
+    ush_status st = configure_layer_surface(s, cfg);
+    if (st != USH_OK) {
+        ush_layer_surface_close(s);
+        return st;
+    }
+    s->next = layer->surfaces;
+    layer->surfaces = s;
+    (void)ush_layer_surface_commit(s);
+    if (ush_layer_flush(layer) == -2) {
+        ush_layer_surface_close(s);
+        return USH_ERR_IO;
+    }
+    *out = s;
+    return USH_OK;
+}
+
+void ush_layer_surface_close(ush_layer_surface *surface) {
+    if (surface == NULL) {
+        return;
+    }
+    ush_layer *layer = surface->layer;
+    const ush_wl_api *wl = &layer->wl;
+    if (layer->pointer_focus == surface) {
+        layer->pointer_focus = NULL;
+    }
+    for (ush_layer_surface **p = &layer->surfaces; *p != NULL; p = &(*p)->next) {
+        if (*p == surface) {
+            *p = surface->next;
+            break;
+        }
+    }
+    ush_layer_surface_cancel_frame(surface);
+    if (surface->frac_scale != NULL) {
+        (void)wl->proxy_marshal_flags(surface->frac_scale, USH_WP_FRAC_SCALE_DESTROY, NULL, 1U,
+                                      USH_WL_MARSHAL_FLAG_DESTROY);
+    }
+    if (surface->viewport != NULL) {
+        (void)wl->proxy_marshal_flags(surface->viewport, USH_WP_VIEWPORT_DESTROY, NULL, 1U,
+                                      USH_WL_MARSHAL_FLAG_DESTROY);
+    }
+    if (surface->zwlr_surface != NULL) {
+        (void)wl->proxy_marshal_flags(surface->zwlr_surface, USH_ZWLR_SURFACE_DESTROY, NULL,
+                                      wl->proxy_get_version(surface->zwlr_surface), USH_WL_MARSHAL_FLAG_DESTROY);
+    }
+    if (surface->wl_surface != NULL) {
+        (void)wl->proxy_marshal_flags(surface->wl_surface, USH_WL_SURFACE_DESTROY, NULL,
+                                      wl->proxy_get_version(surface->wl_surface), USH_WL_MARSHAL_FLAG_DESTROY);
+    }
+    while (surface->entered != NULL) {
+        ush_layer_entered *e = surface->entered;
+        surface->entered = e->next;
+        free(e);
+    }
+    free(surface);
+}
+
+void *ush_layer_surface_wl_surface(const ush_layer_surface *surface) {
+    return surface != NULL ? surface->wl_surface : NULL;
+}
+
+bool ush_layer_surface_is_configured(const ush_layer_surface *surface) {
+    return surface != NULL && surface->configured;
+}
+
+bool ush_layer_surface_is_closed(const ush_layer_surface *surface) {
+    return surface != NULL && surface->closed;
+}
+
+bool ush_layer_surface_is_dirty(const ush_layer_surface *surface) {
+    return surface != NULL && surface->dirty;
+}
+
+void ush_layer_surface_mark_dirty(ush_layer_surface *surface) {
+    if (surface != NULL) {
+        surface->dirty = true;
+    }
+}
+
+void ush_layer_surface_clear_dirty(ush_layer_surface *surface) {
+    if (surface != NULL) {
+        surface->dirty = false;
+    }
+}
+
+uint32_t ush_layer_surface_scale_num(const ush_layer_surface *surface) {
+    if (surface == NULL) {
+        return (uint32_t)USH_LAYER_SCALE_UNIT;
+    }
+    if (surface->fractional_scale != 0U) {
+        return surface->fractional_scale;
+    }
+    if (surface->viewport == NULL && surface->wl_surface != NULL &&
+        surface->layer->wl.proxy_get_version(surface->wl_surface) < 3U) {
+        return (uint32_t)USH_LAYER_SCALE_UNIT;
+    }
+    int32_t scale = surface->preferred_scale;
+    if (scale <= 0) {
+        scale = 1;
+        for (ush_layer_entered *e = surface->entered; e != NULL; e = e->next) {
+            if (e->output->scale > scale) {
+                scale = e->output->scale;
+            }
+        }
+    }
+    if (scale > INT32_MAX / USH_LAYER_SCALE_UNIT) {
+        return (uint32_t)USH_LAYER_SCALE_UNIT;
+    }
+    return (uint32_t)scale * (uint32_t)USH_LAYER_SCALE_UNIT;
+}
+
+float ush_layer_surface_scale(const ush_layer_surface *surface) {
+    return (float)ush_layer_surface_scale_num(surface) / (float)USH_LAYER_SCALE_UNIT;
+}
+
+void ush_layer_surface_logical_size(const ush_layer_surface *surface, uint32_t *out_w, uint32_t *out_h) {
+    if (surface == NULL) {
+        return;
+    }
+    if (out_w != NULL) {
+        *out_w = surface->configured_w != 0U ? surface->configured_w : surface->requested_w;
+    }
+    if (out_h != NULL) {
+        *out_h = surface->configured_h != 0U ? surface->configured_h : surface->requested_h;
+    }
+}
+
+void ush_layer_surface_pixel_size(const ush_layer_surface *surface, uint32_t *out_w, uint32_t *out_h) {
+    if (surface == NULL) {
+        return;
+    }
+    uint32_t lw = 0U;
+    uint32_t lh = 0U;
+    ush_layer_surface_logical_size(surface, &lw, &lh);
+    uint32_t s = ush_layer_surface_scale_num(surface);
+    if (out_w != NULL) {
+        *out_w = ush_layer_scale_pixels(lw, s);
+    }
+    if (out_h != NULL) {
+        *out_h = ush_layer_scale_pixels(lh, s);
+    }
+}
+
+ush_status ush_layer_surface_set_margin(ush_layer_surface *surface, ush_layer_margins margins) {
+    if (surface == NULL || surface->zwlr_surface == NULL) {
+        return USH_ERR_INVALID_ARG;
+    }
+    const ush_wl_api *wl = &surface->layer->wl;
+    (void)wl->proxy_marshal_flags(surface->zwlr_surface, USH_ZWLR_SURFACE_SET_MARGIN, NULL,
+                                  wl->proxy_get_version(surface->zwlr_surface), 0U, margins.top, margins.right,
+                                  margins.bottom, margins.left);
+    surface->dirty = true;
+    return USH_OK;
+}
+
+ush_status ush_layer_surface_set_size(ush_layer_surface *surface, uint32_t width, uint32_t height) {
+    if (surface == NULL || surface->zwlr_surface == NULL) {
+        return USH_ERR_INVALID_ARG;
+    }
+    const ush_wl_api *wl = &surface->layer->wl;
+    surface->requested_w = width;
+    surface->requested_h = height;
+    (void)wl->proxy_marshal_flags(surface->zwlr_surface, USH_ZWLR_SURFACE_SET_SIZE, NULL,
+                                  wl->proxy_get_version(surface->zwlr_surface), 0U, width, height);
+    if (surface->viewport != NULL && width > 0U && height > 0U) {
+        (void)wl->proxy_marshal_flags(surface->viewport, USH_WP_VIEWPORT_SET_DESTINATION, NULL, 1U, 0U, (int32_t)width,
+                                      (int32_t)height);
+    }
+    surface->dirty = true;
+    return USH_OK;
+}
+
+ush_status ush_layer_surface_set_input_region(ush_layer_surface *surface, ush_layer_input_mode mode,
+                                              const ush_layer_rect *rects, uint32_t count) {
+    if (surface == NULL || surface->wl_surface == NULL) {
+        return USH_ERR_INVALID_ARG;
+    }
+    return apply_input_region(surface->layer, surface->wl_surface, mode, rects, count);
+}
+
+ush_status ush_layer_surface_commit(ush_layer_surface *surface) {
+    if (surface == NULL || surface->wl_surface == NULL) {
+        return USH_ERR_INVALID_ARG;
+    }
+    const ush_wl_api *wl = &surface->layer->wl;
+    (void)wl->proxy_marshal_flags(surface->wl_surface, USH_WL_SURFACE_COMMIT, NULL,
+                                  wl->proxy_get_version(surface->wl_surface), 0U);
+    return USH_OK;
+}
+
+ush_status ush_layer_surface_request_frame(ush_layer_surface *surface) {
+    if (surface == NULL || surface->wl_surface == NULL) {
+        return USH_ERR_INVALID_ARG;
+    }
+    if (surface->frame_callback != NULL) {
+        return USH_OK;
+    }
+    const ush_wl_api *wl = &surface->layer->wl;
+    surface->frame_callback =
+        wl->proxy_marshal_flags(surface->wl_surface, USH_WL_SURFACE_FRAME, wl->callback_iface, 1U, 0U, NULL);
+    if (surface->frame_callback == NULL) {
+        return USH_ERR_NO_MEMORY;
+    }
+    if (ush_layer_internal_add_listener(wl, surface->frame_callback, &surface->layer->frame_cb, surface) < 0) {
+        ush_layer_surface_cancel_frame(surface);
+        return USH_ERR_IO;
+    }
+    return USH_OK;
+}
+
+void ush_layer_surface_cancel_frame(ush_layer_surface *surface) {
+    if (surface != NULL && surface->frame_callback != NULL) {
+        surface->layer->wl.proxy_destroy(surface->frame_callback);
+        surface->frame_callback = NULL;
+    }
+}
+
+bool ush_layer_surface_frame_pending(const ush_layer_surface *surface) {
+    return surface != NULL && surface->frame_callback != NULL;
+}
+
+ush_status ush_layer_surface_apply_buffer_scale(ush_layer_surface *surface, uint32_t scale_num) {
+    if (surface == NULL || surface->wl_surface == NULL || scale_num == 0U) {
+        return USH_ERR_INVALID_ARG;
+    }
+    const ush_wl_api *wl = &surface->layer->wl;
+    if (surface->viewport == NULL && wl->proxy_get_version(surface->wl_surface) >= 3U) {
+        int32_t int_scale = (int32_t)(scale_num / (uint32_t)USH_LAYER_SCALE_UNIT);
+        if (int_scale < 1) {
+            int_scale = 1;
+        }
+        (void)wl->proxy_marshal_flags(surface->wl_surface, USH_WL_SURFACE_SET_BUFFER_SCALE, NULL,
+                                      wl->proxy_get_version(surface->wl_surface), 0U, int_scale);
+    }
+    return USH_OK;
+}
+
+static VkSurfaceKHR make_vk_wayland_surface(void *data, VkInstance instance) {
+    const ush_layer_surface *s = data;
+    void *sym = dlsym(RTLD_DEFAULT, "vkGetInstanceProcAddr");
+    if (sym == NULL) {
+        return VK_NULL_HANDLE;
+    }
+    PFN_vkGetInstanceProcAddr get_proc = NULL;
+    memcpy(&get_proc, &sym, sizeof get_proc);
+    PFN_vkVoidFunction fn = get_proc(instance, "vkCreateWaylandSurfaceKHR");
+    if (fn == NULL) {
+        return VK_NULL_HANDLE;
+    }
+    PFN_vkCreateWaylandSurfaceKHR create_fn = NULL;
+    memcpy(&create_fn, &fn, sizeof create_fn);
+    VkWaylandSurfaceCreateInfoKHR info = {
+        .sType = VK_STRUCTURE_TYPE_WAYLAND_SURFACE_CREATE_INFO_KHR,
+        .display = s->layer->display,
+        .surface = s->wl_surface,
+    };
+    VkSurfaceKHR vk_surf = VK_NULL_HANDLE;
+    return create_fn(instance, &info, NULL, &vk_surf) == VK_SUCCESS ? vk_surf : VK_NULL_HANDLE;
+}
+
+ush_status ush_layer_surface_open_umber_target(ush_layer_surface *surface, umber_backend *backend, bool transparent,
+                                               bool vsync, uint32_t scale_num, umber_target **out_target, char *why,
+                                               size_t why_cap) {
+    if (surface == NULL || backend == NULL || out_target == NULL) {
+        return USH_ERR_INVALID_ARG;
+    }
+    uint32_t lw = 0U;
+    uint32_t lh = 0U;
+    ush_layer_surface_logical_size(surface, &lw, &lh);
+    uint32_t sn = scale_num != 0U ? scale_num : ush_layer_surface_scale_num(surface);
+    uint32_t pw = ush_layer_scale_pixels(lw, sn);
+    uint32_t ph = ush_layer_scale_pixels(lh, sn);
+    if (pw == 0U || ph == 0U) {
+        return USH_ERR_INVALID_ARG;
+    }
+    (void)ush_layer_surface_apply_buffer_scale(surface, sn);
+    VkSurfaceKHR vk_surf = make_vk_wayland_surface(surface, umber_vulkan_instance(backend));
+    if (vk_surf == VK_NULL_HANDLE) {
+        return USH_ERR_UNAVAILABLE;
+    }
+    const umber_window_options opts = {
+        .width = (int)pw,
+        .height = (int)ph,
+        .transparent = transparent,
+        .vsync = vsync,
+        .make_surface = make_vk_wayland_surface,
+        .surface_context = surface,
+    };
+    umber_target *target = umber_window_target(backend, vk_surf, &opts, why, why_cap);
+    if (target == NULL) {
+        return USH_ERR_IO;
+    }
+    *out_target = target;
+    return USH_OK;
+}
+
+ush_status ush_layer_surface_resize_umber_target(ush_layer_surface *surface, umber_target *target, uint32_t scale_num) {
+    if (surface == NULL || target == NULL) {
+        return USH_ERR_INVALID_ARG;
+    }
+    uint32_t lw = 0U;
+    uint32_t lh = 0U;
+    ush_layer_surface_logical_size(surface, &lw, &lh);
+    uint32_t sn = scale_num != 0U ? scale_num : ush_layer_surface_scale_num(surface);
+    uint32_t pw = ush_layer_scale_pixels(lw, sn);
+    uint32_t ph = ush_layer_scale_pixels(lh, sn);
+    if (pw == 0U || ph == 0U) {
+        return USH_ERR_INVALID_ARG;
+    }
+    (void)ush_layer_surface_apply_buffer_scale(surface, sn);
+    return umber_target_resize(target, (int)pw, (int)ph) ? USH_OK : USH_ERR_IO;
+}
+
+static ush_status apply_strip_spec(ush_layer_strip *strip, const ush_layer_strip_spec *spec) {
+    ush_layer *layer = strip->parent->layer;
+    const ush_wl_api *wl = &layer->wl;
+    uint32_t sver = wl->proxy_get_version(strip->wl_surface);
+
+    (void)wl->proxy_marshal_flags(strip->wl_subsurface, USH_WL_SUBSURFACE_SET_POSITION, NULL, 1U, 0U, spec->x, spec->y);
+    if (!spec->visible || spec->width <= 0 || spec->height <= 0) {
+        (void)wl->proxy_marshal_flags(strip->wl_surface, USH_WL_SURFACE_ATTACH, NULL, sver, 0U, NULL, 0, 0);
+        (void)wl->proxy_marshal_flags(strip->wl_surface, USH_WL_SURFACE_COMMIT, NULL, sver, 0U);
+        strip->spec = *spec;
+        strip->parent->dirty = true;
+        return USH_OK;
+    }
+
+    uint32_t argb = ush_layer_rgba_to_premul_argb(spec->rgba);
+    uint32_t bw = strip->viewport != NULL ? 1U : (uint32_t)spec->width;
+    uint32_t bh = strip->viewport != NULL ? 1U : (uint32_t)spec->height;
+    if (strip->wl_buffer == NULL || strip->argb != argb || strip->buf_w != bw || strip->buf_h != bh) {
+        void *new_buf = NULL;
+        ush_status st = ush_layer_internal_make_shm_buffer(layer, bw, bh, argb, &new_buf);
+        if (st != USH_OK) {
+            return st;
+        }
+        void *old_buf = strip->wl_buffer;
+        strip->wl_buffer = new_buf;
+        strip->buf_w = bw;
+        strip->buf_h = bh;
+        strip->argb = argb;
+        (void)wl->proxy_marshal_flags(strip->wl_surface, USH_WL_SURFACE_ATTACH, NULL, sver, 0U, new_buf, 0, 0);
+        if (old_buf != NULL) {
+            (void)wl->proxy_marshal_flags(old_buf, USH_WL_BUFFER_DESTROY, NULL, 1U, USH_WL_MARSHAL_FLAG_DESTROY);
+        }
+    } else {
+        (void)wl->proxy_marshal_flags(strip->wl_surface, USH_WL_SURFACE_ATTACH, NULL, sver, 0U, strip->wl_buffer, 0, 0);
+    }
+
+    if (strip->viewport != NULL) {
+        (void)wl->proxy_marshal_flags(strip->viewport, USH_WP_VIEWPORT_SET_DESTINATION, NULL, 1U, 0U, spec->width,
+                                      spec->height);
+    }
+    if (sver >= 4U) {
+        (void)wl->proxy_marshal_flags(strip->wl_surface, USH_WL_SURFACE_DAMAGE_BUFFER, NULL, sver, 0U, 0, 0,
+                                      (int32_t)bw, (int32_t)bh);
+    } else {
+        (void)wl->proxy_marshal_flags(strip->wl_surface, USH_WL_SURFACE_DAMAGE, NULL, sver, 0U, 0, 0, spec->width,
+                                      spec->height);
+    }
+    (void)wl->proxy_marshal_flags(strip->wl_surface, USH_WL_SURFACE_COMMIT, NULL, sver, 0U);
+    strip->spec = *spec;
+    strip->parent->dirty = true;
+    return USH_OK;
+}
+
+ush_status ush_layer_strip_open(ush_layer_surface *parent, const ush_layer_strip_spec *spec, ush_layer_strip **out) {
+    if (parent == NULL || spec == NULL || out == NULL) {
+        return USH_ERR_INVALID_ARG;
+    }
+    ush_layer *layer = parent->layer;
+    if (!ush_layer_has_subcompositor(layer) || !ush_layer_has_shm(layer)) {
+        return USH_ERR_UNAVAILABLE;
+    }
+    ush_layer_strip *strip = calloc(1U, sizeof *strip);
+    if (strip == NULL) {
+        return USH_ERR_NO_MEMORY;
+    }
+    strip->parent = parent;
+    const ush_wl_api *wl = &layer->wl;
+    uint32_t cver = wl->proxy_get_version(layer->compositor);
+    strip->wl_surface =
+        wl->proxy_marshal_flags(layer->compositor, USH_WL_COMPOSITOR_CREATE_SURFACE, wl->surface_iface, cver, 0U, NULL);
+    if (strip->wl_surface == NULL) {
+        ush_layer_strip_close(strip);
+        return USH_ERR_NO_MEMORY;
+    }
+    ush_status st = apply_input_region(layer, strip->wl_surface, USH_LAYER_INPUT_NONE, NULL, 0U);
+    if (st != USH_OK) {
+        ush_layer_strip_close(strip);
+        return st;
+    }
+    strip->wl_subsurface =
+        wl->proxy_marshal_flags(layer->subcompositor, USH_WL_SUBCOMPOSITOR_GET_SUBSURFACE, wl->subsurface_iface, 1U, 0U,
+                                NULL, strip->wl_surface, parent->wl_surface);
+    if (strip->wl_subsurface == NULL) {
+        ush_layer_strip_close(strip);
+        return USH_ERR_NO_MEMORY;
+    }
+    (void)wl->proxy_marshal_flags(strip->wl_subsurface, USH_WL_SUBSURFACE_SET_SYNC, NULL, 1U, 0U);
+    if (layer->viewporter != NULL) {
+        strip->viewport = wl->proxy_marshal_flags(layer->viewporter, USH_WP_VIEWPORTER_GET_VIEWPORT,
+                                                  &layer->proto.vp_iface, 1U, 0U, NULL, strip->wl_surface);
+    }
+    st = apply_strip_spec(strip, spec);
+    if (st != USH_OK) {
+        ush_layer_strip_close(strip);
+        return st;
+    }
+    *out = strip;
+    return USH_OK;
+}
+
+ush_status ush_layer_strip_update(ush_layer_strip *strip, const ush_layer_strip_spec *spec) {
+    if (strip == NULL || spec == NULL) {
+        return USH_ERR_INVALID_ARG;
+    }
+    return apply_strip_spec(strip, spec);
+}
+
+void ush_layer_strip_close(ush_layer_strip *strip) {
+    if (strip == NULL) {
+        return;
+    }
+    const ush_wl_api *wl = &strip->parent->layer->wl;
+    if (strip->wl_buffer != NULL) {
+        (void)wl->proxy_marshal_flags(strip->wl_buffer, USH_WL_BUFFER_DESTROY, NULL, 1U, USH_WL_MARSHAL_FLAG_DESTROY);
+    }
+    if (strip->viewport != NULL) {
+        (void)wl->proxy_marshal_flags(strip->viewport, USH_WP_VIEWPORT_DESTROY, NULL, 1U, USH_WL_MARSHAL_FLAG_DESTROY);
+    }
+    if (strip->wl_subsurface != NULL) {
+        (void)wl->proxy_marshal_flags(strip->wl_subsurface, USH_WL_SUBSURFACE_DESTROY, NULL, 1U,
+                                      USH_WL_MARSHAL_FLAG_DESTROY);
+    }
+    if (strip->wl_surface != NULL) {
+        (void)wl->proxy_marshal_flags(strip->wl_surface, USH_WL_SURFACE_DESTROY, NULL,
+                                      wl->proxy_get_version(strip->wl_surface), USH_WL_MARSHAL_FLAG_DESTROY);
+    }
+    free(strip);
+}

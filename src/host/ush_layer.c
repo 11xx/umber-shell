@@ -467,8 +467,10 @@ static ush_status configure_layer_surface(ush_layer_surface *s, const ush_layer_
     uint32_t lver = wl->proxy_get_version(s->zwlr_surface);
     (void)wl->proxy_marshal_flags(s->zwlr_surface, USH_ZWLR_SURFACE_SET_SIZE, NULL, lver, 0U, cfg->width, cfg->height);
     (void)wl->proxy_marshal_flags(s->zwlr_surface, USH_ZWLR_SURFACE_SET_ANCHOR, NULL, lver, 0U, cfg->anchor);
-    (void)wl->proxy_marshal_flags(s->zwlr_surface, USH_ZWLR_SURFACE_SET_EXCLUSIVE_ZONE, NULL, lver, 0U,
-                                  cfg->exclusive_zone);
+    if (cfg->exclusive_zone != 0) {
+        (void)wl->proxy_marshal_flags(s->zwlr_surface, USH_ZWLR_SURFACE_SET_EXCLUSIVE_ZONE, NULL, lver, 0U,
+                                      cfg->exclusive_zone);
+    }
     (void)wl->proxy_marshal_flags(s->zwlr_surface, USH_ZWLR_SURFACE_SET_MARGIN, NULL, lver, 0U, cfg->margins.top,
                                   cfg->margins.right, cfg->margins.bottom, cfg->margins.left);
     uint32_t kb = (uint32_t)cfg->keyboard;

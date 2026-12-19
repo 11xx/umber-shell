@@ -175,6 +175,7 @@ static void on_layer_configure(void *data, void *zwlr_surface, uint32_t serial, 
     if (s->cpu_targets != NULL) {
         s->has_pending_ack = true;
         s->pending_ack_serial = serial;
+        s->dirty = true;
     } else {
         apply_configure_immediate(s, serial, eff_w, eff_h, false, s->margins);
     }

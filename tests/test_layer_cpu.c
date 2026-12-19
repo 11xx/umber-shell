@@ -19,6 +19,7 @@
 enum {
     MOCK_MAX_HELD = 16,
     MOCK_MAX_DAMAGE = 32,
+    MOCK_MAX_COMMITS = 128,
 };
 
 typedef struct mock_rect {
@@ -27,6 +28,19 @@ typedef struct mock_rect {
     int32_t w;
     int32_t h;
 } mock_rect;
+
+typedef struct mock_commit_rec {
+    bool has_buf;
+    int eff_buf_w;
+    int eff_buf_h;
+    int vp_w;
+    int vp_h;
+    int32_t margin_l;
+    int32_t margin_t;
+    uint32_t acked_serial;
+    uint32_t set_size_w;
+    uint32_t set_size_h;
+} mock_commit_rec;
 
 typedef struct mock_compositor {
     struct wl_display *dpy;
@@ -42,6 +56,13 @@ typedef struct mock_compositor {
     bool pending_release_all;
     uint32_t pending_scale;
 
+    bool delay_configure;
+    bool pending_send_configure;
+    uint32_t pending_conf_serial;
+    uint32_t pending_conf_w;
+    uint32_t pending_conf_h;
+
+    struct wl_resource *lsurf_res;
     struct wl_resource *frac_res;
     struct wl_resource *attached_buf;
     struct wl_resource *held_bufs[MOCK_MAX_HELD];
@@ -50,9 +71,21 @@ typedef struct mock_compositor {
     mock_rect pending_dmg[MOCK_MAX_DAMAGE];
     int pending_dmg_count;
 
+    int32_t pending_margin_l;
+    int32_t pending_margin_t;
+    int pending_vp_w;
+    int pending_vp_h;
+    uint32_t pending_set_size_w;
+    uint32_t pending_set_size_h;
+    uint32_t pending_ack_serial;
+
     int commit_count;
+    int all_commit_count;
+    mock_commit_rec commits[MOCK_MAX_COMMITS];
     int viewport_dst_w;
     int viewport_dst_h;
+    int32_t committed_margin_l;
+    int32_t committed_margin_t;
     int last_buf_w;
     int last_buf_h;
     int last_buf_stride;
@@ -214,6 +247,7 @@ static void surf_commit(struct wl_client *client, struct wl_resource *res) {
     (void)client;
     mock_compositor *mc = wl_resource_get_user_data(res);
     pthread_mutex_lock(&mc->mu);
+    bool has_buf = mc->attached_buf != NULL;
     if (mc->attached_buf != NULL) {
         struct wl_shm_buffer *sb = wl_shm_buffer_get(mc->attached_buf);
         if (sb != NULL) {
@@ -251,6 +285,24 @@ static void surf_commit(struct wl_client *client, struct wl_resource *res) {
         mc->attached_buf = NULL;
     } else {
         mc->pending_dmg_count = 0;
+    }
+    mc->committed_margin_l = mc->pending_margin_l;
+    mc->committed_margin_t = mc->pending_margin_t;
+    mc->viewport_dst_w = mc->pending_vp_w;
+    mc->viewport_dst_h = mc->pending_vp_h;
+    if (mc->all_commit_count < MOCK_MAX_COMMITS) {
+        mc->commits[mc->all_commit_count++] = (mock_commit_rec){
+            .has_buf = has_buf,
+            .eff_buf_w = mc->last_buf_w,
+            .eff_buf_h = mc->last_buf_h,
+            .vp_w = mc->viewport_dst_w,
+            .vp_h = mc->viewport_dst_h,
+            .margin_l = mc->committed_margin_l,
+            .margin_t = mc->committed_margin_t,
+            .acked_serial = mc->pending_ack_serial,
+            .set_size_w = mc->pending_set_size_w,
+            .set_size_h = mc->pending_set_size_h,
+        };
     }
     pthread_mutex_unlock(&mc->mu);
 }
@@ -326,9 +378,32 @@ typedef struct mock_lsurf_impl_t {
     void (*set_layer)(struct wl_client *client, struct wl_resource *res, uint32_t layer);
 } mock_lsurf_impl_t;
 
+static void lsurf_on_destroy(struct wl_resource *r) {
+    mock_compositor *mc = wl_resource_get_user_data(r);
+    if (mc == NULL) {
+        return;
+    }
+    pthread_mutex_lock(&mc->mu);
+    if (mc->lsurf_res == r) {
+        mc->lsurf_res = NULL;
+    }
+    pthread_mutex_unlock(&mc->mu);
+}
+
 static void lsurf_set_size(struct wl_client *c, struct wl_resource *r, uint32_t w, uint32_t h) {
     (void)c;
-    wl_resource_post_event(r, 0U, 2U, w, h);
+    mock_compositor *mc = wl_resource_get_user_data(r);
+    bool delay = false;
+    if (mc != NULL) {
+        pthread_mutex_lock(&mc->mu);
+        mc->pending_set_size_w = w;
+        mc->pending_set_size_h = h;
+        delay = mc->delay_configure;
+        pthread_mutex_unlock(&mc->mu);
+    }
+    if (!delay) {
+        wl_resource_post_event(r, 0U, 2U, w, h);
+    }
 }
 
 static void lsurf_set_anchor(struct wl_client *c, struct wl_resource *r, uint32_t a) {
@@ -345,11 +420,15 @@ static void lsurf_set_ez(struct wl_client *c, struct wl_resource *r, int32_t z) 
 
 static void lsurf_set_margin(struct wl_client *c, struct wl_resource *r, int32_t t, int32_t ri, int32_t b, int32_t l) {
     (void)c;
-    (void)r;
-    (void)t;
     (void)ri;
     (void)b;
-    (void)l;
+    mock_compositor *mc = wl_resource_get_user_data(r);
+    if (mc != NULL) {
+        pthread_mutex_lock(&mc->mu);
+        mc->pending_margin_l = l;
+        mc->pending_margin_t = t;
+        pthread_mutex_unlock(&mc->mu);
+    }
 }
 
 static void lsurf_set_kb(struct wl_client *c, struct wl_resource *r, uint32_t kb) {
@@ -366,8 +445,12 @@ static void lsurf_get_popup(struct wl_client *c, struct wl_resource *r, struct w
 
 static void lsurf_ack(struct wl_client *c, struct wl_resource *r, uint32_t s) {
     (void)c;
-    (void)r;
-    (void)s;
+    mock_compositor *mc = wl_resource_get_user_data(r);
+    if (mc != NULL) {
+        pthread_mutex_lock(&mc->mu);
+        mc->pending_ack_serial = s;
+        pthread_mutex_unlock(&mc->mu);
+    }
 }
 
 static void lsurf_destroy(struct wl_client *c, struct wl_resource *r) {
@@ -405,8 +488,12 @@ static void shell_get_layer_surface(struct wl_client *c, struct wl_resource *r, 
     (void)output;
     (void)layer;
     (void)ns;
+    mock_compositor *mc = wl_resource_get_user_data(r);
     struct wl_resource *lr = wl_resource_create(c, &mock_lsurf_iface, wl_resource_get_version(r), id);
-    wl_resource_set_implementation(lr, &mock_lsurf_impl, NULL, NULL);
+    wl_resource_set_implementation(lr, &mock_lsurf_impl, mc, lsurf_on_destroy);
+    pthread_mutex_lock(&mc->mu);
+    mc->lsurf_res = lr;
+    pthread_mutex_unlock(&mc->mu);
     wl_resource_post_event(lr, 0U, 1U, 0U, 0U);
 }
 
@@ -451,8 +538,8 @@ static void vp_set_dest(struct wl_client *c, struct wl_resource *r, int32_t w, i
     (void)c;
     mock_compositor *mc = wl_resource_get_user_data(r);
     pthread_mutex_lock(&mc->mu);
-    mc->viewport_dst_w = w;
-    mc->viewport_dst_h = h;
+    mc->pending_vp_w = w;
+    mc->pending_vp_h = h;
     pthread_mutex_unlock(&mc->mu);
 }
 
@@ -561,6 +648,13 @@ static void *compositor_thread(void *arg) {
                 wl_resource_post_event(mc->frac_res, 0U, mc->pending_scale);
             }
             mc->pending_scale = 0U;
+        }
+        if (mc->pending_send_configure) {
+            if (mc->lsurf_res != NULL) {
+                wl_resource_post_event(mc->lsurf_res, 0U, mc->pending_conf_serial, mc->pending_conf_w,
+                                       mc->pending_conf_h);
+            }
+            mc->pending_send_configure = false;
         }
         pthread_mutex_unlock(&mc->mu);
         wl_display_flush_clients(mc->dpy);
@@ -915,12 +1009,146 @@ static void test_shed_restore_and_measure(mock_compositor *mc) {
     ush_layer_close(layer);
 }
 
+static void mock_trigger_configure(mock_compositor *mc, uint32_t serial, uint32_t w, uint32_t h) {
+    pthread_mutex_lock(&mc->mu);
+    mc->pending_conf_serial = serial;
+    mc->pending_conf_w = w;
+    mc->pending_conf_h = h;
+    mc->pending_send_configure = true;
+    pthread_mutex_unlock(&mc->mu);
+    mock_wake(mc);
+}
+
+static void test_atomic_geometry_delayed_configure(mock_compositor *mc) {
+    pthread_mutex_lock(&mc->mu);
+    mc->delay_configure = true;
+    mc->all_commit_count = 0;
+    mc->last_buf_w = 0;
+    mc->last_buf_h = 0;
+    mc->pending_ack_serial = 0U;
+    pthread_mutex_unlock(&mc->mu);
+
+    ush_layer *layer = NULL;
+    assert(ush_layer_open(mc->socket_name, &layer) == USH_OK);
+    assert(ush_layer_roundtrip(layer) == USH_OK);
+
+    ush_layer_surface_config scfg = ush_layer_surface_config_default();
+    scfg.anchor = USH_LAYER_ANCHOR_TOP | USH_LAYER_ANCHOR_LEFT;
+    scfg.margins = (ush_layer_margins){.top = 200, .left = 100};
+    scfg.width = 120U;
+    scfg.height = 80U;
+    ush_layer_surface *surf = NULL;
+    assert(ush_layer_surface_open(layer, &scfg, &surf) == USH_OK);
+    assert(ush_layer_roundtrip(layer) == USH_OK);
+
+    ush_layer_cpu_config ccfg = ush_layer_cpu_config_default();
+    ush_layer_cpu_target *target = NULL;
+    assert(ush_layer_surface_open_cpu_target(surf, &ccfg, &target) == USH_OK);
+
+    umber_command c1 = {
+        .kind = UMBER_FILL, .x = 0.0f, .y = 0.0f, .w = 120.0f, .h = 80.0f, .colour = RGBA(40, 80, 160, 255)};
+    umber_frame fr1 = {.commands = &c1, .count = 1U, .clear = RGBA(0, 0, 0, 0)};
+    assert(ush_layer_cpu_target_draw(target, &fr1) == USH_OK);
+    assert(ush_layer_roundtrip(layer) == USH_OK);
+
+    ush_layer_geometry ag = {0};
+    ush_layer_geometry pg = {0};
+    assert(ush_layer_surface_applied_geometry(surf, &ag));
+    assert(ag.margins.left == 100 && ag.margins.top == 200 && ag.width == 120U && ag.height == 80U);
+    assert(!ush_layer_surface_geometry_pending(surf));
+
+    /* Margin-only move (drag): applies immediately without waiting for configure. */
+    assert(ush_layer_surface_request_geometry(surf, 140, 210, 120U, 80U) == USH_OK);
+    assert(ush_layer_roundtrip(layer) == USH_OK);
+    assert(!ush_layer_surface_geometry_pending(surf));
+    assert(ush_layer_surface_applied_geometry(surf, &ag));
+    assert(ag.margins.left == 140 && ag.margins.top == 210);
+    assert(mc->committed_margin_l == 140 && mc->committed_margin_t == 210);
+
+    /* Grow upward (e.g. dropdown opens above): set_size commits alone; margin & viewport stay old. */
+    int log_start = mc->all_commit_count;
+    assert(ush_layer_surface_request_geometry(surf, 140, 60, 120U, 230U) == USH_OK);
+    assert(ush_layer_roundtrip(layer) == USH_OK);
+    assert(ush_layer_surface_geometry_pending(surf));
+    assert(ush_layer_surface_applied_geometry(surf, &ag));
+    assert(ag.margins.left == 140 && ag.margins.top == 210 && ag.width == 120U && ag.height == 80U);
+    assert(ush_layer_surface_pending_geometry(surf, &pg));
+    assert(pg.margins.left == 140 && pg.margins.top == 60 && pg.width == 120U && pg.height == 230U);
+    assert(mc->committed_margin_t == 210 && mc->viewport_dst_h == 80 && mc->last_buf_h == 80);
+
+    /* Drawing while configure is delayed must still use applied geometry (120x80, top=210). */
+    c1.colour = RGBA(50, 90, 170, 255);
+    assert(ush_layer_cpu_target_draw(target, &fr1) == USH_OK);
+    assert(ush_layer_roundtrip(layer) == USH_OK);
+    assert(mc->committed_margin_t == 210 && mc->viewport_dst_h == 80 && mc->last_buf_h == 80);
+
+    /* Compositor sends delayed configure; unrelated empty commit before draw must NOT leak new margin. */
+    mock_trigger_configure(mc, 10U, 120U, 230U);
+    assert(ush_layer_roundtrip(layer) == USH_OK);
+    assert(!ush_layer_surface_geometry_pending(surf));
+    assert(ush_layer_surface_applied_geometry(surf, &ag));
+    assert(ag.margins.top == 60 && ag.width == 120U && ag.height == 230U);
+    assert(ush_layer_surface_commit(surf) == USH_OK);
+    assert(ush_layer_roundtrip(layer) == USH_OK);
+    assert(mc->committed_margin_t == 210 && mc->viewport_dst_h == 80 && mc->last_buf_h == 80);
+
+    /* Drawing the new size atomically commits margin, ack_configure, viewport, and 120x230 buffer. */
+    umber_command c2 = {
+        .kind = UMBER_FILL, .x = 0.0f, .y = 0.0f, .w = 120.0f, .h = 230.0f, .colour = RGBA(80, 160, 80, 255)};
+    umber_frame fr2 = {.commands = &c2, .count = 1U, .clear = RGBA(0, 0, 0, 0)};
+    assert(ush_layer_cpu_target_draw(target, &fr2) == USH_OK);
+    assert(ush_layer_roundtrip(layer) == USH_OK);
+    assert(mc->committed_margin_t == 60 && mc->viewport_dst_h == 230 && mc->last_buf_h == 230);
+    assert(mc->commits[mc->all_commit_count - 1].acked_serial == 10U);
+
+    /* Shrink back down with rapid double resize: stale configure (120x160) is ignored until 120x80 arrives. */
+    assert(ush_layer_surface_request_geometry(surf, 140, 130, 120U, 160U) == USH_OK);
+    assert(ush_layer_surface_request_geometry(surf, 140, 210, 120U, 80U) == USH_OK);
+    assert(ush_layer_roundtrip(layer) == USH_OK);
+    mock_trigger_configure(mc, 11U, 120U, 160U);
+    assert(ush_layer_roundtrip(layer) == USH_OK);
+    assert(ush_layer_surface_geometry_pending(surf));
+    assert(ush_layer_surface_applied_geometry(surf, &ag));
+    assert(ag.height == 230U && ag.margins.top == 60);
+
+    mock_trigger_configure(mc, 12U, 120U, 80U);
+    assert(ush_layer_roundtrip(layer) == USH_OK);
+    assert(!ush_layer_surface_geometry_pending(surf));
+    assert(ush_layer_surface_applied_geometry(surf, &ag));
+    assert(ag.height == 80U && ag.margins.top == 210);
+    assert(ush_layer_cpu_target_draw(target, &fr1) == USH_OK);
+    assert(ush_layer_roundtrip(layer) == USH_OK);
+    assert(mc->committed_margin_t == 210 && mc->viewport_dst_h == 80 && mc->last_buf_h == 80);
+
+    /* Audit every commit during grow + shrink: never pair new margin or viewport with old buffer. */
+    for (int i = log_start; i < mc->all_commit_count; i++) {
+        mock_commit_rec r = mc->commits[i];
+        assert(r.eff_buf_h == r.vp_h);
+        if (r.eff_buf_h == 80) {
+            assert(r.margin_t == 210);
+        } else if (r.eff_buf_h == 230) {
+            assert(r.margin_t == 60);
+        } else {
+            assert(0 && "unexpected buffer height");
+        }
+    }
+
+    pthread_mutex_lock(&mc->mu);
+    mc->delay_configure = false;
+    pthread_mutex_unlock(&mc->mu);
+
+    ush_layer_cpu_target_close(target);
+    ush_layer_surface_close(surf);
+    ush_layer_close(layer);
+}
+
 int main(void) {
     mock_compositor mc;
     mock_start(&mc);
     test_buffer_reuse_release_and_scale(&mc);
     test_damage_and_buffer_age(&mc);
     test_shed_restore_and_measure(&mc);
+    test_atomic_geometry_delayed_configure(&mc);
     mock_stop(&mc);
     puts("test_layer_cpu: OK");
     return 0;

@@ -448,6 +448,14 @@ struct ush_layer_surface {
     uint32_t configured_h;
     uint32_t anchor;
     ush_layer_margins margins;
+    ush_layer_geometry applied_geom;
+    ush_layer_geometry pending_geom;
+    bool has_pending_geom;
+    uint32_t pending_size_requests;
+    bool has_pending_ack;
+    uint32_t pending_ack_serial;
+    bool has_pending_margin;
+    ush_layer_margins pending_margins;
     uint32_t fractional_scale;
     int32_t preferred_scale;
     bool configured;
@@ -486,6 +494,9 @@ void ush_layer_internal_cancel_repeat(ush_layer *layer);
 void ush_layer_internal_destroy_cursor_dev(ush_layer *layer);
 ush_layer_surface *ush_layer_internal_find_surface_by_wl(const ush_layer *layer, const void *wl_surface);
 void ush_layer_internal_detach_cpu_targets(ush_layer_surface *surface);
+bool ush_layer_internal_surface_needs_commit(const ush_layer_surface *surface);
+void ush_layer_internal_surface_stage_present(ush_layer_surface *surface, uint32_t logical_w, uint32_t logical_h,
+                                              uint32_t scale_num);
 bool ush_layer_internal_output_logical_size(const ush_layer_output *out, uint32_t *out_w, uint32_t *out_h);
 void ush_layer_internal_close_all_captures(ush_layer *layer);
 void ush_layer_internal_drop_capture_output(ush_layer *layer, const ush_layer_output *output);

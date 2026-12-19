@@ -882,11 +882,6 @@ static ush_status sync_surface_geometry(ush_layer_cpu_target *t, bool *out_chang
     t->stats.pixel_width = pw;
     t->stats.pixel_height = ph;
     t->stats.scale_num = sn;
-    if (t->surface->viewport != NULL) {
-        (void)t->layer->wl.proxy_marshal_flags(t->surface->viewport, USH_WP_VIEWPORT_SET_DESTINATION, NULL, 1U, 0U,
-                                               (int32_t)lw, (int32_t)lh);
-    }
-    (void)ush_layer_surface_apply_buffer_scale(t->surface, sn);
     if (changed) {
         invalidate_frame_state(t);
     }
@@ -1031,11 +1026,15 @@ ush_status ush_layer_cpu_target_draw_damaged(ush_layer_cpu_target *target, const
     bool snap_ok = false;
     ush_cpu_damage_list frame_dmg = {0};
     (void)compute_frame_damage(target, frame, damage, damage_count, &snap_ok, &frame_dmg);
-    if (!frame_dmg.full && frame_dmg.count == 0U) {
+    bool geom_commit = ush_layer_internal_surface_needs_commit(target->surface);
+    if (!frame_dmg.full && frame_dmg.count == 0U && !geom_commit) {
         target->stats.frames_skipped_unchanged++;
         target->stats.last_damage_count = 0U;
         target->stats.last_damage_pixels = 0U;
         return USH_OK;
+    }
+    if (!frame_dmg.full && frame_dmg.count == 0U && geom_commit) {
+        frame_dmg.full = true;
     }
     umber_cpu_format fmt = target->transparent ? UMBER_CPU_FORMAT_ARGB8888 : UMBER_CPU_FORMAT_XRGB8888;
     ush_cpu_slot *slot = acquire_slot(target, target->pixel_w, target->pixel_h, fmt);
@@ -1060,6 +1059,8 @@ ush_status ush_layer_cpu_target_draw_damaged(ush_layer_cpu_target *target, const
     const ush_wl_api *wl = &target->layer->wl;
     void *wl_surf = target->surface->wl_surface;
     uint32_t sver = wl->proxy_get_version(wl_surf);
+    ush_layer_internal_surface_stage_present(target->surface, target->logical_w, target->logical_h,
+                                             target->active_scale_num);
     (void)wl->proxy_marshal_flags(wl_surf, USH_WL_SURFACE_ATTACH, NULL, sver, 0U, slot->wl_buffer, 0, 0);
     emit_surface_damage(target, &frame_dmg);
     (void)wl->proxy_marshal_flags(wl_surf, USH_WL_SURFACE_COMMIT, NULL, sver, 0U);

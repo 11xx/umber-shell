@@ -89,20 +89,94 @@ static void on_surface_preferred_transform(void *data, void *wl_surface, uint32_
     (void)transform;
 }
 
-static void on_layer_configure(void *data, void *zwlr_surface, uint32_t serial, uint32_t width, uint32_t height) {
-    ush_layer_surface *s = data;
+static bool margins_equal(ush_layer_margins a, ush_layer_margins b) {
+    return a.top == b.top && a.right == b.right && a.bottom == b.bottom && a.left == b.left;
+}
+
+static void apply_configure_immediate(ush_layer_surface *s, uint32_t serial, uint32_t eff_w, uint32_t eff_h,
+                                      bool apply_margin, ush_layer_margins next_m) {
     const ush_wl_api *wl = &s->layer->wl;
-    (void)wl->proxy_marshal_flags(zwlr_surface, USH_ZWLR_SURFACE_ACK_CONFIGURE, NULL,
-                                  wl->proxy_get_version(zwlr_surface), 0U, serial);
-    uint32_t eff_w = width != 0U ? width : s->requested_w;
-    uint32_t eff_h = height != 0U ? height : s->requested_h;
-    bool changed = !s->configured || eff_w != s->configured_w || eff_h != s->configured_h;
-    s->configured = true;
-    s->configured_w = eff_w;
-    s->configured_h = eff_h;
+    uint32_t lver = wl->proxy_get_version(s->zwlr_surface);
+    if (apply_margin) {
+        s->margins = next_m;
+        (void)wl->proxy_marshal_flags(s->zwlr_surface, USH_ZWLR_SURFACE_SET_MARGIN, NULL, lver, 0U, next_m.top,
+                                      next_m.right, next_m.bottom, next_m.left);
+    }
+    (void)wl->proxy_marshal_flags(s->zwlr_surface, USH_ZWLR_SURFACE_ACK_CONFIGURE, NULL, lver, 0U, serial);
     if (s->viewport != NULL && eff_w > 0U && eff_h > 0U) {
         (void)wl->proxy_marshal_flags(s->viewport, USH_WP_VIEWPORT_SET_DESTINATION, NULL, 1U, 0U, (int32_t)eff_w,
                                       (int32_t)eff_h);
+    }
+}
+
+static void on_layer_configure(void *data, void *zwlr_surface, uint32_t serial, uint32_t width, uint32_t height) {
+    (void)zwlr_surface;
+    ush_layer_surface *s = data;
+    uint32_t eff_w = width != 0U ? width : s->requested_w;
+    uint32_t eff_h = height != 0U ? height : s->requested_h;
+
+    if (!s->configured) {
+        s->configured = true;
+        s->configured_w = eff_w;
+        s->configured_h = eff_h;
+        s->applied_geom.width = eff_w;
+        s->applied_geom.height = eff_h;
+        bool apply_m = false;
+        ush_layer_margins next_m = s->margins;
+        if (s->has_pending_geom) {
+            bool matches = eff_w == s->pending_geom.width && eff_h == s->pending_geom.height;
+            if (matches || s->pending_size_requests <= 1U) {
+                next_m = s->pending_geom.margins;
+                apply_m = !margins_equal(next_m, s->margins);
+                s->applied_geom.margins = next_m;
+                s->has_pending_geom = false;
+                s->pending_size_requests = 0U;
+            } else {
+                s->pending_size_requests--;
+            }
+        }
+        apply_configure_immediate(s, serial, eff_w, eff_h, apply_m, next_m);
+        s->dirty = true;
+        return;
+    }
+
+    if (s->has_pending_geom) {
+        bool matches = eff_w == s->pending_geom.width && eff_h == s->pending_geom.height;
+        if (!matches && s->pending_size_requests > 1U) {
+            s->pending_size_requests--;
+            return;
+        }
+        ush_layer_margins next_m = s->pending_geom.margins;
+        bool margin_changed = !margins_equal(next_m, s->margins);
+        s->has_pending_geom = false;
+        s->pending_size_requests = 0U;
+        s->configured_w = eff_w;
+        s->configured_h = eff_h;
+        s->applied_geom = (ush_layer_geometry){.margins = next_m, .width = eff_w, .height = eff_h};
+        if (s->cpu_targets != NULL) {
+            s->has_pending_ack = true;
+            s->pending_ack_serial = serial;
+            if (margin_changed) {
+                s->has_pending_margin = true;
+                s->pending_margins = next_m;
+            }
+        } else {
+            apply_configure_immediate(s, serial, eff_w, eff_h, margin_changed, next_m);
+        }
+        s->dirty = true;
+        return;
+    }
+
+    bool changed = eff_w != s->configured_w || eff_h != s->configured_h;
+    s->configured_w = eff_w;
+    s->configured_h = eff_h;
+    s->applied_geom.width = eff_w;
+    s->applied_geom.height = eff_h;
+    if (s->cpu_targets != NULL) {
+        s->has_pending_ack = true;
+        s->pending_ack_serial = serial;
+    } else {
+        apply_configure_immediate(s, serial, eff_w, eff_h, false, s->margins);
     }
     if (changed) {
         s->dirty = true;
@@ -590,6 +664,12 @@ ush_status ush_layer_surface_open(ush_layer *layer, const ush_layer_surface_conf
     s->configured_h = cfg->height;
     s->anchor = cfg->anchor;
     s->margins = cfg->margins;
+    s->applied_geom = (ush_layer_geometry){
+        .margins = cfg->margins,
+        .width = cfg->width,
+        .height = cfg->height,
+    };
+    s->pending_geom = s->applied_geom;
 
     const ush_wl_api *wl = &layer->wl;
     uint32_t cver = wl->proxy_get_version(layer->compositor);
@@ -909,6 +989,8 @@ ush_status ush_layer_surface_set_margin(ush_layer_surface *surface, ush_layer_ma
     }
     const ush_wl_api *wl = &surface->layer->wl;
     surface->margins = margins;
+    surface->applied_geom.margins = margins;
+    surface->has_pending_margin = false;
     (void)wl->proxy_marshal_flags(surface->zwlr_surface, USH_ZWLR_SURFACE_SET_MARGIN, NULL,
                                   wl->proxy_get_version(surface->zwlr_surface), 0U, margins.top, margins.right,
                                   margins.bottom, margins.left);
@@ -925,12 +1007,109 @@ ush_status ush_layer_surface_set_size(ush_layer_surface *surface, uint32_t width
     surface->requested_h = height;
     (void)wl->proxy_marshal_flags(surface->zwlr_surface, USH_ZWLR_SURFACE_SET_SIZE, NULL,
                                   wl->proxy_get_version(surface->zwlr_surface), 0U, width, height);
-    if (surface->viewport != NULL && width > 0U && height > 0U) {
-        (void)wl->proxy_marshal_flags(surface->viewport, USH_WP_VIEWPORT_SET_DESTINATION, NULL, 1U, 0U, (int32_t)width,
-                                      (int32_t)height);
-    }
     surface->dirty = true;
     return USH_OK;
+}
+
+ush_status ush_layer_surface_request_geometry(ush_layer_surface *surface, int32_t left, int32_t top, uint32_t width,
+                                              uint32_t height) {
+    if (surface == NULL || surface->zwlr_surface == NULL || surface->wl_surface == NULL ||
+        !valid_size_for_anchor(surface->anchor, width, height)) {
+        return USH_ERR_INVALID_ARG;
+    }
+    const ush_wl_api *wl = &surface->layer->wl;
+    ush_layer_margins m = {.top = top, .right = 0, .bottom = 0, .left = left};
+    uint32_t cur_w = surface->applied_geom.width;
+    uint32_t cur_h = surface->applied_geom.height;
+
+    if (!surface->has_pending_geom && width == cur_w && height == cur_h) {
+        if (surface->has_pending_ack || surface->has_pending_margin) {
+            surface->applied_geom.margins = m;
+            surface->pending_geom = surface->applied_geom;
+            surface->has_pending_margin = !margins_equal(m, surface->margins);
+            surface->pending_margins = m;
+            surface->dirty = true;
+            return USH_OK;
+        }
+        if (margins_equal(m, surface->applied_geom.margins)) {
+            return USH_OK;
+        }
+        surface->margins = m;
+        surface->applied_geom.margins = m;
+        surface->pending_geom = surface->applied_geom;
+        (void)wl->proxy_marshal_flags(surface->zwlr_surface, USH_ZWLR_SURFACE_SET_MARGIN, NULL,
+                                      wl->proxy_get_version(surface->zwlr_surface), 0U, m.top, m.right, m.bottom,
+                                      m.left);
+        (void)wl->proxy_marshal_flags(surface->wl_surface, USH_WL_SURFACE_COMMIT, NULL,
+                                      wl->proxy_get_version(surface->wl_surface), 0U);
+        return USH_OK;
+    }
+
+    if (surface->has_pending_geom && surface->pending_geom.width == width && surface->pending_geom.height == height) {
+        surface->pending_geom.margins = m;
+        return USH_OK;
+    }
+
+    surface->pending_geom = (ush_layer_geometry){.margins = m, .width = width, .height = height};
+    surface->has_pending_geom = true;
+    surface->pending_size_requests++;
+    surface->requested_w = width;
+    surface->requested_h = height;
+    (void)wl->proxy_marshal_flags(surface->zwlr_surface, USH_ZWLR_SURFACE_SET_SIZE, NULL,
+                                  wl->proxy_get_version(surface->zwlr_surface), 0U, width, height);
+    (void)wl->proxy_marshal_flags(surface->wl_surface, USH_WL_SURFACE_COMMIT, NULL,
+                                  wl->proxy_get_version(surface->wl_surface), 0U);
+    return USH_OK;
+}
+
+bool ush_layer_surface_applied_geometry(const ush_layer_surface *surface, ush_layer_geometry *out) {
+    if (surface == NULL || out == NULL) {
+        return false;
+    }
+    *out = surface->applied_geom;
+    return true;
+}
+
+bool ush_layer_surface_pending_geometry(const ush_layer_surface *surface, ush_layer_geometry *out) {
+    if (surface == NULL || out == NULL) {
+        return false;
+    }
+    *out = surface->has_pending_geom ? surface->pending_geom : surface->applied_geom;
+    return surface->has_pending_geom;
+}
+
+bool ush_layer_surface_geometry_pending(const ush_layer_surface *surface) {
+    return surface != NULL && surface->has_pending_geom;
+}
+
+bool ush_layer_internal_surface_needs_commit(const ush_layer_surface *surface) {
+    return surface != NULL && (surface->has_pending_ack || surface->has_pending_margin);
+}
+
+void ush_layer_internal_surface_stage_present(ush_layer_surface *surface, uint32_t logical_w, uint32_t logical_h,
+                                              uint32_t scale_num) {
+    if (surface == NULL || surface->zwlr_surface == NULL) {
+        return;
+    }
+    const ush_wl_api *wl = &surface->layer->wl;
+    uint32_t lver = wl->proxy_get_version(surface->zwlr_surface);
+    if (surface->has_pending_margin) {
+        ush_layer_margins m = surface->pending_margins;
+        surface->margins = m;
+        surface->has_pending_margin = false;
+        (void)wl->proxy_marshal_flags(surface->zwlr_surface, USH_ZWLR_SURFACE_SET_MARGIN, NULL, lver, 0U, m.top,
+                                      m.right, m.bottom, m.left);
+    }
+    if (surface->has_pending_ack) {
+        uint32_t serial = surface->pending_ack_serial;
+        surface->has_pending_ack = false;
+        (void)wl->proxy_marshal_flags(surface->zwlr_surface, USH_ZWLR_SURFACE_ACK_CONFIGURE, NULL, lver, 0U, serial);
+    }
+    if (surface->viewport != NULL && logical_w > 0U && logical_h > 0U) {
+        (void)wl->proxy_marshal_flags(surface->viewport, USH_WP_VIEWPORT_SET_DESTINATION, NULL, 1U, 0U,
+                                      (int32_t)logical_w, (int32_t)logical_h);
+    }
+    (void)ush_layer_surface_apply_buffer_scale(surface, scale_num);
 }
 
 ush_status ush_layer_surface_set_anchor(ush_layer_surface *surface, uint32_t anchor) {

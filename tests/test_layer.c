@@ -87,6 +87,11 @@ static void test_defaults_and_null_guards(void) {
     assert(ush_layer_strip_open(NULL, NULL, NULL) == USH_ERR_INVALID_ARG);
     assert(ush_layer_surface_set_keyboard_interactivity(NULL, USH_LAYER_KEYBOARD_ON_DEMAND) == USH_ERR_INVALID_ARG);
     assert(ush_layer_surface_set_anchor(NULL, USH_LAYER_ANCHOR_TOP) == USH_ERR_INVALID_ARG);
+    assert(ush_layer_surface_request_geometry(NULL, 0, 0, 32U, 16U) == USH_ERR_INVALID_ARG);
+    ush_layer_geometry lgeom = {0};
+    assert(!ush_layer_surface_applied_geometry(NULL, &lgeom));
+    assert(!ush_layer_surface_pending_geometry(NULL, &lgeom));
+    assert(!ush_layer_surface_geometry_pending(NULL));
     uint32_t ow = 123U;
     uint32_t oh = 456U;
     assert(!ush_layer_surface_output_size(NULL, &ow, &oh));

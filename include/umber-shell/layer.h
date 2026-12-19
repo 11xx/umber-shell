@@ -131,6 +131,12 @@ typedef struct ush_layer_margins {
     int32_t left;
 } ush_layer_margins;
 
+typedef struct ush_layer_geometry {
+    ush_layer_margins margins;
+    uint32_t width;
+    uint32_t height;
+} ush_layer_geometry;
+
 typedef struct ush_layer_surface_config {
     const char *namespace_name; /* Nullable; defaults to "umber-shell". */
     const char *output_name; /* Nullable; selects wl_output by name when available. */
@@ -342,6 +348,13 @@ bool ush_layer_output_info_at(const ush_layer *layer, size_t index, ush_layer_ou
 
 ush_status ush_layer_surface_set_margin(ush_layer_surface *surface, ush_layer_margins margins);
 ush_status ush_layer_surface_set_size(ush_layer_surface *surface, uint32_t width, uint32_t height);
+/* Requests a double-buffered geometry change for TOP|LEFT anchored surfaces. Margin-only moves
+ * apply immediately; size changes commit set_size alone and pair margin, ack and buffer on draw. */
+ush_status ush_layer_surface_request_geometry(ush_layer_surface *surface, int32_t left, int32_t top, uint32_t width,
+                                              uint32_t height);
+bool ush_layer_surface_applied_geometry(const ush_layer_surface *surface, ush_layer_geometry *out);
+bool ush_layer_surface_pending_geometry(const ush_layer_surface *surface, ush_layer_geometry *out);
+bool ush_layer_surface_geometry_pending(const ush_layer_surface *surface);
 ush_status ush_layer_surface_set_anchor(ush_layer_surface *surface, uint32_t anchor);
 ush_status ush_layer_surface_set_keyboard_interactivity(ush_layer_surface *surface, ush_layer_keyboard mode);
 ush_status ush_layer_surface_set_input_region(ush_layer_surface *surface, ush_layer_input_mode mode,

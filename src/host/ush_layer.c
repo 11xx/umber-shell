@@ -816,6 +816,47 @@ const char *ush_layer_surface_output_name(const ush_layer_surface *surface) {
     return out->name;
 }
 
+size_t ush_layer_output_count(const ush_layer *layer) {
+    if (layer == NULL) {
+        return 0U;
+    }
+    size_t count = 0U;
+    for (const ush_layer_output *o = layer->outputs; o != NULL; o = o->next) {
+        count++;
+    }
+    return count;
+}
+
+bool ush_layer_output_info_at(const ush_layer *layer, size_t index, ush_layer_output_info *out) {
+    if (layer == NULL || out == NULL) {
+        return false;
+    }
+    size_t i = 0U;
+    for (const ush_layer_output *o = layer->outputs; o != NULL; o = o->next, ++i) {
+        if (i == index) {
+            uint32_t lw = 0U;
+            uint32_t lh = 0U;
+            (void)ush_layer_internal_output_logical_size(o, &lw, &lh);
+            *out = (ush_layer_output_info){
+                .logical_x = o->logical_x,
+                .logical_y = o->logical_y,
+                .logical_w = lw,
+                .logical_h = lh,
+                .scale = o->scale > 0 ? o->scale : 1,
+                .refresh_mhz = o->refresh_mhz,
+            };
+            size_t n = strlen(o->name);
+            if (n >= sizeof out->name) {
+                n = sizeof out->name - 1U;
+            }
+            memcpy(out->name, o->name, n);
+            out->name[n] = '\0';
+            return true;
+        }
+    }
+    return false;
+}
+
 bool ush_layer_surface_logical_rect(const ush_layer_surface *surface, ush_layer_rect *out_rect) {
     if (surface == NULL || out_rect == NULL) {
         return false;

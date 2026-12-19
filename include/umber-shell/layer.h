@@ -156,7 +156,7 @@ typedef struct ush_layer_pointer_event {
     uint32_t button;
     bool pressed;
     uint32_t axis;
-    double axis_value;
+    double axis_value; /* Wayland sign: positive moves down / toward content end. */
     int32_t axis_discrete;
 } ush_layer_pointer_event;
 
@@ -243,6 +243,16 @@ typedef struct ush_layer_capture_config {
     bool prefer_wlr_screencopy; /* False prefers ext-image-copy-capture-v1 when available. */
 } ush_layer_capture_config;
 
+typedef struct ush_layer_output_info {
+    char name[64];
+    int32_t logical_x;
+    int32_t logical_y;
+    uint32_t logical_w;
+    uint32_t logical_h;
+    int32_t scale;
+    int32_t refresh_mhz;
+} ush_layer_output_info;
+
 typedef struct ush_layer_capture_result {
     ush_layer_capture_state state;
     ush_layer_capture_protocol protocol;
@@ -325,6 +335,10 @@ void ush_layer_surface_pixel_size(const ush_layer_surface *surface, uint32_t *ou
 bool ush_layer_surface_output_size(const ush_layer_surface *surface, uint32_t *out_w, uint32_t *out_h);
 const char *ush_layer_surface_output_name(const ush_layer_surface *surface);
 bool ush_layer_surface_logical_rect(const ush_layer_surface *surface, ush_layer_rect *out_rect);
+
+/* Enumerates active bound wl_outputs with their logical desktop coordinates and dimensions. */
+size_t ush_layer_output_count(const ush_layer *layer);
+bool ush_layer_output_info_at(const ush_layer *layer, size_t index, ush_layer_output_info *out);
 
 ush_status ush_layer_surface_set_margin(ush_layer_surface *surface, ush_layer_margins margins);
 ush_status ush_layer_surface_set_size(ush_layer_surface *surface, uint32_t width, uint32_t height);

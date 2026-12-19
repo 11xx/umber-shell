@@ -92,6 +92,9 @@ static void test_defaults_and_null_guards(void) {
     assert(!ush_layer_surface_output_size(NULL, &ow, &oh));
     assert(ow == 123U && oh == 456U);
     assert(ush_layer_surface_output_name(NULL) == NULL);
+    assert(ush_layer_output_count(NULL) == 0U);
+    ush_layer_output_info oi = {0};
+    assert(!ush_layer_output_info_at(NULL, 0U, &oi));
     ush_layer_set_keyboard_callback(NULL, NULL, NULL);
     assert(ush_layer_repeat_timeout_ms(NULL, 1000ULL) == -1);
     ush_layer_dispatch_repeat(NULL, 1000ULL);
@@ -139,6 +142,13 @@ static void test_live_wayland_layer_and_strips(void) {
     if (!ush_layer_has_shell(layer)) {
         ush_layer_close(layer);
         return;
+    }
+    size_t out_n = ush_layer_output_count(layer);
+    ush_layer_output_info oi = {0};
+    assert(!ush_layer_output_info_at(layer, out_n, &oi));
+    for (size_t i = 0U; i < out_n; ++i) {
+        assert(ush_layer_output_info_at(layer, i, &oi));
+        assert(oi.logical_w > 0U && oi.logical_h > 0U);
     }
 
     ush_layer_surface_config def = ush_layer_surface_config_default();

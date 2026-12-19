@@ -343,10 +343,12 @@ typedef struct ush_layer_output {
     int32_t transform;
     int32_t mode_w;
     int32_t mode_h;
+    int32_t refresh_mhz;
     int32_t logical_x;
     int32_t logical_y;
     uint32_t logical_w;
     uint32_t logical_h;
+    bool has_logical_pos;
     bool has_logical_size;
     char name[USH_LAYER_OUTPUT_NAME_CAP];
 } ush_layer_output;

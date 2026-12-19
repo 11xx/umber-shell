@@ -359,8 +359,6 @@ static void init_wlr_screencopy_ifaces(ush_layer_proto *p, const ush_wl_api *wl)
 static void on_output_geometry(void *data, void *output, int32_t x, int32_t y, int32_t phys_w, int32_t phys_h,
                                int32_t subpixel, const char *make, const char *model, int32_t transform) {
     (void)output;
-    (void)x;
-    (void)y;
     (void)phys_w;
     (void)phys_h;
     (void)subpixel;
@@ -368,15 +366,19 @@ static void on_output_geometry(void *data, void *output, int32_t x, int32_t y, i
     (void)model;
     ush_layer_output *out = data;
     out->transform = transform;
+    if (!out->has_logical_pos) {
+        out->logical_x = x;
+        out->logical_y = y;
+    }
 }
 
 static void on_output_mode(void *data, void *output, uint32_t flags, int32_t w, int32_t h, int32_t refresh) {
     (void)output;
-    (void)refresh;
     ush_layer_output *out = data;
     if (w > 0 && h > 0 && ((flags & (uint32_t)USH_WL_OUTPUT_MODE_CURRENT) != 0U || out->mode_w <= 0)) {
         out->mode_w = w;
         out->mode_h = h;
+        out->refresh_mhz = refresh;
     }
 }
 
@@ -428,6 +430,7 @@ static void on_xdg_output_logical_position(void *data, void *xdg_output, int32_t
     ush_layer_output *out = data;
     out->logical_x = x;
     out->logical_y = y;
+    out->has_logical_pos = true;
 }
 
 static void on_xdg_output_logical_size(void *data, void *xdg_output, int32_t width, int32_t height) {

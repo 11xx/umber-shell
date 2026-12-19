@@ -43,6 +43,12 @@ enum {
     USH_WL_BUFFER_DESTROY = 0,
     USH_WL_SHM_FORMAT_ARGB8888 = 0,
     USH_WL_SHM_FORMAT_XRGB8888 = 1,
+    USH_WL_SHM_FORMAT_XBGR8888 = 0x34324258,
+    USH_WL_SHM_FORMAT_ABGR8888 = 0x34324241,
+    USH_WL_SHM_FORMAT_RGBA8888 = 0x34324152,
+    USH_WL_SHM_FORMAT_BGRA8888 = 0x34324142,
+    USH_WL_SHM_FORMAT_RGBX8888 = 0x34325852,
+    USH_WL_SHM_FORMAT_BGRX8888 = 0x34325842,
 
     USH_WL_SEAT_GET_POINTER = 0,
     USH_WL_SEAT_GET_KEYBOARD = 1,
@@ -85,7 +91,33 @@ enum {
     USH_WP_CURSOR_DEV_DESTROY = 0,
     USH_WP_CURSOR_DEV_SET_SHAPE = 1,
 
+    USH_EXT_OUTPUT_SRC_MGR_CREATE_SOURCE = 0,
+    USH_EXT_OUTPUT_SRC_MGR_DESTROY = 1,
+    USH_EXT_CAPTURE_SRC_DESTROY = 0,
+
+    USH_EXT_COPY_MGR_CREATE_SESSION = 0,
+    USH_EXT_COPY_MGR_CREATE_CURSOR_SESSION = 1,
+    USH_EXT_COPY_MGR_DESTROY = 2,
+
+    USH_EXT_COPY_SESSION_CREATE_FRAME = 0,
+    USH_EXT_COPY_SESSION_DESTROY = 1,
+
+    USH_EXT_COPY_FRAME_DESTROY = 0,
+    USH_EXT_COPY_FRAME_ATTACH_BUFFER = 1,
+    USH_EXT_COPY_FRAME_DAMAGE_BUFFER = 2,
+    USH_EXT_COPY_FRAME_CAPTURE = 3,
+
+    USH_WLR_SCREENCOPY_MGR_CAPTURE_OUTPUT = 0,
+    USH_WLR_SCREENCOPY_MGR_CAPTURE_OUTPUT_REGION = 1,
+    USH_WLR_SCREENCOPY_MGR_DESTROY = 2,
+
+    USH_WLR_SCREENCOPY_FRAME_COPY = 0,
+    USH_WLR_SCREENCOPY_FRAME_DESTROY = 1,
+    USH_WLR_SCREENCOPY_FRAME_COPY_WITH_DAMAGE = 2,
+    USH_WLR_SCREENCOPY_FLAG_Y_INVERT = 1,
+
     USH_LAYER_OUTPUT_NAME_CAP = 128,
+    USH_LAYER_CAPTURE_DEFAULT_TIMEOUT_MS = 250,
 };
 
 typedef struct ush_wl_iface ush_wl_iface;
@@ -227,8 +259,35 @@ typedef struct ush_wl_xdg_output_cb {
     void (*description)(void *data, void *xdg_output, const char *desc);
 } ush_wl_xdg_output_cb;
 
+typedef struct ush_wl_ext_session_cb {
+    void (*buffer_size)(void *data, void *session, uint32_t width, uint32_t height);
+    void (*shm_format)(void *data, void *session, uint32_t format);
+    void (*dmabuf_device)(void *data, void *session, void *device);
+    void (*dmabuf_format)(void *data, void *session, uint32_t format, void *modifiers);
+    void (*done)(void *data, void *session);
+    void (*stopped)(void *data, void *session);
+} ush_wl_ext_session_cb;
+
+typedef struct ush_wl_ext_frame_cb {
+    void (*transform)(void *data, void *frame, uint32_t transform);
+    void (*damage)(void *data, void *frame, int32_t x, int32_t y, int32_t width, int32_t height);
+    void (*presentation_time)(void *data, void *frame, uint32_t tv_sec_hi, uint32_t tv_sec_lo, uint32_t tv_nsec);
+    void (*ready)(void *data, void *frame);
+    void (*failed)(void *data, void *frame, uint32_t reason);
+} ush_wl_ext_frame_cb;
+
+typedef struct ush_wl_wlr_frame_cb {
+    void (*buffer)(void *data, void *frame, uint32_t format, uint32_t width, uint32_t height, uint32_t stride);
+    void (*flags)(void *data, void *frame, uint32_t flags);
+    void (*ready)(void *data, void *frame, uint32_t tv_sec_hi, uint32_t tv_sec_lo, uint32_t tv_nsec);
+    void (*failed)(void *data, void *frame);
+    void (*damage)(void *data, void *frame, uint32_t x, uint32_t y, uint32_t width, uint32_t height);
+    void (*linux_dmabuf)(void *data, void *frame, uint32_t format, uint32_t width, uint32_t height);
+    void (*buffer_done)(void *data, void *frame);
+} ush_wl_wlr_frame_cb;
+
 typedef struct ush_layer_proto {
-    const ush_wl_iface *types[20];
+    const ush_wl_iface *types[38];
     ush_wl_msg shell_reqs[2];
     ush_wl_iface shell_iface;
     ush_wl_msg lsurf_reqs[9];
@@ -252,6 +311,26 @@ typedef struct ush_layer_proto {
     ush_wl_iface cursor_mgr_iface;
     ush_wl_msg cursor_dev_reqs[2];
     ush_wl_iface cursor_dev_iface;
+    ush_wl_msg ext_out_src_mgr_reqs[2];
+    ush_wl_iface ext_out_src_mgr_iface;
+    ush_wl_msg ext_src_reqs[1];
+    ush_wl_iface ext_src_iface;
+    ush_wl_msg ext_copy_mgr_reqs[3];
+    ush_wl_iface ext_copy_mgr_iface;
+    ush_wl_msg ext_cursor_sess_reqs[2];
+    ush_wl_msg ext_cursor_sess_evts[4];
+    ush_wl_iface ext_cursor_sess_iface;
+    ush_wl_msg ext_sess_reqs[2];
+    ush_wl_msg ext_sess_evts[6];
+    ush_wl_iface ext_sess_iface;
+    ush_wl_msg ext_frame_reqs[4];
+    ush_wl_msg ext_frame_evts[5];
+    ush_wl_iface ext_frame_iface;
+    ush_wl_msg wlr_sc_mgr_reqs[3];
+    ush_wl_iface wlr_sc_mgr_iface;
+    ush_wl_msg wlr_sc_frame_reqs[3];
+    ush_wl_msg wlr_sc_frame_evts[7];
+    ush_wl_iface wlr_sc_frame_iface;
 } ush_layer_proto;
 
 typedef struct ush_layer_output {
@@ -303,6 +382,9 @@ struct ush_layer {
     void *xdg_output_mgr;
     void *cursor_shape_mgr;
     void *cursor_shape_dev;
+    void *ext_output_src_mgr;
+    void *ext_copy_mgr;
+    void *wlr_screencopy_mgr;
     void *subcompositor;
     void *shm;
     void *seat;
@@ -320,6 +402,7 @@ struct ush_layer {
     ush_layer_output *outputs;
     ush_layer_output *removed_outputs;
     ush_layer_surface *surfaces;
+    ush_layer_capture *captures;
 
     ush_layer_surface *pointer_focus;
     double pointer_x;
@@ -362,6 +445,7 @@ struct ush_layer_surface {
     uint32_t configured_w;
     uint32_t configured_h;
     uint32_t anchor;
+    ush_layer_margins margins;
     uint32_t fractional_scale;
     int32_t preferred_scale;
     bool configured;
@@ -400,5 +484,8 @@ void ush_layer_internal_cancel_repeat(ush_layer *layer);
 void ush_layer_internal_destroy_cursor_dev(ush_layer *layer);
 ush_layer_surface *ush_layer_internal_find_surface_by_wl(const ush_layer *layer, const void *wl_surface);
 void ush_layer_internal_detach_cpu_targets(ush_layer_surface *surface);
+bool ush_layer_internal_output_logical_size(const ush_layer_output *out, uint32_t *out_w, uint32_t *out_h);
+void ush_layer_internal_close_all_captures(ush_layer *layer);
+void ush_layer_internal_drop_capture_output(ush_layer *layer, const ush_layer_output *output);
 
 #endif

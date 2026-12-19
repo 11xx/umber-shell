@@ -36,6 +36,7 @@ typedef struct ush_layer ush_layer;
 typedef struct ush_layer_surface ush_layer_surface;
 typedef struct ush_layer_strip ush_layer_strip;
 typedef struct ush_layer_cpu_target ush_layer_cpu_target;
+typedef struct ush_layer_capture ush_layer_capture;
 
 enum {
     USH_LAYER_SCALE_UNIT = 120,
@@ -211,6 +212,50 @@ typedef struct ush_layer_cpu_stats {
     bool shed;
 } ush_layer_cpu_stats;
 
+typedef enum ush_layer_capture_protocol {
+    USH_LAYER_CAPTURE_NONE = 0,
+    USH_LAYER_CAPTURE_EXT_IMAGE_COPY = 1,
+    USH_LAYER_CAPTURE_WLR_SCREENCOPY = 2,
+} ush_layer_capture_protocol;
+
+enum {
+    USH_LAYER_CAPTURE_PROTOCOL_COUNT = USH_LAYER_CAPTURE_WLR_SCREENCOPY + 1,
+};
+
+typedef enum ush_layer_capture_state {
+    USH_LAYER_CAPTURE_IDLE = 0,
+    USH_LAYER_CAPTURE_PENDING = 1,
+    USH_LAYER_CAPTURE_READY = 2,
+    USH_LAYER_CAPTURE_FAILED = 3,
+    USH_LAYER_CAPTURE_TIMED_OUT = 4,
+} ush_layer_capture_state;
+
+enum {
+    USH_LAYER_CAPTURE_STATE_COUNT = USH_LAYER_CAPTURE_TIMED_OUT + 1,
+};
+
+typedef struct ush_layer_capture_config {
+    const char *output_name; /* Nullable; defaults to single/first bound output. */
+    ush_layer_rect region; /* Output-local logical rect; width/height 0 captures full output. */
+    uint32_t target_width; /* Desired pixel width; 0 keeps native captured width. */
+    uint32_t target_height; /* Desired pixel height; 0 keeps native captured height. */
+    uint32_t timeout_ms; /* Bounded timeout in ms; 0 defaults to 250 ms. */
+    bool prefer_wlr_screencopy; /* False prefers ext-image-copy-capture-v1 when available. */
+} ush_layer_capture_config;
+
+typedef struct ush_layer_capture_result {
+    ush_layer_capture_state state;
+    ush_layer_capture_protocol protocol;
+    const uint8_t *pixels; /* Valid while capture handle lives; XRGB8888 native endian. */
+    uint32_t width;
+    uint32_t height;
+    size_t stride;
+    umber_cpu_format format;
+    uint64_t elapsed_us;
+} ush_layer_capture_result;
+
+typedef void (*ush_layer_capture_fn)(void *user_data, const ush_layer_capture_result *result);
+
 /* Connects to Wayland and binds registry without blocking; call roundtrip or sync before opening surfaces. */
 ush_status ush_layer_open(const char *display_name, ush_layer **out);
 void ush_layer_close(ush_layer *layer);
@@ -223,6 +268,18 @@ bool ush_layer_has_shm(const ush_layer *layer);
 bool ush_layer_has_fractional_scale(const ush_layer *layer);
 bool ush_layer_has_keyboard(const ush_layer *layer);
 bool ush_layer_has_cursor_shape(const ush_layer *layer);
+bool ush_layer_has_capture(const ush_layer *layer);
+ush_layer_capture_protocol ush_layer_capture_protocol_best(const ush_layer *layer);
+
+/* Async output-region capture via ext-image-copy-capture-v1 (preferred) or zwlr_screencopy_manager_v1. */
+ush_layer_capture_config ush_layer_capture_config_default(void);
+ush_status ush_layer_capture_start(ush_layer *layer, const ush_layer_capture_config *cfg, ush_layer_capture_fn cb,
+                                   void *user_data, ush_layer_capture **out);
+int ush_layer_capture_timeout_ms(const ush_layer_capture *capture, uint64_t now_ms);
+void ush_layer_capture_check_timeout(ush_layer_capture *capture, uint64_t now_ms);
+ush_layer_capture_state ush_layer_capture_state_get(const ush_layer_capture *capture);
+bool ush_layer_capture_result_get(const ush_layer_capture *capture, ush_layer_capture_result *out);
+void ush_layer_capture_close(ush_layer_capture *capture);
 
 ush_status ush_layer_roundtrip(ush_layer *layer);
 ush_status ush_layer_request_sync(ush_layer *layer);
@@ -267,6 +324,7 @@ void ush_layer_surface_logical_size(const ush_layer_surface *surface, uint32_t *
 void ush_layer_surface_pixel_size(const ush_layer_surface *surface, uint32_t *out_w, uint32_t *out_h);
 bool ush_layer_surface_output_size(const ush_layer_surface *surface, uint32_t *out_w, uint32_t *out_h);
 const char *ush_layer_surface_output_name(const ush_layer_surface *surface);
+bool ush_layer_surface_logical_rect(const ush_layer_surface *surface, ush_layer_rect *out_rect);
 
 ush_status ush_layer_surface_set_margin(ush_layer_surface *surface, ush_layer_margins margins);
 ush_status ush_layer_surface_set_size(ush_layer_surface *surface, uint32_t width, uint32_t height);
@@ -302,6 +360,20 @@ bool ush_layer_cpu_target_is_shed(const ush_layer_cpu_target *target);
 umber *ush_layer_cpu_target_measure_core(ush_layer_cpu_target *target);
 umber_cpu *ush_layer_cpu_target_cpu(ush_layer_cpu_target *target);
 void ush_layer_cpu_target_stats(const ush_layer_cpu_target *target, ush_layer_cpu_stats *out_stats);
+/* Starts async backdrop capture before first buffer attach; never blocks drawing the fallback frame. */
+ush_status ush_layer_cpu_target_capture_backdrop(ush_layer_cpu_target *target, uint32_t timeout_ms,
+                                                 ush_layer_capture_fn cb, void *user_data);
+ush_status ush_layer_cpu_target_capture_backdrop_region(ush_layer_cpu_target *target,
+                                                        const ush_layer_capture_config *cfg, ush_layer_capture_fn cb,
+                                                        void *user_data);
+int ush_layer_cpu_target_backdrop_timeout_ms(const ush_layer_cpu_target *target, uint64_t now_ms);
+void ush_layer_cpu_target_check_backdrop_timeout(ush_layer_cpu_target *target, uint64_t now_ms);
+/* Optionally waits up to MAX_WAIT_MS before first map so compositors that copy on repaint skip self-capture. */
+ush_status ush_layer_cpu_target_wait_backdrop(ush_layer_cpu_target *target, uint32_t max_wait_ms);
+ush_layer_capture_state ush_layer_cpu_target_backdrop_state(const ush_layer_cpu_target *target);
+ush_layer_capture_protocol ush_layer_cpu_target_backdrop_protocol(const ush_layer_cpu_target *target);
+bool ush_layer_cpu_target_has_backdrop(const ush_layer_cpu_target *target);
+void ush_layer_cpu_target_clear_backdrop(ush_layer_cpu_target *target);
 void ush_layer_cpu_target_close(ush_layer_cpu_target *target);
 
 ush_status ush_layer_strip_open(ush_layer_surface *parent, const ush_layer_strip_spec *spec, ush_layer_strip **out);

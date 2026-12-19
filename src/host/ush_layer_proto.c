@@ -224,6 +224,138 @@ static void init_extra_ifaces(ush_layer_proto *p, const ush_wl_api *wl) {
     };
 }
 
+static void init_ext_capture_ifaces(ush_layer_proto *p, const ush_wl_api *wl) {
+    p->types[20] = &p->ext_src_iface;
+    p->types[21] = wl->output_iface;
+    p->types[22] = &p->ext_sess_iface;
+    p->types[23] = &p->ext_src_iface;
+    p->types[24] = NULL;
+    p->types[25] = &p->ext_cursor_sess_iface;
+    p->types[26] = &p->ext_src_iface;
+    p->types[27] = wl->pointer_iface;
+    p->types[28] = &p->ext_frame_iface;
+    p->types[29] = wl->buffer_iface;
+
+    p->ext_out_src_mgr_reqs[0] = (ush_wl_msg){.name = "create_source", .signature = "no", .types = p->types + 20};
+    p->ext_out_src_mgr_reqs[1] = (ush_wl_msg){.name = "destroy", .signature = "", .types = p->types + 0};
+    p->ext_out_src_mgr_iface = (ush_wl_iface){
+        .name = "ext_output_image_capture_source_manager_v1",
+        .version = 1,
+        .method_count = 2,
+        .methods = p->ext_out_src_mgr_reqs,
+    };
+
+    p->ext_src_reqs[0] = (ush_wl_msg){.name = "destroy", .signature = "", .types = p->types + 0};
+    p->ext_src_iface = (ush_wl_iface){
+        .name = "ext_image_capture_source_v1",
+        .version = 1,
+        .method_count = 1,
+        .methods = p->ext_src_reqs,
+    };
+
+    p->ext_copy_mgr_reqs[0] = (ush_wl_msg){.name = "create_session", .signature = "nou", .types = p->types + 22};
+    p->ext_copy_mgr_reqs[1] =
+        (ush_wl_msg){.name = "create_pointer_cursor_session", .signature = "noo", .types = p->types + 25};
+    p->ext_copy_mgr_reqs[2] = (ush_wl_msg){.name = "destroy", .signature = "", .types = p->types + 0};
+    p->ext_copy_mgr_iface = (ush_wl_iface){
+        .name = "ext_image_copy_capture_manager_v1",
+        .version = 1,
+        .method_count = 3,
+        .methods = p->ext_copy_mgr_reqs,
+    };
+
+    p->ext_cursor_sess_reqs[0] = (ush_wl_msg){.name = "destroy", .signature = "", .types = p->types + 0};
+    p->ext_cursor_sess_reqs[1] = (ush_wl_msg){.name = "get_capture_session", .signature = "n", .types = p->types + 22};
+    p->ext_cursor_sess_evts[0] = (ush_wl_msg){.name = "enter", .signature = "", .types = p->types + 0};
+    p->ext_cursor_sess_evts[1] = (ush_wl_msg){.name = "leave", .signature = "", .types = p->types + 0};
+    p->ext_cursor_sess_evts[2] = (ush_wl_msg){.name = "position", .signature = "ii", .types = p->types + 0};
+    p->ext_cursor_sess_evts[3] = (ush_wl_msg){.name = "hotspot", .signature = "ii", .types = p->types + 0};
+    p->ext_cursor_sess_iface = (ush_wl_iface){
+        .name = "ext_image_copy_capture_cursor_session_v1",
+        .version = 1,
+        .method_count = 2,
+        .methods = p->ext_cursor_sess_reqs,
+        .event_count = 4,
+        .events = p->ext_cursor_sess_evts,
+    };
+
+    p->ext_sess_reqs[0] = (ush_wl_msg){.name = "create_frame", .signature = "n", .types = p->types + 28};
+    p->ext_sess_reqs[1] = (ush_wl_msg){.name = "destroy", .signature = "", .types = p->types + 0};
+    p->ext_sess_evts[0] = (ush_wl_msg){.name = "buffer_size", .signature = "uu", .types = p->types + 0};
+    p->ext_sess_evts[1] = (ush_wl_msg){.name = "shm_format", .signature = "u", .types = p->types + 0};
+    p->ext_sess_evts[2] = (ush_wl_msg){.name = "dmabuf_device", .signature = "a", .types = p->types + 0};
+    p->ext_sess_evts[3] = (ush_wl_msg){.name = "dmabuf_format", .signature = "ua", .types = p->types + 0};
+    p->ext_sess_evts[4] = (ush_wl_msg){.name = "done", .signature = "", .types = p->types + 0};
+    p->ext_sess_evts[5] = (ush_wl_msg){.name = "stopped", .signature = "", .types = p->types + 0};
+    p->ext_sess_iface = (ush_wl_iface){
+        .name = "ext_image_copy_capture_session_v1",
+        .version = 1,
+        .method_count = 2,
+        .methods = p->ext_sess_reqs,
+        .event_count = 6,
+        .events = p->ext_sess_evts,
+    };
+
+    p->ext_frame_reqs[0] = (ush_wl_msg){.name = "destroy", .signature = "", .types = p->types + 0};
+    p->ext_frame_reqs[1] = (ush_wl_msg){.name = "attach_buffer", .signature = "o", .types = p->types + 29};
+    p->ext_frame_reqs[2] = (ush_wl_msg){.name = "damage_buffer", .signature = "iiii", .types = p->types + 0};
+    p->ext_frame_reqs[3] = (ush_wl_msg){.name = "capture", .signature = "", .types = p->types + 0};
+    p->ext_frame_evts[0] = (ush_wl_msg){.name = "transform", .signature = "u", .types = p->types + 0};
+    p->ext_frame_evts[1] = (ush_wl_msg){.name = "damage", .signature = "iiii", .types = p->types + 0};
+    p->ext_frame_evts[2] = (ush_wl_msg){.name = "presentation_time", .signature = "uuu", .types = p->types + 0};
+    p->ext_frame_evts[3] = (ush_wl_msg){.name = "ready", .signature = "", .types = p->types + 0};
+    p->ext_frame_evts[4] = (ush_wl_msg){.name = "failed", .signature = "u", .types = p->types + 0};
+    p->ext_frame_iface = (ush_wl_iface){
+        .name = "ext_image_copy_capture_frame_v1",
+        .version = 1,
+        .method_count = 4,
+        .methods = p->ext_frame_reqs,
+        .event_count = 5,
+        .events = p->ext_frame_evts,
+    };
+}
+
+static void init_wlr_screencopy_ifaces(ush_layer_proto *p, const ush_wl_api *wl) {
+    p->types[30] = &p->wlr_sc_frame_iface;
+    p->types[31] = NULL;
+    p->types[32] = wl->output_iface;
+    p->types[33] = NULL;
+    p->types[34] = NULL;
+    p->types[35] = NULL;
+    p->types[36] = NULL;
+    p->types[37] = wl->buffer_iface;
+
+    p->wlr_sc_mgr_reqs[0] = (ush_wl_msg){.name = "capture_output", .signature = "nio", .types = p->types + 30};
+    p->wlr_sc_mgr_reqs[1] =
+        (ush_wl_msg){.name = "capture_output_region", .signature = "nioiiii", .types = p->types + 30};
+    p->wlr_sc_mgr_reqs[2] = (ush_wl_msg){.name = "destroy", .signature = "", .types = p->types + 0};
+    p->wlr_sc_mgr_iface = (ush_wl_iface){
+        .name = "zwlr_screencopy_manager_v1",
+        .version = 3,
+        .method_count = 3,
+        .methods = p->wlr_sc_mgr_reqs,
+    };
+
+    p->wlr_sc_frame_reqs[0] = (ush_wl_msg){.name = "copy", .signature = "o", .types = p->types + 37};
+    p->wlr_sc_frame_reqs[1] = (ush_wl_msg){.name = "destroy", .signature = "", .types = p->types + 0};
+    p->wlr_sc_frame_reqs[2] = (ush_wl_msg){.name = "copy_with_damage", .signature = "2o", .types = p->types + 37};
+    p->wlr_sc_frame_evts[0] = (ush_wl_msg){.name = "buffer", .signature = "uuuu", .types = p->types + 0};
+    p->wlr_sc_frame_evts[1] = (ush_wl_msg){.name = "flags", .signature = "u", .types = p->types + 0};
+    p->wlr_sc_frame_evts[2] = (ush_wl_msg){.name = "ready", .signature = "uuu", .types = p->types + 0};
+    p->wlr_sc_frame_evts[3] = (ush_wl_msg){.name = "failed", .signature = "", .types = p->types + 0};
+    p->wlr_sc_frame_evts[4] = (ush_wl_msg){.name = "damage", .signature = "2uuuu", .types = p->types + 0};
+    p->wlr_sc_frame_evts[5] = (ush_wl_msg){.name = "linux_dmabuf", .signature = "3uuu", .types = p->types + 0};
+    p->wlr_sc_frame_evts[6] = (ush_wl_msg){.name = "buffer_done", .signature = "3", .types = p->types + 0};
+    p->wlr_sc_frame_iface = (ush_wl_iface){
+        .name = "zwlr_screencopy_frame_v1",
+        .version = 3,
+        .method_count = 3,
+        .methods = p->wlr_sc_frame_reqs,
+        .event_count = 7,
+        .events = p->wlr_sc_frame_evts,
+    };
+}
+
 static void on_output_geometry(void *data, void *output, int32_t x, int32_t y, int32_t phys_w, int32_t phys_h,
                                int32_t subpixel, const char *make, const char *model, int32_t transform) {
     (void)output;
@@ -611,6 +743,18 @@ static void on_registry_global(void *data, void *registry, uint32_t name, const 
         layer->cursor_shape_mgr =
             wl->proxy_marshal_flags(registry, USH_WL_REGISTRY_BIND, &layer->proto.cursor_mgr_iface, 1U, 0U, name,
                                     layer->proto.cursor_mgr_iface.name, 1U, NULL);
+    } else if (strcmp(interface, layer->proto.ext_out_src_mgr_iface.name) == 0 && layer->ext_output_src_mgr == NULL) {
+        layer->ext_output_src_mgr =
+            wl->proxy_marshal_flags(registry, USH_WL_REGISTRY_BIND, &layer->proto.ext_out_src_mgr_iface, 1U, 0U, name,
+                                    layer->proto.ext_out_src_mgr_iface.name, 1U, NULL);
+    } else if (strcmp(interface, layer->proto.ext_copy_mgr_iface.name) == 0 && layer->ext_copy_mgr == NULL) {
+        layer->ext_copy_mgr = wl->proxy_marshal_flags(registry, USH_WL_REGISTRY_BIND, &layer->proto.ext_copy_mgr_iface,
+                                                      1U, 0U, name, layer->proto.ext_copy_mgr_iface.name, 1U, NULL);
+    } else if (strcmp(interface, layer->proto.wlr_sc_mgr_iface.name) == 0 && layer->wlr_screencopy_mgr == NULL) {
+        uint32_t v = version < 3U ? version : 3U;
+        layer->wlr_screencopy_mgr =
+            wl->proxy_marshal_flags(registry, USH_WL_REGISTRY_BIND, &layer->proto.wlr_sc_mgr_iface, v, 0U, name,
+                                    layer->proto.wlr_sc_mgr_iface.name, v, NULL);
     } else if (strcmp(interface, wl->subcompositor_iface->name) == 0 && layer->subcompositor == NULL) {
         layer->subcompositor = wl->proxy_marshal_flags(registry, USH_WL_REGISTRY_BIND, wl->subcompositor_iface, 1U, 0U,
                                                        name, wl->subcompositor_iface->name, 1U, NULL);
@@ -648,6 +792,8 @@ void ush_layer_internal_init_proto(ush_layer *layer) {
     init_layer_shell_ifaces(&layer->proto, &layer->wl);
     init_scale_ifaces(&layer->proto);
     init_extra_ifaces(&layer->proto, &layer->wl);
+    init_ext_capture_ifaces(&layer->proto, &layer->wl);
+    init_wlr_screencopy_ifaces(&layer->proto, &layer->wl);
 
     layer->reg_cb.global = on_registry_global;
     layer->reg_cb.global_remove = on_registry_global_remove;
@@ -716,6 +862,7 @@ void *ush_layer_internal_find_output_proxy(const ush_layer *layer, const char *n
 }
 
 void ush_layer_internal_drop_output_refs(ush_layer *layer, const ush_layer_output *output) {
+    ush_layer_internal_drop_capture_output(layer, output);
     for (ush_layer_surface *s = layer->surfaces; s != NULL; s = s->next) {
         if (s->configured_output == output) {
             s->configured_output = NULL;

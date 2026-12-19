@@ -199,6 +199,18 @@ static void destroy_globals(ush_layer *layer) {
         (void)wl->proxy_marshal_flags(layer->cursor_shape_mgr, USH_WP_CURSOR_MGR_DESTROY, NULL, 1U,
                                       USH_WL_MARSHAL_FLAG_DESTROY);
     }
+    if (layer->ext_copy_mgr != NULL) {
+        (void)wl->proxy_marshal_flags(layer->ext_copy_mgr, USH_EXT_COPY_MGR_DESTROY, NULL, 1U,
+                                      USH_WL_MARSHAL_FLAG_DESTROY);
+    }
+    if (layer->ext_output_src_mgr != NULL) {
+        (void)wl->proxy_marshal_flags(layer->ext_output_src_mgr, USH_EXT_OUTPUT_SRC_MGR_DESTROY, NULL, 1U,
+                                      USH_WL_MARSHAL_FLAG_DESTROY);
+    }
+    if (layer->wlr_screencopy_mgr != NULL) {
+        (void)wl->proxy_marshal_flags(layer->wlr_screencopy_mgr, USH_WLR_SCREENCOPY_MGR_DESTROY, NULL,
+                                      wl->proxy_get_version(layer->wlr_screencopy_mgr), USH_WL_MARSHAL_FLAG_DESTROY);
+    }
     if (layer->xdg_output_mgr != NULL) {
         (void)wl->proxy_marshal_flags(layer->xdg_output_mgr, USH_ZXDG_OUTPUT_MGR_DESTROY, NULL,
                                       wl->proxy_get_version(layer->xdg_output_mgr), USH_WL_MARSHAL_FLAG_DESTROY);
@@ -262,6 +274,7 @@ void ush_layer_close(ush_layer *layer) {
     if (layer == NULL) {
         return;
     }
+    ush_layer_internal_close_all_captures(layer);
     while (layer->surfaces != NULL) {
         ush_layer_surface_close(layer->surfaces);
     }
@@ -311,6 +324,23 @@ bool ush_layer_has_keyboard(const ush_layer *layer) {
 
 bool ush_layer_has_cursor_shape(const ush_layer *layer) {
     return layer != NULL && layer->cursor_shape_mgr != NULL && layer->pointer != NULL;
+}
+
+ush_layer_capture_protocol ush_layer_capture_protocol_best(const ush_layer *layer) {
+    if (layer == NULL || layer->shm == NULL) {
+        return USH_LAYER_CAPTURE_NONE;
+    }
+    if (layer->ext_output_src_mgr != NULL && layer->ext_copy_mgr != NULL) {
+        return USH_LAYER_CAPTURE_EXT_IMAGE_COPY;
+    }
+    if (layer->wlr_screencopy_mgr != NULL) {
+        return USH_LAYER_CAPTURE_WLR_SCREENCOPY;
+    }
+    return USH_LAYER_CAPTURE_NONE;
+}
+
+bool ush_layer_has_capture(const ush_layer *layer) {
+    return ush_layer_capture_protocol_best(layer) != USH_LAYER_CAPTURE_NONE;
 }
 
 ush_status ush_layer_roundtrip(ush_layer *layer) {
@@ -559,6 +589,7 @@ ush_status ush_layer_surface_open(ush_layer *layer, const ush_layer_surface_conf
     s->configured_w = cfg->width;
     s->configured_h = cfg->height;
     s->anchor = cfg->anchor;
+    s->margins = cfg->margins;
 
     const ush_wl_api *wl = &layer->wl;
     uint32_t cver = wl->proxy_get_version(layer->compositor);
@@ -741,8 +772,7 @@ static const ush_layer_output *resolve_surface_output(const ush_layer_surface *s
     return NULL;
 }
 
-bool ush_layer_surface_output_size(const ush_layer_surface *surface, uint32_t *out_w, uint32_t *out_h) {
-    const ush_layer_output *out = resolve_surface_output(surface);
+bool ush_layer_internal_output_logical_size(const ush_layer_output *out, uint32_t *out_w, uint32_t *out_h) {
     if (out == NULL) {
         return false;
     }
@@ -774,6 +804,10 @@ bool ush_layer_surface_output_size(const ush_layer_surface *surface, uint32_t *o
     return true;
 }
 
+bool ush_layer_surface_output_size(const ush_layer_surface *surface, uint32_t *out_w, uint32_t *out_h) {
+    return ush_layer_internal_output_logical_size(resolve_surface_output(surface), out_w, out_h);
+}
+
 const char *ush_layer_surface_output_name(const ush_layer_surface *surface) {
     const ush_layer_output *out = resolve_surface_output(surface);
     if (out == NULL || out->name[0] == '\0') {
@@ -782,11 +816,58 @@ const char *ush_layer_surface_output_name(const ush_layer_surface *surface) {
     return out->name;
 }
 
+bool ush_layer_surface_logical_rect(const ush_layer_surface *surface, ush_layer_rect *out_rect) {
+    if (surface == NULL || out_rect == NULL) {
+        return false;
+    }
+    uint32_t sw = 0U;
+    uint32_t sh = 0U;
+    ush_layer_surface_logical_size(surface, &sw, &sh);
+    if (sw == 0U || sh == 0U || sw > (uint32_t)INT32_MAX || sh > (uint32_t)INT32_MAX) {
+        return false;
+    }
+    uint32_t ow = 0U;
+    uint32_t oh = 0U;
+    bool has_out = ush_layer_surface_output_size(surface, &ow, &oh) && ow > 0U && oh > 0U;
+    uint32_t a = surface->anchor;
+    int32_t x = 0;
+    int32_t y = 0;
+    if ((a & USH_LAYER_ANCHOR_LEFT) != 0U) {
+        x = surface->margins.left;
+    } else if ((a & USH_LAYER_ANCHOR_RIGHT) != 0U) {
+        if (!has_out) {
+            return false;
+        }
+        x = (int32_t)ow - surface->margins.right - (int32_t)sw;
+    } else {
+        if (!has_out) {
+            return false;
+        }
+        x = ((int32_t)ow - (int32_t)sw) / 2;
+    }
+    if ((a & USH_LAYER_ANCHOR_TOP) != 0U) {
+        y = surface->margins.top;
+    } else if ((a & USH_LAYER_ANCHOR_BOTTOM) != 0U) {
+        if (!has_out) {
+            return false;
+        }
+        y = (int32_t)oh - surface->margins.bottom - (int32_t)sh;
+    } else {
+        if (!has_out) {
+            return false;
+        }
+        y = ((int32_t)oh - (int32_t)sh) / 2;
+    }
+    *out_rect = (ush_layer_rect){.x = x, .y = y, .width = (int32_t)sw, .height = (int32_t)sh};
+    return true;
+}
+
 ush_status ush_layer_surface_set_margin(ush_layer_surface *surface, ush_layer_margins margins) {
     if (surface == NULL || surface->zwlr_surface == NULL) {
         return USH_ERR_INVALID_ARG;
     }
     const ush_wl_api *wl = &surface->layer->wl;
+    surface->margins = margins;
     (void)wl->proxy_marshal_flags(surface->zwlr_surface, USH_ZWLR_SURFACE_SET_MARGIN, NULL,
                                   wl->proxy_get_version(surface->zwlr_surface), 0U, margins.top, margins.right,
                                   margins.bottom, margins.left);

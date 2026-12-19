@@ -5,9 +5,11 @@
 #include <errno.h>
 #include <limits.h>
 #include <math.h>
+#include <poll.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <time.h>
 #include <unistd.h>
 
 #if defined(__GLIBC__)
@@ -71,6 +73,10 @@ typedef struct ush_cpu_frame_snap {
     size_t mats_bytes;
     uint8_t *pls;
     size_t pls_bytes;
+    uint8_t *lenses;
+    size_t lenses_bytes;
+    uint8_t *studio;
+    size_t studio_bytes;
     uint32_t clear;
 } ush_cpu_frame_snap;
 
@@ -116,6 +122,12 @@ struct ush_layer_cpu_target {
     ush_cpu_frame_snap prev;
     ush_cpu_frame_snap curr;
     ush_layer_cpu_stats stats;
+
+    ush_layer_capture *backdrop_cap;
+    ush_layer_capture_fn backdrop_cb;
+    void *backdrop_user_data;
+    ush_layer_capture_state backdrop_state;
+    ush_layer_capture_protocol backdrop_protocol;
 };
 
 static void on_cpu_buffer_release(void *data, void *buffer) {
@@ -188,6 +200,8 @@ static void frame_snap_free(ush_cpu_frame_snap *s) {
     free(s->text);
     free(s->mats);
     free(s->pls);
+    free(s->lenses);
+    free(s->studio);
     *s = (ush_cpu_frame_snap){0};
 }
 
@@ -227,6 +241,20 @@ static void unlink_from_surface(ush_layer_cpu_target *t) {
     t->surface = NULL;
 }
 
+static void drop_backdrop_state(ush_layer_cpu_target *t) {
+    if (t->backdrop_cap != NULL) {
+        ush_layer_capture_close(t->backdrop_cap);
+        t->backdrop_cap = NULL;
+    }
+    t->backdrop_cb = NULL;
+    t->backdrop_user_data = NULL;
+    t->backdrop_state = USH_LAYER_CAPTURE_IDLE;
+    t->backdrop_protocol = USH_LAYER_CAPTURE_NONE;
+    if (t->cpu != NULL) {
+        (void)umber_cpu_set_backdrop(t->cpu, NULL);
+    }
+}
+
 void ush_layer_internal_detach_cpu_targets(ush_layer_surface *surface) {
     if (surface == NULL) {
         return;
@@ -235,6 +263,7 @@ void ush_layer_internal_detach_cpu_targets(ush_layer_surface *surface) {
         ush_layer_cpu_target *t = surface->cpu_targets;
         surface->cpu_targets = t->next_on_surface;
         t->next_on_surface = NULL;
+        drop_backdrop_state(t);
         destroy_all_slots(t);
         invalidate_frame_state(t);
         t->surface = NULL;
@@ -625,6 +654,19 @@ static umber_cpu_rect compute_cmd_bbox(const umber_command *cmd, bool has_clip, 
     return (umber_cpu_rect){.x = (int32_t)x0, .y = (int32_t)y0, .w = (int32_t)(x1 - x0), .h = (int32_t)(y1 - y0)};
 }
 
+static bool copy_aux_blob(uint8_t **dst, size_t *dst_bytes, const void *src, size_t bytes) {
+    if (bytes > 0U) {
+        uint8_t *buf = realloc(*dst, bytes);
+        if (buf == NULL) {
+            return false;
+        }
+        memcpy(buf, src, bytes);
+        *dst = buf;
+    }
+    *dst_bytes = bytes;
+    return true;
+}
+
 static bool snapshot_aux_tables(ush_cpu_frame_snap *dst, const umber_frame *frame) {
     size_t mbytes = (frame->materials != NULL && frame->material_count > 0U)
                         ? (size_t)frame->material_count * sizeof(umber_material)
@@ -632,25 +674,13 @@ static bool snapshot_aux_tables(ush_cpu_frame_snap *dst, const umber_frame *fram
     size_t pbytes = (frame->placements != NULL && frame->placement_count > 0U)
                         ? (size_t)frame->placement_count * sizeof(umber_material_placement)
                         : 0U;
-    if (mbytes > 0U) {
-        uint8_t *m = realloc(dst->mats, mbytes);
-        if (m == NULL) {
-            return false;
-        }
-        memcpy(m, frame->materials, mbytes);
-        dst->mats = m;
-    }
-    dst->mats_bytes = mbytes;
-    if (pbytes > 0U) {
-        uint8_t *p = realloc(dst->pls, pbytes);
-        if (p == NULL) {
-            return false;
-        }
-        memcpy(p, frame->placements, pbytes);
-        dst->pls = p;
-    }
-    dst->pls_bytes = pbytes;
-    return true;
+    size_t lbytes =
+        (frame->lenses != NULL && frame->lens_count > 0U) ? (size_t)frame->lens_count * sizeof(umber_lens) : 0U;
+    size_t sbytes = frame->studio != NULL ? sizeof(umber_studio) : 0U;
+    return copy_aux_blob(&dst->mats, &dst->mats_bytes, frame->materials, mbytes) &&
+           copy_aux_blob(&dst->pls, &dst->pls_bytes, frame->placements, pbytes) &&
+           copy_aux_blob(&dst->lenses, &dst->lenses_bytes, frame->lenses, lbytes) &&
+           copy_aux_blob(&dst->studio, &dst->studio_bytes, frame->studio, sbytes);
 }
 
 static bool build_frame_snapshot(ush_cpu_frame_snap *dst, const umber_frame *frame, bool text_quarter, uint32_t pw,
@@ -738,8 +768,11 @@ static void diff_frame_snaps(const ush_cpu_frame_snap *prev, const ush_cpu_frame
                              ush_cpu_damage_list *out) {
     *out = (ush_cpu_damage_list){0};
     if (prev->clear != curr->clear || prev->mats_bytes != curr->mats_bytes || prev->pls_bytes != curr->pls_bytes ||
+        prev->lenses_bytes != curr->lenses_bytes || prev->studio_bytes != curr->studio_bytes ||
         (prev->mats_bytes > 0U && memcmp(prev->mats, curr->mats, prev->mats_bytes) != 0) ||
-        (prev->pls_bytes > 0U && memcmp(prev->pls, curr->pls, prev->pls_bytes) != 0)) {
+        (prev->pls_bytes > 0U && memcmp(prev->pls, curr->pls, prev->pls_bytes) != 0) ||
+        (prev->lenses_bytes > 0U && memcmp(prev->lenses, curr->lenses, prev->lenses_bytes) != 0) ||
+        (prev->studio_bytes > 0U && memcmp(prev->studio, curr->studio, prev->studio_bytes) != 0)) {
         out->full = true;
         return;
     }
@@ -988,6 +1021,9 @@ ush_status ush_layer_cpu_target_draw_damaged(ush_layer_cpu_target *target, const
             return rst;
         }
     }
+    if (target->backdrop_cap != NULL) {
+        ush_layer_capture_check_timeout(target->backdrop_cap, 0U);
+    }
     ush_status st = sync_surface_geometry(target, NULL);
     if (st != USH_OK) {
         return st;
@@ -1068,6 +1104,7 @@ void ush_layer_cpu_target_shed(ush_layer_cpu_target *target) {
     if (target == NULL) {
         return;
     }
+    drop_backdrop_state(target);
     destroy_all_slots(target);
     invalidate_frame_state(target);
     frame_snap_free(&target->prev);
@@ -1144,10 +1181,202 @@ void ush_layer_cpu_target_stats(const ush_layer_cpu_target *target, ush_layer_cp
     *out_stats = target->stats;
 }
 
+static void on_target_backdrop_done(void *user_data, const ush_layer_capture_result *res) {
+    ush_layer_cpu_target *t = user_data;
+    t->backdrop_state = res->state;
+    t->backdrop_protocol = res->protocol;
+    if (res->state == USH_LAYER_CAPTURE_READY && t->cpu != NULL && !t->shed && res->pixels != NULL) {
+        umber_cpu_backdrop bd = {
+            .pixels = res->pixels,
+            .width = (int)res->width,
+            .height = (int)res->height,
+            .stride = res->stride,
+            .format = res->format,
+            .x = 0,
+            .y = 0,
+        };
+        if (umber_cpu_set_backdrop(t->cpu, &bd)) {
+            invalidate_frame_state(t);
+            if (t->surface != NULL) {
+                ush_layer_surface_mark_dirty(t->surface);
+            }
+        } else {
+            t->backdrop_state = USH_LAYER_CAPTURE_FAILED;
+        }
+    }
+    ush_layer_capture_fn cb = t->backdrop_cb;
+    void *ud = t->backdrop_user_data;
+    if (cb != NULL) {
+        cb(ud, res);
+    }
+}
+
+ush_status ush_layer_cpu_target_capture_backdrop_region(ush_layer_cpu_target *target,
+                                                        const ush_layer_capture_config *cfg, ush_layer_capture_fn cb,
+                                                        void *user_data) {
+    if (target == NULL || cfg == NULL) {
+        return USH_ERR_INVALID_ARG;
+    }
+    if (target->surface == NULL || target->layer == NULL || !ush_layer_has_capture(target->layer)) {
+        return USH_ERR_UNAVAILABLE;
+    }
+    if (target->shed) {
+        ush_status rst = ush_layer_cpu_target_restore(target, NULL);
+        if (rst != USH_OK) {
+            return rst;
+        }
+    }
+    ush_status gst = sync_surface_geometry(target, NULL);
+    if (gst != USH_OK) {
+        return gst;
+    }
+    if (target->backdrop_cap != NULL) {
+        ush_layer_capture_close(target->backdrop_cap);
+        target->backdrop_cap = NULL;
+    }
+    ush_layer_capture_config eff = *cfg;
+    if (eff.output_name == NULL || eff.output_name[0] == '\0') {
+        eff.output_name = ush_layer_surface_output_name(target->surface);
+    }
+    if (eff.target_width == 0U && eff.target_height == 0U) {
+        eff.target_width = target->pixel_w;
+        eff.target_height = target->pixel_h;
+    }
+    target->backdrop_cb = cb;
+    target->backdrop_user_data = user_data;
+    target->backdrop_state = USH_LAYER_CAPTURE_PENDING;
+    target->backdrop_protocol = USH_LAYER_CAPTURE_NONE;
+    ush_status st =
+        ush_layer_capture_start(target->layer, &eff, on_target_backdrop_done, target, &target->backdrop_cap);
+    if (st != USH_OK) {
+        target->backdrop_cb = NULL;
+        target->backdrop_user_data = NULL;
+        target->backdrop_state = USH_LAYER_CAPTURE_FAILED;
+        return st;
+    }
+    ush_layer_capture_result cur = {0};
+    (void)ush_layer_capture_result_get(target->backdrop_cap, &cur);
+    target->backdrop_protocol = cur.protocol;
+    return USH_OK;
+}
+
+ush_status ush_layer_cpu_target_capture_backdrop(ush_layer_cpu_target *target, uint32_t timeout_ms,
+                                                 ush_layer_capture_fn cb, void *user_data) {
+    if (target == NULL) {
+        return USH_ERR_INVALID_ARG;
+    }
+    if (target->surface == NULL || target->layer == NULL || !ush_layer_has_capture(target->layer)) {
+        return USH_ERR_UNAVAILABLE;
+    }
+    ush_layer_capture_config cfg = ush_layer_capture_config_default();
+    cfg.output_name = ush_layer_surface_output_name(target->surface);
+    cfg.timeout_ms = timeout_ms;
+    ush_layer_rect rect = {0};
+    if (ush_layer_surface_logical_rect(target->surface, &rect)) {
+        cfg.region = rect;
+    }
+    return ush_layer_cpu_target_capture_backdrop_region(target, &cfg, cb, user_data);
+}
+
+int ush_layer_cpu_target_backdrop_timeout_ms(const ush_layer_cpu_target *target, uint64_t now_ms) {
+    if (target == NULL || target->backdrop_cap == NULL) {
+        return -1;
+    }
+    return ush_layer_capture_timeout_ms(target->backdrop_cap, now_ms);
+}
+
+void ush_layer_cpu_target_check_backdrop_timeout(ush_layer_cpu_target *target, uint64_t now_ms) {
+    if (target != NULL && target->backdrop_cap != NULL) {
+        ush_layer_capture_check_timeout(target->backdrop_cap, now_ms);
+    }
+}
+
+static uint64_t cpu_mono_ms(void) {
+    struct timespec ts = {0};
+    (void)clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * UINT64_C(1000) + (uint64_t)ts.tv_nsec / UINT64_C(1000000);
+}
+
+ush_status ush_layer_cpu_target_wait_backdrop(ush_layer_cpu_target *target, uint32_t max_wait_ms) {
+    if (target == NULL) {
+        return USH_ERR_INVALID_ARG;
+    }
+    if (target->backdrop_state == USH_LAYER_CAPTURE_READY) {
+        return USH_OK;
+    }
+    if (target->backdrop_cap == NULL || target->layer == NULL || target->backdrop_state != USH_LAYER_CAPTURE_PENDING) {
+        return USH_ERR_UNAVAILABLE;
+    }
+    uint64_t deadline = cpu_mono_ms() + (uint64_t)max_wait_ms;
+    while (target->backdrop_cap != NULL && target->backdrop_state == USH_LAYER_CAPTURE_PENDING) {
+        uint64_t now = cpu_mono_ms();
+        ush_layer_capture_check_timeout(target->backdrop_cap, now);
+        if (target->backdrop_state != USH_LAYER_CAPTURE_PENDING) {
+            break;
+        }
+        int cap_rem = ush_layer_capture_timeout_ms(target->backdrop_cap, now);
+        int wait_rem = now >= deadline ? 0 : (int)(deadline - now);
+        int step = (cap_rem >= 0 && cap_rem < wait_rem) ? cap_rem : wait_rem;
+        if (ush_layer_prepare_read(target->layer) == USH_OK) {
+            if (ush_layer_flush(target->layer) == USH_ERR_IO) {
+                ush_layer_cancel_read(target->layer);
+                return USH_ERR_IO;
+            }
+            struct pollfd pfd = {.fd = ush_layer_display_fd(target->layer), .events = POLLIN};
+            int pr = poll(&pfd, 1U, step);
+            if (pr > 0) {
+                if (ush_layer_read_events(target->layer) != USH_OK) {
+                    return USH_ERR_IO;
+                }
+            } else {
+                ush_layer_cancel_read(target->layer);
+                if (pr < 0 && errno != EINTR) {
+                    return USH_ERR_IO;
+                }
+            }
+        }
+        if (ush_layer_dispatch(target->layer) != USH_OK) {
+            return USH_ERR_IO;
+        }
+        if (target->backdrop_state == USH_LAYER_CAPTURE_PENDING && cpu_mono_ms() >= deadline) {
+            ush_layer_capture_check_timeout(target->backdrop_cap, cpu_mono_ms());
+            break;
+        }
+    }
+    if (target->backdrop_state == USH_LAYER_CAPTURE_READY) {
+        return USH_OK;
+    }
+    if (target->backdrop_state == USH_LAYER_CAPTURE_PENDING || target->backdrop_state == USH_LAYER_CAPTURE_TIMED_OUT) {
+        return USH_ERR_TIMEOUT;
+    }
+    return USH_ERR_IO;
+}
+
+ush_layer_capture_state ush_layer_cpu_target_backdrop_state(const ush_layer_cpu_target *target) {
+    return target != NULL ? target->backdrop_state : USH_LAYER_CAPTURE_IDLE;
+}
+
+ush_layer_capture_protocol ush_layer_cpu_target_backdrop_protocol(const ush_layer_cpu_target *target) {
+    return target != NULL ? target->backdrop_protocol : USH_LAYER_CAPTURE_NONE;
+}
+
+bool ush_layer_cpu_target_has_backdrop(const ush_layer_cpu_target *target) {
+    return target != NULL && target->cpu != NULL && !target->shed && umber_cpu_has_backdrop(target->cpu);
+}
+
+void ush_layer_cpu_target_clear_backdrop(ush_layer_cpu_target *target) {
+    if (target == NULL) {
+        return;
+    }
+    drop_backdrop_state(target);
+    invalidate_frame_state(target);
+}
+
 void ush_layer_cpu_target_close(ush_layer_cpu_target *target) {
     if (target == NULL) {
         return;
     }
+    drop_backdrop_state(target);
     destroy_all_slots(target);
     unlink_from_surface(target);
     frame_snap_free(&target->prev);

@@ -56,6 +56,9 @@ static void test_defaults_and_null_guards(void) {
     assert(ush_layer_display_fd(NULL) == -1);
     assert(!ush_layer_has_shell(NULL));
     assert(!ush_layer_has_subcompositor(NULL));
+    ush_layer_surface *no_child = NULL;
+    assert(ush_layer_child_open(NULL, 0, 0, 10U, 10U, &no_child) == USH_ERR_INVALID_ARG);
+    assert(ush_layer_surface_parent(NULL) == NULL);
     assert(!ush_layer_has_shm(NULL));
     assert(!ush_layer_has_keyboard(NULL));
     assert(!ush_layer_has_cursor_shape(NULL));
@@ -249,6 +252,29 @@ static void test_live_wayland_layer_and_strips(void) {
         assert(ush_layer_surface_commit(surf) == USH_OK);
         assert(ush_layer_roundtrip(layer) == USH_OK);
         ush_layer_strip_close(strip);
+
+        /* A child surface sits outside the parent's box, moves and resizes through request_geometry,
+         * and closes with its parent's surfaces intact. */
+        ush_layer_surface *child = NULL;
+        assert(ush_layer_child_open(surf, 4, -40, 30U, 36U, &child) == USH_OK);
+        assert(ush_layer_surface_parent(child) == surf);
+        assert(ush_layer_surface_is_configured(child));
+        ush_layer_surface *grandchild = NULL;
+        assert(ush_layer_child_open(child, 0, 0, 4U, 4U, &grandchild) == USH_ERR_INVALID_ARG);
+        assert(ush_layer_surface_request_geometry(child, 6, -44, 30U, 36U) == USH_OK);
+        ush_layer_geometry cg = {0};
+        assert(ush_layer_surface_applied_geometry(child, &cg));
+        assert(cg.margins.left == 6 && cg.margins.top == -44 && cg.width == 30U && cg.height == 36U);
+        assert(ush_layer_surface_request_geometry(child, 6, -60, 30U, 52U) == USH_OK);
+        assert(!ush_layer_surface_geometry_pending(child));
+        assert(ush_layer_surface_applied_geometry(child, &cg));
+        assert(cg.height == 52U && cg.margins.top == -60);
+        assert(ush_layer_surface_scale_num(child) == ush_layer_surface_scale_num(surf));
+        assert(ush_layer_surface_commit(surf) == USH_OK);
+        assert(ush_layer_roundtrip(layer) == USH_OK);
+        ush_layer_surface_close(child);
+        assert(ush_layer_surface_commit(surf) == USH_OK);
+        assert(ush_layer_roundtrip(layer) == USH_OK);
     }
 
     ush_layer_surface_close(surf);

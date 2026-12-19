@@ -460,6 +460,8 @@ struct ush_layer_surface {
     ush_layer_output *configured_output;
     ush_layer_entered *entered;
     ush_layer_cpu_target *cpu_targets;
+    ush_layer_surface *parent; /* set for a child surface (synchronized wl_subsurface) */
+    void *child_subsurface;
 };
 
 struct ush_layer_strip {

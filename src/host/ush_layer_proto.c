@@ -486,9 +486,18 @@ ush_layer_surface *ush_layer_internal_find_surface_by_wl(const ush_layer *layer,
 }
 
 static void emit_pointer(const ush_layer *layer, const ush_layer_pointer_event *ev) {
-    if (layer->pointer_fn != NULL && ev->surface != NULL) {
-        layer->pointer_fn(layer->pointer_user_data, ev);
+    if (layer->pointer_fn == NULL || ev->surface == NULL) {
+        return;
     }
+    if (ev->surface->parent != NULL) {
+        ush_layer_pointer_event pe = *ev;
+        pe.surface = ev->surface->parent;
+        pe.x += (double)ev->surface->applied_geom.margins.left;
+        pe.y += (double)ev->surface->applied_geom.margins.top;
+        layer->pointer_fn(layer->pointer_user_data, &pe);
+        return;
+    }
+    layer->pointer_fn(layer->pointer_user_data, ev);
 }
 
 static void on_ptr_enter(void *data, void *pointer, uint32_t serial, void *surface, int32_t sx, int32_t sy) {

@@ -356,6 +356,12 @@ ush_status ush_layer_surface_request_geometry(ush_layer_surface *surface, int32_
 bool ush_layer_surface_applied_geometry(const ush_layer_surface *surface, ush_layer_geometry *out);
 bool ush_layer_surface_pending_geometry(const ush_layer_surface *surface, ush_layer_geometry *out);
 bool ush_layer_surface_geometry_pending(const ush_layer_surface *surface);
+/* Child surface: a synchronized wl_subsurface of a layer surface, placed at X,Y in the parent's
+ * coordinates; its commits show with the parent's next commit. request_geometry moves (margins
+ * left/top) and resizes it. Pointer events over it arrive as events on the parent, translated. */
+ush_status ush_layer_child_open(ush_layer_surface *parent, int32_t x, int32_t y, uint32_t width, uint32_t height,
+                                ush_layer_surface **out);
+ush_layer_surface *ush_layer_surface_parent(const ush_layer_surface *surface);
 ush_status ush_layer_surface_set_anchor(ush_layer_surface *surface, uint32_t anchor);
 ush_status ush_layer_surface_set_keyboard_interactivity(ush_layer_surface *surface, ush_layer_keyboard mode);
 ush_status ush_layer_surface_set_input_region(ush_layer_surface *surface, ush_layer_input_mode mode,

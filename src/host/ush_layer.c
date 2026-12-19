@@ -638,12 +638,82 @@ ush_status ush_layer_surface_open(ush_layer *layer, const ush_layer_surface_conf
     return USH_OK;
 }
 
+ush_status ush_layer_child_open(ush_layer_surface *parent, int32_t x, int32_t y, uint32_t width, uint32_t height,
+                                ush_layer_surface **out) {
+    if (parent == NULL || out == NULL || parent->wl_surface == NULL || parent->parent != NULL || width == 0U ||
+        height == 0U) {
+        return USH_ERR_INVALID_ARG;
+    }
+    ush_layer *layer = parent->layer;
+    if (!ush_layer_has_subcompositor(layer)) {
+        return USH_ERR_UNAVAILABLE;
+    }
+    ush_layer_surface *s = calloc(1U, sizeof *s);
+    if (s == NULL) {
+        return USH_ERR_NO_MEMORY;
+    }
+    s->layer = layer;
+    s->parent = parent;
+    s->anchor = USH_LAYER_ANCHOR_TOP | USH_LAYER_ANCHOR_LEFT;
+    s->client_sized = true;
+    s->configured = true;
+    s->requested_w = width;
+    s->requested_h = height;
+    s->configured_w = width;
+    s->configured_h = height;
+    s->margins = (ush_layer_margins){.top = y, .left = x};
+    s->applied_geom = (ush_layer_geometry){.margins = s->margins, .width = width, .height = height};
+    s->pending_geom = s->applied_geom;
+
+    const ush_wl_api *wl = &layer->wl;
+    uint32_t cver = wl->proxy_get_version(layer->compositor);
+    s->wl_surface =
+        wl->proxy_marshal_flags(layer->compositor, USH_WL_COMPOSITOR_CREATE_SURFACE, wl->surface_iface, cver, 0U, NULL);
+    if (s->wl_surface == NULL || ush_layer_internal_add_listener(wl, s->wl_surface, &layer->surface_cb, s) < 0) {
+        ush_layer_surface_close(s);
+        return USH_ERR_IO;
+    }
+    s->child_subsurface =
+        wl->proxy_marshal_flags(layer->subcompositor, USH_WL_SUBCOMPOSITOR_GET_SUBSURFACE, wl->subsurface_iface, 1U, 0U,
+                                NULL, s->wl_surface, parent->wl_surface);
+    if (s->child_subsurface == NULL) {
+        ush_layer_surface_close(s);
+        return USH_ERR_IO;
+    }
+    (void)wl->proxy_marshal_flags(s->child_subsurface, USH_WL_SUBSURFACE_SET_SYNC, NULL, 1U, 0U);
+    (void)wl->proxy_marshal_flags(s->child_subsurface, USH_WL_SUBSURFACE_SET_POSITION, NULL, 1U, 0U, x, y);
+    if (layer->frac_mgr != NULL && layer->viewporter != NULL) {
+        s->viewport = wl->proxy_marshal_flags(layer->viewporter, USH_WP_VIEWPORTER_GET_VIEWPORT, &layer->proto.vp_iface,
+                                              1U, 0U, NULL, s->wl_surface);
+        if (s->viewport == NULL) {
+            ush_layer_surface_close(s);
+            return USH_ERR_NO_MEMORY;
+        }
+    }
+    s->next = layer->surfaces;
+    layer->surfaces = s;
+    *out = s;
+    return USH_OK;
+}
+
+ush_layer_surface *ush_layer_surface_parent(const ush_layer_surface *surface) {
+    return surface != NULL ? surface->parent : NULL;
+}
+
 void ush_layer_surface_close(ush_layer_surface *surface) {
     if (surface == NULL) {
         return;
     }
     ush_layer *layer = surface->layer;
     const ush_wl_api *wl = &layer->wl;
+    for (ush_layer_surface *c = layer->surfaces; c != NULL;) {
+        ush_layer_surface *next = c->next;
+        if (c->parent == surface) {
+            ush_layer_surface_close(c);
+            next = layer->surfaces;
+        }
+        c = next;
+    }
     if (layer->pointer_focus == surface) {
         layer->pointer_focus = NULL;
     }
@@ -670,6 +740,10 @@ void ush_layer_surface_close(ush_layer_surface *surface) {
     if (surface->zwlr_surface != NULL) {
         (void)wl->proxy_marshal_flags(surface->zwlr_surface, USH_ZWLR_SURFACE_DESTROY, NULL,
                                       wl->proxy_get_version(surface->zwlr_surface), USH_WL_MARSHAL_FLAG_DESTROY);
+    }
+    if (surface->child_subsurface != NULL) {
+        (void)wl->proxy_marshal_flags(surface->child_subsurface, USH_WL_SUBSURFACE_DESTROY, NULL, 1U,
+                                      USH_WL_MARSHAL_FLAG_DESTROY);
     }
     if (surface->wl_surface != NULL) {
         (void)wl->proxy_marshal_flags(surface->wl_surface, USH_WL_SURFACE_DESTROY, NULL,
@@ -714,6 +788,9 @@ void ush_layer_surface_clear_dirty(ush_layer_surface *surface) {
 uint32_t ush_layer_surface_scale_num(const ush_layer_surface *surface) {
     if (surface == NULL) {
         return (uint32_t)USH_LAYER_SCALE_UNIT;
+    }
+    if (surface->parent != NULL) {
+        return ush_layer_surface_scale_num(surface->parent);
     }
     if (surface->fractional_scale != 0U) {
         return surface->fractional_scale;
@@ -948,6 +1025,14 @@ ush_status ush_layer_surface_set_size(ush_layer_surface *surface, uint32_t width
 static void send_size_and_margin(ush_layer_surface *surface, const ush_layer_geometry *from,
                                  const ush_layer_geometry *to) {
     const ush_wl_api *wl = &surface->layer->wl;
+    if (surface->child_subsurface != NULL) {
+        if (!margins_equal(to->margins, from->margins)) {
+            (void)wl->proxy_marshal_flags(surface->child_subsurface, USH_WL_SUBSURFACE_SET_POSITION, NULL, 1U, 0U,
+                                          to->margins.left, to->margins.top);
+        }
+        surface->margins = to->margins;
+        return;
+    }
     uint32_t lver = wl->proxy_get_version(surface->zwlr_surface);
     if (to->width != from->width || to->height != from->height) {
         (void)wl->proxy_marshal_flags(surface->zwlr_surface, USH_ZWLR_SURFACE_SET_SIZE, NULL, lver, 0U, to->width,
@@ -962,8 +1047,8 @@ static void send_size_and_margin(ush_layer_surface *surface, const ush_layer_geo
 
 ush_status ush_layer_surface_request_geometry(ush_layer_surface *surface, int32_t left, int32_t top, uint32_t width,
                                               uint32_t height) {
-    if (surface == NULL || surface->zwlr_surface == NULL || surface->wl_surface == NULL ||
-        !valid_size_for_anchor(surface->anchor, width, height)) {
+    if (surface == NULL || (surface->zwlr_surface == NULL && surface->child_subsurface == NULL) ||
+        surface->wl_surface == NULL || !valid_size_for_anchor(surface->anchor, width, height)) {
         return USH_ERR_INVALID_ARG;
     }
     const ush_wl_api *wl = &surface->layer->wl;
@@ -1027,7 +1112,7 @@ bool ush_layer_internal_surface_needs_commit(const ush_layer_surface *surface) {
 
 void ush_layer_internal_surface_stage_present(ush_layer_surface *surface, uint32_t logical_w, uint32_t logical_h,
                                               uint32_t scale_num) {
-    if (surface == NULL || surface->zwlr_surface == NULL) {
+    if (surface == NULL || surface->wl_surface == NULL) {
         return;
     }
     const ush_wl_api *wl = &surface->layer->wl;

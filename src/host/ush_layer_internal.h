@@ -450,12 +450,8 @@ struct ush_layer_surface {
     ush_layer_margins margins;
     ush_layer_geometry applied_geom;
     ush_layer_geometry pending_geom;
-    bool has_pending_geom;
-    uint32_t pending_size_requests;
-    bool has_pending_ack;
-    uint32_t pending_ack_serial;
-    bool has_pending_margin;
-    ush_layer_margins pending_margins;
+    bool has_pending_geom; /* pending_geom awaits the draw that presents it */
+    bool client_sized; /* size comes from request_geometry, not from configure */
     uint32_t fractional_scale;
     int32_t preferred_scale;
     bool configured;

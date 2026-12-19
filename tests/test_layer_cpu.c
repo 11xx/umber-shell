@@ -1019,7 +1019,7 @@ static void mock_trigger_configure(mock_compositor *mc, uint32_t serial, uint32_
     mock_wake(mc);
 }
 
-static void test_atomic_geometry_delayed_configure(mock_compositor *mc) {
+static void test_geometry_presents_in_one_commit(mock_compositor *mc) {
     pthread_mutex_lock(&mc->mu);
     mc->delay_configure = true;
     mc->all_commit_count = 0;
@@ -1057,7 +1057,7 @@ static void test_atomic_geometry_delayed_configure(mock_compositor *mc) {
     assert(ag.margins.left == 100 && ag.margins.top == 200 && ag.width == 120U && ag.height == 80U);
     assert(!ush_layer_surface_geometry_pending(surf));
 
-    /* Margin-only move (drag): applies immediately without waiting for configure. */
+    /* A move of the same size commits at once, keeping the presented buffer. */
     assert(ush_layer_surface_request_geometry(surf, 140, 210, 120U, 80U) == USH_OK);
     assert(ush_layer_roundtrip(layer) == USH_OK);
     assert(!ush_layer_surface_geometry_pending(surf));
@@ -1065,69 +1065,62 @@ static void test_atomic_geometry_delayed_configure(mock_compositor *mc) {
     assert(ag.margins.left == 140 && ag.margins.top == 210);
     assert(mc->committed_margin_l == 140 && mc->committed_margin_t == 210);
 
-    /* Grow upward (e.g. dropdown opens above): set_size commits alone; margin & viewport stay old. */
+    /* A resize sends nothing until the draw that presents it. */
     int log_start = mc->all_commit_count;
     assert(ush_layer_surface_request_geometry(surf, 140, 60, 120U, 230U) == USH_OK);
     assert(ush_layer_roundtrip(layer) == USH_OK);
+    assert(mc->all_commit_count == log_start);
     assert(ush_layer_surface_geometry_pending(surf));
     assert(ush_layer_surface_applied_geometry(surf, &ag));
-    assert(ag.margins.left == 140 && ag.margins.top == 210 && ag.width == 120U && ag.height == 80U);
+    assert(ag.margins.top == 210 && ag.height == 80U);
     assert(ush_layer_surface_pending_geometry(surf, &pg));
-    assert(pg.margins.left == 140 && pg.margins.top == 60 && pg.width == 120U && pg.height == 230U);
-    assert(mc->committed_margin_t == 210 && mc->viewport_dst_h == 80 && mc->last_buf_h == 80);
+    assert(pg.margins.top == 60 && pg.height == 230U);
 
-    /* Drawing while configure is delayed must still use applied geometry (120x80, top=210). */
-    c1.colour = RGBA(50, 90, 170, 255);
-    assert(ush_layer_cpu_target_draw(target, &fr1) == USH_OK);
-    assert(ush_layer_roundtrip(layer) == USH_OK);
-    assert(mc->committed_margin_t == 210 && mc->viewport_dst_h == 80 && mc->last_buf_h == 80);
-
-    /* Compositor sends delayed configure; unrelated empty commit before draw must NOT leak new margin. */
-    mock_trigger_configure(mc, 10U, 120U, 230U);
-    assert(ush_layer_roundtrip(layer) == USH_OK);
-    assert(!ush_layer_surface_geometry_pending(surf));
-    assert(ush_layer_surface_applied_geometry(surf, &ag));
-    assert(ag.margins.top == 60 && ag.width == 120U && ag.height == 230U);
-    assert(ush_layer_surface_commit(surf) == USH_OK);
-    assert(ush_layer_roundtrip(layer) == USH_OK);
-    assert(mc->committed_margin_t == 210 && mc->viewport_dst_h == 80 && mc->last_buf_h == 80);
-
-    /* Drawing the new size atomically commits margin, ack_configure, viewport, and 120x230 buffer. */
+    /* The draw presents size, margin, viewport and the new buffer together, with the configure
+     * still withheld by the compositor. */
     umber_command c2 = {
         .kind = UMBER_FILL, .x = 0.0f, .y = 0.0f, .w = 120.0f, .h = 230.0f, .colour = RGBA(80, 160, 80, 255)};
     umber_frame fr2 = {.commands = &c2, .count = 1U, .clear = RGBA(0, 0, 0, 0)};
     assert(ush_layer_cpu_target_draw(target, &fr2) == USH_OK);
     assert(ush_layer_roundtrip(layer) == USH_OK);
+    assert(!ush_layer_surface_geometry_pending(surf));
     assert(mc->committed_margin_t == 60 && mc->viewport_dst_h == 230 && mc->last_buf_h == 230);
-    assert(mc->commits[mc->all_commit_count - 1].acked_serial == 10U);
+    assert(mc->commits[mc->all_commit_count - 1].set_size_h == 230U);
 
-    /* Shrink back down with rapid double resize: stale configure (120x160) is ignored until 120x80 arrives. */
-    assert(ush_layer_surface_request_geometry(surf, 140, 130, 120U, 160U) == USH_OK);
-    assert(ush_layer_surface_request_geometry(surf, 140, 210, 120U, 80U) == USH_OK);
+    /* A late configure for the size already presented changes nothing on screen. */
+    mock_trigger_configure(mc, 10U, 120U, 230U);
     assert(ush_layer_roundtrip(layer) == USH_OK);
+    assert(ush_layer_surface_applied_geometry(surf, &ag));
+    assert(ag.margins.top == 60 && ag.height == 230U);
+
+    /* Rapid resizes collapse into the last request; each draw presents a consistent frame even
+     * while configures arrive late and out of step. */
+    assert(ush_layer_surface_request_geometry(surf, 140, 130, 120U, 160U) == USH_OK);
+    assert(ush_layer_surface_request_geometry(surf, 140, 170, 120U, 120U) == USH_OK);
     mock_trigger_configure(mc, 11U, 120U, 160U);
     assert(ush_layer_roundtrip(layer) == USH_OK);
-    assert(ush_layer_surface_geometry_pending(surf));
-    assert(ush_layer_surface_applied_geometry(surf, &ag));
-    assert(ag.height == 230U && ag.margins.top == 60);
-
-    mock_trigger_configure(mc, 12U, 120U, 80U);
+    umber_command c3 = {
+        .kind = UMBER_FILL, .x = 0.0f, .y = 0.0f, .w = 120.0f, .h = 120.0f, .colour = RGBA(90, 60, 160, 255)};
+    umber_frame fr3 = {.commands = &c3, .count = 1U, .clear = RGBA(0, 0, 0, 0)};
+    assert(ush_layer_cpu_target_draw(target, &fr3) == USH_OK);
     assert(ush_layer_roundtrip(layer) == USH_OK);
-    assert(!ush_layer_surface_geometry_pending(surf));
-    assert(ush_layer_surface_applied_geometry(surf, &ag));
-    assert(ag.height == 80U && ag.margins.top == 210);
+    assert(mc->committed_margin_t == 170 && mc->viewport_dst_h == 120 && mc->last_buf_h == 120);
+    assert(ush_layer_surface_request_geometry(surf, 140, 210, 120U, 80U) == USH_OK);
     assert(ush_layer_cpu_target_draw(target, &fr1) == USH_OK);
     assert(ush_layer_roundtrip(layer) == USH_OK);
     assert(mc->committed_margin_t == 210 && mc->viewport_dst_h == 80 && mc->last_buf_h == 80);
 
-    /* Audit every commit during grow + shrink: never pair new margin or viewport with old buffer. */
+    /* Every commit pairs one geometry with a buffer of that size. */
     for (int i = log_start; i < mc->all_commit_count; i++) {
         mock_commit_rec r = mc->commits[i];
         assert(r.eff_buf_h == r.vp_h);
+        assert((int)r.set_size_h == r.eff_buf_h);
         if (r.eff_buf_h == 80) {
             assert(r.margin_t == 210);
         } else if (r.eff_buf_h == 230) {
             assert(r.margin_t == 60);
+        } else if (r.eff_buf_h == 120) {
+            assert(r.margin_t == 170);
         } else {
             assert(0 && "unexpected buffer height");
         }
@@ -1148,7 +1141,7 @@ int main(void) {
     test_buffer_reuse_release_and_scale(&mc);
     test_damage_and_buffer_age(&mc);
     test_shed_restore_and_measure(&mc);
-    test_atomic_geometry_delayed_configure(&mc);
+    test_geometry_presents_in_one_commit(&mc);
     mock_stop(&mc);
     puts("test_layer_cpu: OK");
     return 0;

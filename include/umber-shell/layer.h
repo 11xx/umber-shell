@@ -348,8 +348,9 @@ bool ush_layer_output_info_at(const ush_layer *layer, size_t index, ush_layer_ou
 
 ush_status ush_layer_surface_set_margin(ush_layer_surface *surface, ush_layer_margins margins);
 ush_status ush_layer_surface_set_size(ush_layer_surface *surface, uint32_t width, uint32_t height);
-/* Requests a double-buffered geometry change for TOP|LEFT anchored surfaces. Margin-only moves
- * apply immediately; size changes commit set_size alone and pair margin, ack and buffer on draw. */
+/* TOP|LEFT client-sized geometry: a same-size move commits at once; other changes wait for the
+ * next CPU target draw, which commits size, margin, viewport and new buffer together. Applied is
+ * the last presented geometry, pending the next one; geometry_pending reports a draw is owed. */
 ush_status ush_layer_surface_request_geometry(ush_layer_surface *surface, int32_t left, int32_t top, uint32_t width,
                                               uint32_t height);
 bool ush_layer_surface_applied_geometry(const ush_layer_surface *surface, ush_layer_geometry *out);

@@ -462,6 +462,12 @@ struct ush_layer_surface {
     ush_layer_cpu_target *cpu_targets;
     ush_layer_surface *parent; /* set for a child surface (synchronized wl_subsurface) */
     void *child_subsurface;
+    bool has_umber_target;
+    size_t strip_count;
+    void *strip_parent_buf;
+    bool strip_parent_attached;
+    uint32_t strip_parent_dst_w;
+    uint32_t strip_parent_dst_h;
 };
 
 struct ush_layer_strip {
@@ -474,6 +480,7 @@ struct ush_layer_strip {
     uint32_t buf_h;
     uint32_t argb;
     ush_layer_strip_spec spec;
+    bool counted;
 };
 
 bool ush_layer_internal_load_wl(ush_wl_api *wl);

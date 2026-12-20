@@ -1,4 +1,4 @@
-#define _POSIX_C_SOURCE 200809L
+#define _GNU_SOURCE
 
 #include <umber-shell/layer.h>
 
@@ -6,6 +6,15 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#ifdef USH_HAVE_WAYLAND_SERVER
+#include <poll.h>
+#include <pthread.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <wayland-server-core.h>
+#include <wayland-server-protocol.h>
+#endif
 
 static void test_math_helpers(void) {
     assert(ush_layer_scale_pixels(0U, 120U) == 0U);
@@ -281,9 +290,925 @@ static void test_live_wayland_layer_and_strips(void) {
     ush_layer_close(layer);
 }
 
+#ifdef USH_HAVE_WAYLAND_SERVER
+enum {
+    MOCK_MAX_BUFS = 64,
+    MOCK_MAX_SURFS = 16,
+};
+
+typedef struct mock_strip_server mock_strip_server;
+
+typedef struct mock_buf_track {
+    struct wl_resource *res;
+    struct wl_listener destroy_listener;
+    mock_strip_server *ms;
+} mock_buf_track;
+
+typedef struct mock_surf_state {
+    struct wl_resource *res;
+    mock_strip_server *ms;
+    bool is_parent;
+    bool is_subsurface;
+    bool is_sync;
+    struct wl_resource *attached_buf;
+    int pending_vp_w;
+    int pending_vp_h;
+    int vp_w;
+    int vp_h;
+    int attach_count;
+    int commit_count;
+    bool last_commit_had_buf;
+    int last_buf_w;
+    int last_buf_h;
+    uint32_t last_buf_fmt;
+    uint32_t last_pixel0;
+} mock_surf_state;
+
+struct mock_strip_server {
+    struct wl_display *dpy;
+    struct wl_event_loop *loop;
+    char runtime_dir[64];
+    char socket_name[64];
+    char saved_xdg[256];
+    bool had_xdg;
+    int wake_pipe[2];
+    pthread_t thread;
+    pthread_mutex_t mu;
+    bool running;
+
+    bool expose_viewporter;
+    bool expose_frac_mgr;
+    bool delay_configure;
+    bool pending_send_configure;
+    uint32_t pending_conf_serial;
+    uint32_t pending_conf_w;
+    uint32_t pending_conf_h;
+
+    struct wl_resource *lsurf_res;
+    mock_surf_state *parent;
+    uint32_t acked_serial;
+    int subsurface_count;
+    int sync_count;
+
+    mock_surf_state surfs[MOCK_MAX_SURFS];
+    int surf_count;
+    mock_buf_track bufs[MOCK_MAX_BUFS];
+    int buf_seen;
+    int buf_destroyed;
+};
+
+static const struct wl_interface mock_lsurf_iface;
+static const struct wl_interface mock_vp_iface;
+static const struct wl_interface mock_frac_iface;
+
+static const struct wl_interface *mock_shell_types[] = {
+    &mock_lsurf_iface, &wl_surface_interface, &wl_output_interface, NULL, NULL,
+};
+static const struct wl_message mock_shell_reqs[] = {
+    {"get_layer_surface", "no?ous", mock_shell_types},
+    {"destroy", "3", NULL},
+};
+static const struct wl_interface mock_shell_iface = {
+    "zwlr_layer_shell_v1", 4, 2, mock_shell_reqs, 0, NULL,
+};
+
+static const struct wl_interface *mock_null_types[] = {NULL, NULL, NULL, NULL};
+static const struct wl_message mock_lsurf_reqs[] = {
+    {"set_size", "uu", mock_null_types},
+    {"set_anchor", "u", mock_null_types},
+    {"set_exclusive_zone", "i", mock_null_types},
+    {"set_margin", "iiii", mock_null_types},
+    {"set_keyboard_interactivity", "u", mock_null_types},
+    {"get_popup", "o", mock_null_types},
+    {"ack_configure", "u", mock_null_types},
+    {"destroy", "", NULL},
+    {"set_layer", "2u", mock_null_types},
+};
+static const struct wl_message mock_lsurf_evts[] = {
+    {"configure", "uuu", mock_null_types},
+    {"closed", "", NULL},
+};
+static const struct wl_interface mock_lsurf_iface = {
+    "zwlr_layer_surface_v1", 4, 9, mock_lsurf_reqs, 2, mock_lsurf_evts,
+};
+
+static const struct wl_interface *mock_vp_mgr_types[] = {&mock_vp_iface, &wl_surface_interface};
+static const struct wl_message mock_vp_mgr_reqs[] = {
+    {"destroy", "", NULL},
+    {"get_viewport", "no", mock_vp_mgr_types},
+};
+static const struct wl_interface mock_vp_mgr_iface = {
+    "wp_viewporter", 1, 2, mock_vp_mgr_reqs, 0, NULL,
+};
+
+static const struct wl_message mock_vp_reqs[] = {
+    {"destroy", "", NULL},
+    {"set_source", "ffff", mock_null_types},
+    {"set_destination", "ii", mock_null_types},
+};
+static const struct wl_interface mock_vp_iface = {
+    "wp_viewport", 1, 3, mock_vp_reqs, 0, NULL,
+};
+
+static const struct wl_interface *mock_frac_mgr_types[] = {&mock_frac_iface, &wl_surface_interface};
+static const struct wl_message mock_frac_mgr_reqs[] = {
+    {"destroy", "", NULL},
+    {"get_fractional_scale", "no", mock_frac_mgr_types},
+};
+static const struct wl_interface mock_frac_mgr_iface = {
+    "wp_fractional_scale_manager_v1", 1, 2, mock_frac_mgr_reqs, 0, NULL,
+};
+
+static const struct wl_message mock_frac_reqs[] = {
+    {"destroy", "", NULL},
+};
+static const struct wl_message mock_frac_evts[] = {
+    {"preferred_scale", "u", mock_null_types},
+};
+static const struct wl_interface mock_frac_iface = {
+    "wp_fractional_scale_v1", 1, 1, mock_frac_reqs, 1, mock_frac_evts,
+};
+
+static void on_mock_buf_destroy(struct wl_listener *listener, void *data) {
+    (void)data;
+    mock_buf_track *bt = wl_container_of(listener, bt, destroy_listener);
+    mock_strip_server *ms = bt->ms;
+    wl_list_remove(&bt->destroy_listener.link);
+    bt->res = NULL;
+    pthread_mutex_lock(&ms->mu);
+    ms->buf_destroyed++;
+    pthread_mutex_unlock(&ms->mu);
+}
+
+static void track_mock_buf(mock_strip_server *ms, struct wl_resource *buf) {
+    if (buf == NULL) {
+        return;
+    }
+    for (int i = 0; i < ms->buf_seen; i++) {
+        if (ms->bufs[i].res == buf) {
+            return;
+        }
+    }
+    assert(ms->buf_seen < MOCK_MAX_BUFS);
+    mock_buf_track *bt = &ms->bufs[ms->buf_seen++];
+    bt->res = buf;
+    bt->ms = ms;
+    bt->destroy_listener.notify = on_mock_buf_destroy;
+    wl_resource_add_destroy_listener(buf, &bt->destroy_listener);
+}
+
+static void mock_region_destroy(struct wl_client *client, struct wl_resource *res) {
+    (void)client;
+    wl_resource_destroy(res);
+}
+
+static void mock_region_add(struct wl_client *client, struct wl_resource *res, int32_t x, int32_t y, int32_t w,
+                            int32_t h) {
+    (void)client;
+    (void)res;
+    (void)x;
+    (void)y;
+    (void)w;
+    (void)h;
+}
+
+static void mock_region_subtract(struct wl_client *client, struct wl_resource *res, int32_t x, int32_t y, int32_t w,
+                                 int32_t h) {
+    (void)client;
+    (void)res;
+    (void)x;
+    (void)y;
+    (void)w;
+    (void)h;
+}
+
+static const struct wl_region_interface mock_region_impl = {
+    .destroy = mock_region_destroy,
+    .add = mock_region_add,
+    .subtract = mock_region_subtract,
+};
+
+static void mock_surf_destroy(struct wl_client *client, struct wl_resource *res) {
+    (void)client;
+    wl_resource_destroy(res);
+}
+
+static void mock_surf_attach(struct wl_client *client, struct wl_resource *res, struct wl_resource *buf, int32_t x,
+                             int32_t y) {
+    (void)client;
+    (void)x;
+    (void)y;
+    mock_surf_state *ss = wl_resource_get_user_data(res);
+    mock_strip_server *ms = ss->ms;
+    pthread_mutex_lock(&ms->mu);
+    ss->attached_buf = buf;
+    if (buf != NULL) {
+        ss->attach_count++;
+        track_mock_buf(ms, buf);
+    }
+    pthread_mutex_unlock(&ms->mu);
+}
+
+static void mock_surf_damage(struct wl_client *client, struct wl_resource *res, int32_t x, int32_t y, int32_t w,
+                             int32_t h) {
+    (void)client;
+    (void)res;
+    (void)x;
+    (void)y;
+    (void)w;
+    (void)h;
+}
+
+static void mock_surf_frame(struct wl_client *client, struct wl_resource *res, uint32_t cb) {
+    (void)res;
+    struct wl_resource *r = wl_resource_create(client, &wl_callback_interface, 1, cb);
+    wl_callback_send_done(r, 1U);
+    wl_resource_destroy(r);
+}
+
+static void mock_surf_set_opaque(struct wl_client *client, struct wl_resource *res, struct wl_resource *reg) {
+    (void)client;
+    (void)res;
+    (void)reg;
+}
+
+static void mock_surf_set_input(struct wl_client *client, struct wl_resource *res, struct wl_resource *reg) {
+    (void)client;
+    (void)res;
+    (void)reg;
+}
+
+static void mock_surf_commit(struct wl_client *client, struct wl_resource *res) {
+    (void)client;
+    mock_surf_state *ss = wl_resource_get_user_data(res);
+    mock_strip_server *ms = ss->ms;
+    pthread_mutex_lock(&ms->mu);
+    ss->commit_count++;
+    ss->last_commit_had_buf = ss->attached_buf != NULL;
+    if (ss->attached_buf != NULL) {
+        struct wl_shm_buffer *sb = wl_shm_buffer_get(ss->attached_buf);
+        if (sb != NULL) {
+            wl_shm_buffer_begin_access(sb);
+            ss->last_buf_w = wl_shm_buffer_get_width(sb);
+            ss->last_buf_h = wl_shm_buffer_get_height(sb);
+            ss->last_buf_fmt = wl_shm_buffer_get_format(sb);
+            const uint32_t *px = wl_shm_buffer_get_data(sb);
+            ss->last_pixel0 = px != NULL ? px[0] : 0xDEADBEEFU;
+            wl_shm_buffer_end_access(sb);
+        }
+        wl_buffer_send_release(ss->attached_buf);
+        ss->attached_buf = NULL;
+    }
+    ss->vp_w = ss->pending_vp_w;
+    ss->vp_h = ss->pending_vp_h;
+    pthread_mutex_unlock(&ms->mu);
+}
+
+static void mock_surf_set_transform(struct wl_client *client, struct wl_resource *res, int32_t t) {
+    (void)client;
+    (void)res;
+    (void)t;
+}
+
+static void mock_surf_set_scale(struct wl_client *client, struct wl_resource *res, int32_t s) {
+    (void)client;
+    (void)res;
+    (void)s;
+}
+
+static void mock_surf_damage_buffer(struct wl_client *client, struct wl_resource *res, int32_t x, int32_t y, int32_t w,
+                                    int32_t h) {
+    (void)client;
+    (void)res;
+    (void)x;
+    (void)y;
+    (void)w;
+    (void)h;
+}
+
+static const struct wl_surface_interface mock_surface_impl = {
+    .destroy = mock_surf_destroy,
+    .attach = mock_surf_attach,
+    .damage = mock_surf_damage,
+    .frame = mock_surf_frame,
+    .set_opaque_region = mock_surf_set_opaque,
+    .set_input_region = mock_surf_set_input,
+    .commit = mock_surf_commit,
+    .set_buffer_transform = mock_surf_set_transform,
+    .set_buffer_scale = mock_surf_set_scale,
+    .damage_buffer = mock_surf_damage_buffer,
+};
+
+static void mock_comp_create_surface(struct wl_client *client, struct wl_resource *res, uint32_t id) {
+    mock_strip_server *ms = wl_resource_get_user_data(res);
+    pthread_mutex_lock(&ms->mu);
+    assert(ms->surf_count < MOCK_MAX_SURFS);
+    mock_surf_state *ss = &ms->surfs[ms->surf_count++];
+    memset(ss, 0, sizeof *ss);
+    ss->ms = ms;
+    pthread_mutex_unlock(&ms->mu);
+    struct wl_resource *sr = wl_resource_create(client, &wl_surface_interface, wl_resource_get_version(res), id);
+    ss->res = sr;
+    wl_resource_set_implementation(sr, &mock_surface_impl, ss, NULL);
+}
+
+static void mock_comp_create_region(struct wl_client *client, struct wl_resource *res, uint32_t id) {
+    (void)res;
+    struct wl_resource *rr = wl_resource_create(client, &wl_region_interface, 1, id);
+    wl_resource_set_implementation(rr, &mock_region_impl, NULL, NULL);
+}
+
+static const struct wl_compositor_interface mock_comp_impl = {
+    .create_surface = mock_comp_create_surface,
+    .create_region = mock_comp_create_region,
+};
+
+static void mock_bind_compositor(struct wl_client *client, void *data, uint32_t ver, uint32_t id) {
+    uint32_t v = ver < 4U ? ver : 4U;
+    struct wl_resource *r = wl_resource_create(client, &wl_compositor_interface, (int)v, id);
+    wl_resource_set_implementation(r, &mock_comp_impl, data, NULL);
+}
+
+static void mock_sub_destroy(struct wl_client *client, struct wl_resource *res) {
+    (void)client;
+    wl_resource_destroy(res);
+}
+
+static void mock_sub_set_pos(struct wl_client *client, struct wl_resource *res, int32_t x, int32_t y) {
+    (void)client;
+    (void)res;
+    (void)x;
+    (void)y;
+}
+
+static void mock_sub_place_above(struct wl_client *client, struct wl_resource *res, struct wl_resource *sib) {
+    (void)client;
+    (void)res;
+    (void)sib;
+}
+
+static void mock_sub_place_below(struct wl_client *client, struct wl_resource *res, struct wl_resource *sib) {
+    (void)client;
+    (void)res;
+    (void)sib;
+}
+
+static void mock_sub_set_sync(struct wl_client *client, struct wl_resource *res) {
+    (void)client;
+    mock_surf_state *ss = wl_resource_get_user_data(res);
+    mock_strip_server *ms = ss->ms;
+    pthread_mutex_lock(&ms->mu);
+    if (!ss->is_sync) {
+        ss->is_sync = true;
+        ms->sync_count++;
+    }
+    pthread_mutex_unlock(&ms->mu);
+}
+
+static void mock_sub_set_desync(struct wl_client *client, struct wl_resource *res) {
+    (void)client;
+    mock_surf_state *ss = wl_resource_get_user_data(res);
+    mock_strip_server *ms = ss->ms;
+    pthread_mutex_lock(&ms->mu);
+    if (ss->is_sync) {
+        ss->is_sync = false;
+        ms->sync_count--;
+    }
+    pthread_mutex_unlock(&ms->mu);
+}
+
+static const struct wl_subsurface_interface mock_sub_impl = {
+    .destroy = mock_sub_destroy,
+    .set_position = mock_sub_set_pos,
+    .place_above = mock_sub_place_above,
+    .place_below = mock_sub_place_below,
+    .set_sync = mock_sub_set_sync,
+    .set_desync = mock_sub_set_desync,
+};
+
+static void mock_subcomp_destroy(struct wl_client *client, struct wl_resource *res) {
+    (void)client;
+    wl_resource_destroy(res);
+}
+
+static void mock_subcomp_get(struct wl_client *client, struct wl_resource *res, uint32_t id, struct wl_resource *surf,
+                             struct wl_resource *parent) {
+    (void)res;
+    (void)parent;
+    mock_surf_state *ss = wl_resource_get_user_data(surf);
+    mock_strip_server *ms = ss->ms;
+    pthread_mutex_lock(&ms->mu);
+    ss->is_subsurface = true;
+    ms->subsurface_count++;
+    pthread_mutex_unlock(&ms->mu);
+    struct wl_resource *sr = wl_resource_create(client, &wl_subsurface_interface, 1, id);
+    wl_resource_set_implementation(sr, &mock_sub_impl, ss, NULL);
+}
+
+static const struct wl_subcompositor_interface mock_subcomp_impl = {
+    .destroy = mock_subcomp_destroy,
+    .get_subsurface = mock_subcomp_get,
+};
+
+static void mock_bind_subcompositor(struct wl_client *client, void *data, uint32_t ver, uint32_t id) {
+    (void)ver;
+    struct wl_resource *r = wl_resource_create(client, &wl_subcompositor_interface, 1, id);
+    wl_resource_set_implementation(r, &mock_subcomp_impl, data, NULL);
+}
+
+typedef struct mock_lsurf_impl {
+    void (*set_size)(struct wl_client *c, struct wl_resource *r, uint32_t w, uint32_t h);
+    void (*set_anchor)(struct wl_client *c, struct wl_resource *r, uint32_t a);
+    void (*set_exclusive_zone)(struct wl_client *c, struct wl_resource *r, int32_t z);
+    void (*set_margin)(struct wl_client *c, struct wl_resource *r, int32_t t, int32_t ri, int32_t b, int32_t l);
+    void (*set_keyboard)(struct wl_client *c, struct wl_resource *r, uint32_t kb);
+    void (*get_popup)(struct wl_client *c, struct wl_resource *r, struct wl_resource *p);
+    void (*ack_configure)(struct wl_client *c, struct wl_resource *r, uint32_t s);
+    void (*destroy)(struct wl_client *c, struct wl_resource *r);
+    void (*set_layer)(struct wl_client *c, struct wl_resource *r, uint32_t l);
+} mock_lsurf_impl;
+
+static void mock_lsurf_on_destroy(struct wl_resource *r) {
+    mock_strip_server *ms = wl_resource_get_user_data(r);
+    pthread_mutex_lock(&ms->mu);
+    if (ms->lsurf_res == r) {
+        ms->lsurf_res = NULL;
+    }
+    pthread_mutex_unlock(&ms->mu);
+}
+
+static void mock_lsurf_set_size(struct wl_client *c, struct wl_resource *r, uint32_t w, uint32_t h) {
+    (void)c;
+    (void)r;
+    (void)w;
+    (void)h;
+}
+
+static void mock_lsurf_set_anchor(struct wl_client *c, struct wl_resource *r, uint32_t a) {
+    (void)c;
+    (void)r;
+    (void)a;
+}
+
+static void mock_lsurf_set_ez(struct wl_client *c, struct wl_resource *r, int32_t z) {
+    (void)c;
+    (void)r;
+    (void)z;
+}
+
+static void mock_lsurf_set_margin(struct wl_client *c, struct wl_resource *r, int32_t t, int32_t ri, int32_t b,
+                                  int32_t l) {
+    (void)c;
+    (void)r;
+    (void)t;
+    (void)ri;
+    (void)b;
+    (void)l;
+}
+
+static void mock_lsurf_set_kb(struct wl_client *c, struct wl_resource *r, uint32_t kb) {
+    (void)c;
+    (void)r;
+    (void)kb;
+}
+
+static void mock_lsurf_get_popup(struct wl_client *c, struct wl_resource *r, struct wl_resource *p) {
+    (void)c;
+    (void)r;
+    (void)p;
+}
+
+static void mock_lsurf_ack(struct wl_client *c, struct wl_resource *r, uint32_t serial) {
+    (void)c;
+    mock_strip_server *ms = wl_resource_get_user_data(r);
+    pthread_mutex_lock(&ms->mu);
+    ms->acked_serial = serial;
+    pthread_mutex_unlock(&ms->mu);
+}
+
+static void mock_lsurf_destroy(struct wl_client *c, struct wl_resource *r) {
+    (void)c;
+    wl_resource_destroy(r);
+}
+
+static void mock_lsurf_set_layer(struct wl_client *c, struct wl_resource *r, uint32_t l) {
+    (void)c;
+    (void)r;
+    (void)l;
+}
+
+static const mock_lsurf_impl mock_lsurf_methods = {
+    .set_size = mock_lsurf_set_size,
+    .set_anchor = mock_lsurf_set_anchor,
+    .set_exclusive_zone = mock_lsurf_set_ez,
+    .set_margin = mock_lsurf_set_margin,
+    .set_keyboard = mock_lsurf_set_kb,
+    .get_popup = mock_lsurf_get_popup,
+    .ack_configure = mock_lsurf_ack,
+    .destroy = mock_lsurf_destroy,
+    .set_layer = mock_lsurf_set_layer,
+};
+
+typedef struct mock_shell_impl {
+    void (*get_layer_surface)(struct wl_client *c, struct wl_resource *r, uint32_t id, struct wl_resource *surf,
+                              struct wl_resource *output, uint32_t layer, const char *ns);
+    void (*destroy)(struct wl_client *c, struct wl_resource *r);
+} mock_shell_impl;
+
+static void mock_shell_get_layer_surface(struct wl_client *c, struct wl_resource *r, uint32_t id,
+                                         struct wl_resource *surf, struct wl_resource *output, uint32_t layer,
+                                         const char *ns) {
+    (void)output;
+    (void)layer;
+    (void)ns;
+    mock_strip_server *ms = wl_resource_get_user_data(r);
+    mock_surf_state *ss = wl_resource_get_user_data(surf);
+    struct wl_resource *lr = wl_resource_create(c, &mock_lsurf_iface, wl_resource_get_version(r), id);
+    wl_resource_set_implementation(lr, &mock_lsurf_methods, ms, mock_lsurf_on_destroy);
+    pthread_mutex_lock(&ms->mu);
+    ss->is_parent = true;
+    ms->parent = ss;
+    ms->lsurf_res = lr;
+    bool delay = ms->delay_configure;
+    pthread_mutex_unlock(&ms->mu);
+    if (!delay) {
+        wl_resource_post_event(lr, 0U, 1U, 800U, 600U);
+    }
+}
+
+static void mock_shell_destroy(struct wl_client *c, struct wl_resource *r) {
+    (void)c;
+    wl_resource_destroy(r);
+}
+
+static const mock_shell_impl mock_shell_methods = {
+    .get_layer_surface = mock_shell_get_layer_surface,
+    .destroy = mock_shell_destroy,
+};
+
+static void mock_bind_shell(struct wl_client *c, void *data, uint32_t ver, uint32_t id) {
+    struct wl_resource *r = wl_resource_create(c, &mock_shell_iface, (int)ver, id);
+    wl_resource_set_implementation(r, &mock_shell_methods, data, NULL);
+}
+
+typedef struct mock_vp_impl {
+    void (*destroy)(struct wl_client *c, struct wl_resource *r);
+    void (*set_source)(struct wl_client *c, struct wl_resource *r, wl_fixed_t x, wl_fixed_t y, wl_fixed_t w,
+                       wl_fixed_t h);
+    void (*set_destination)(struct wl_client *c, struct wl_resource *r, int32_t w, int32_t h);
+} mock_vp_impl;
+
+static void mock_vp_destroy(struct wl_client *c, struct wl_resource *r) {
+    (void)c;
+    wl_resource_destroy(r);
+}
+
+static void mock_vp_set_source(struct wl_client *c, struct wl_resource *r, wl_fixed_t x, wl_fixed_t y, wl_fixed_t w,
+                               wl_fixed_t h) {
+    (void)c;
+    (void)r;
+    (void)x;
+    (void)y;
+    (void)w;
+    (void)h;
+}
+
+static void mock_vp_set_dest(struct wl_client *c, struct wl_resource *r, int32_t w, int32_t h) {
+    (void)c;
+    mock_surf_state *ss = wl_resource_get_user_data(r);
+    mock_strip_server *ms = ss->ms;
+    pthread_mutex_lock(&ms->mu);
+    ss->pending_vp_w = w;
+    ss->pending_vp_h = h;
+    pthread_mutex_unlock(&ms->mu);
+}
+
+static const mock_vp_impl mock_vp_methods = {
+    .destroy = mock_vp_destroy,
+    .set_source = mock_vp_set_source,
+    .set_destination = mock_vp_set_dest,
+};
+
+typedef struct mock_vp_mgr_impl {
+    void (*destroy)(struct wl_client *c, struct wl_resource *r);
+    void (*get_viewport)(struct wl_client *c, struct wl_resource *r, uint32_t id, struct wl_resource *surf);
+} mock_vp_mgr_impl;
+
+static void mock_vp_mgr_destroy(struct wl_client *c, struct wl_resource *r) {
+    (void)c;
+    wl_resource_destroy(r);
+}
+
+static void mock_vp_mgr_get(struct wl_client *c, struct wl_resource *r, uint32_t id, struct wl_resource *surf) {
+    (void)r;
+    mock_surf_state *ss = wl_resource_get_user_data(surf);
+    struct wl_resource *vr = wl_resource_create(c, &mock_vp_iface, 1, id);
+    wl_resource_set_implementation(vr, &mock_vp_methods, ss, NULL);
+}
+
+static const mock_vp_mgr_impl mock_vp_mgr_methods = {
+    .destroy = mock_vp_mgr_destroy,
+    .get_viewport = mock_vp_mgr_get,
+};
+
+static void mock_bind_viewporter(struct wl_client *c, void *data, uint32_t ver, uint32_t id) {
+    (void)ver;
+    struct wl_resource *r = wl_resource_create(c, &mock_vp_mgr_iface, 1, id);
+    wl_resource_set_implementation(r, &mock_vp_mgr_methods, data, NULL);
+}
+
+typedef struct mock_frac_impl {
+    void (*destroy)(struct wl_client *c, struct wl_resource *r);
+} mock_frac_impl;
+
+static void mock_frac_destroy(struct wl_client *c, struct wl_resource *r) {
+    (void)c;
+    wl_resource_destroy(r);
+}
+
+static const mock_frac_impl mock_frac_methods = {
+    .destroy = mock_frac_destroy,
+};
+
+typedef struct mock_frac_mgr_impl {
+    void (*destroy)(struct wl_client *c, struct wl_resource *r);
+    void (*get_scale)(struct wl_client *c, struct wl_resource *r, uint32_t id, struct wl_resource *surf);
+} mock_frac_mgr_impl;
+
+static void mock_frac_mgr_destroy(struct wl_client *c, struct wl_resource *r) {
+    (void)c;
+    wl_resource_destroy(r);
+}
+
+static void mock_frac_mgr_get(struct wl_client *c, struct wl_resource *r, uint32_t id, struct wl_resource *surf) {
+    (void)r;
+    (void)surf;
+    struct wl_resource *fr = wl_resource_create(c, &mock_frac_iface, 1, id);
+    wl_resource_set_implementation(fr, &mock_frac_methods, NULL, NULL);
+}
+
+static const mock_frac_mgr_impl mock_frac_mgr_methods = {
+    .destroy = mock_frac_mgr_destroy,
+    .get_scale = mock_frac_mgr_get,
+};
+
+static void mock_bind_frac_mgr(struct wl_client *c, void *data, uint32_t ver, uint32_t id) {
+    (void)ver;
+    struct wl_resource *r = wl_resource_create(c, &mock_frac_mgr_iface, 1, id);
+    wl_resource_set_implementation(r, &mock_frac_mgr_methods, data, NULL);
+}
+
+static void *mock_strip_thread(void *arg) {
+    mock_strip_server *ms = arg;
+    int wl_fd = wl_event_loop_get_fd(ms->loop);
+    for (;;) {
+        pthread_mutex_lock(&ms->mu);
+        bool keep = ms->running;
+        if (ms->pending_send_configure) {
+            if (ms->lsurf_res != NULL) {
+                wl_resource_post_event(ms->lsurf_res, 0U, ms->pending_conf_serial, ms->pending_conf_w,
+                                       ms->pending_conf_h);
+            }
+            ms->pending_send_configure = false;
+        }
+        pthread_mutex_unlock(&ms->mu);
+        wl_display_flush_clients(ms->dpy);
+        if (!keep) {
+            break;
+        }
+        struct pollfd pfds[2] = {
+            {.fd = wl_fd, .events = POLLIN},
+            {.fd = ms->wake_pipe[0], .events = POLLIN},
+        };
+        int pr = poll(pfds, 2U, 20);
+        if (pr > 0) {
+            if ((pfds[1].revents & POLLIN) != 0) {
+                char drain[32];
+                (void)read(ms->wake_pipe[0], drain, sizeof drain);
+            }
+            if ((pfds[0].revents & POLLIN) != 0) {
+                (void)wl_event_loop_dispatch(ms->loop, 0);
+            }
+        }
+    }
+    return NULL;
+}
+
+static void mock_strip_wake(mock_strip_server *ms) {
+    char b = 1;
+    (void)write(ms->wake_pipe[1], &b, 1U);
+}
+
+static void mock_strip_start(mock_strip_server *ms, bool expose_viewporter, bool expose_frac_mgr,
+                             bool delay_configure) {
+    memset(ms, 0, sizeof *ms);
+    ms->expose_viewporter = expose_viewporter;
+    ms->expose_frac_mgr = expose_frac_mgr;
+    ms->delay_configure = delay_configure;
+    pthread_mutex_init(&ms->mu, NULL);
+    const char *orig_xdg = getenv("XDG_RUNTIME_DIR");
+    if (orig_xdg != NULL) {
+        ms->had_xdg = true;
+        snprintf(ms->saved_xdg, sizeof ms->saved_xdg, "%s", orig_xdg);
+    }
+    strcpy(ms->runtime_dir, "/tmp/ush-layer-XXXXXX");
+    assert(mkdtemp(ms->runtime_dir) != NULL);
+    assert(chmod(ms->runtime_dir, 0700) == 0);
+    assert(setenv("XDG_RUNTIME_DIR", ms->runtime_dir, 1) == 0);
+    assert(pipe(ms->wake_pipe) == 0);
+
+    ms->dpy = wl_display_create();
+    assert(ms->dpy != NULL);
+    ms->loop = wl_display_get_event_loop(ms->dpy);
+    assert(wl_display_init_shm(ms->dpy) == 0);
+    assert(wl_global_create(ms->dpy, &wl_compositor_interface, 4, ms, mock_bind_compositor) != NULL);
+    assert(wl_global_create(ms->dpy, &wl_subcompositor_interface, 1, ms, mock_bind_subcompositor) != NULL);
+    assert(wl_global_create(ms->dpy, &mock_shell_iface, 4, ms, mock_bind_shell) != NULL);
+    if (expose_viewporter) {
+        assert(wl_global_create(ms->dpy, &mock_vp_mgr_iface, 1, ms, mock_bind_viewporter) != NULL);
+    }
+    if (expose_frac_mgr) {
+        assert(wl_global_create(ms->dpy, &mock_frac_mgr_iface, 1, ms, mock_bind_frac_mgr) != NULL);
+    }
+
+    const char *sock = wl_display_add_socket_auto(ms->dpy);
+    assert(sock != NULL);
+    snprintf(ms->socket_name, sizeof ms->socket_name, "%s", sock);
+    ms->running = true;
+    assert(pthread_create(&ms->thread, NULL, mock_strip_thread, ms) == 0);
+}
+
+static void mock_strip_stop(mock_strip_server *ms) {
+    pthread_mutex_lock(&ms->mu);
+    ms->running = false;
+    pthread_mutex_unlock(&ms->mu);
+    mock_strip_wake(ms);
+    pthread_join(ms->thread, NULL);
+    wl_display_destroy_clients(ms->dpy);
+    wl_display_destroy(ms->dpy);
+    close(ms->wake_pipe[0]);
+    close(ms->wake_pipe[1]);
+    pthread_mutex_destroy(&ms->mu);
+    char sock_path[160];
+    snprintf(sock_path, sizeof sock_path, "%s/%s", ms->runtime_dir, ms->socket_name);
+    unlink(sock_path);
+    snprintf(sock_path, sizeof sock_path, "%s/%s.lock", ms->runtime_dir, ms->socket_name);
+    unlink(sock_path);
+    rmdir(ms->runtime_dir);
+    if (ms->had_xdg) {
+        assert(setenv("XDG_RUNTIME_DIR", ms->saved_xdg, 1) == 0);
+    } else {
+        assert(unsetenv("XDG_RUNTIME_DIR") == 0);
+    }
+}
+
+static void mock_strip_configure(mock_strip_server *ms, uint32_t serial, uint32_t w, uint32_t h) {
+    pthread_mutex_lock(&ms->mu);
+    ms->pending_conf_serial = serial;
+    ms->pending_conf_w = w;
+    ms->pending_conf_h = h;
+    ms->pending_send_configure = true;
+    pthread_mutex_unlock(&ms->mu);
+    mock_strip_wake(ms);
+}
+
+static void test_strip_parent_buffer_delayed_configure_and_resize(void) {
+    mock_strip_server ms;
+    mock_strip_start(&ms, true, true, true);
+
+    ush_layer *layer = NULL;
+    assert(ush_layer_open(ms.socket_name, &layer) == USH_OK);
+    assert(ush_layer_roundtrip(layer) == USH_OK);
+    assert(ush_layer_has_shell(layer) && ush_layer_has_subcompositor(layer) && ush_layer_has_shm(layer));
+
+    ush_layer_surface_config cfg = ush_layer_surface_config_default();
+    cfg.namespace_name = "ush-strip-parent-test";
+    cfg.plane = USH_LAYER_OVERLAY;
+    cfg.anchor = USH_LAYER_ANCHOR_TOP | USH_LAYER_ANCHOR_BOTTOM | USH_LAYER_ANCHOR_LEFT | USH_LAYER_ANCHOR_RIGHT;
+    cfg.width = 0U;
+    cfg.height = 0U;
+    cfg.exclusive_zone = -1;
+    cfg.input_mode = USH_LAYER_INPUT_NONE;
+
+    ush_layer_surface *surf = NULL;
+    assert(ush_layer_surface_open(layer, &cfg, &surf) == USH_OK);
+    assert(ush_layer_roundtrip(layer) == USH_OK);
+    assert(!ush_layer_surface_is_configured(surf));
+
+    /* Opening strips and committing before configure must not attach a parent buffer. */
+    ush_layer_strip_spec specs[4] = {
+        {.x = 10, .y = 10, .width = 100, .height = 4, .rgba = 0xF6C177FFU, .visible = true},
+        {.x = 10, .y = 114, .width = 100, .height = 4, .rgba = 0xF6C177FFU, .visible = true},
+        {.x = 10, .y = 14, .width = 4, .height = 100, .rgba = 0xF6C177FFU, .visible = true},
+        {.x = 106, .y = 14, .width = 4, .height = 100, .rgba = 0xF6C177FFU, .visible = true},
+    };
+    ush_layer_strip *strips[4] = {NULL, NULL, NULL, NULL};
+    for (size_t i = 0U; i < 4U; i++) {
+        assert(ush_layer_strip_open(surf, &specs[i], &strips[i]) == USH_OK);
+    }
+    assert(ush_layer_surface_commit(surf) == USH_OK);
+    assert(ush_layer_roundtrip(layer) == USH_OK);
+    assert(ms.parent != NULL && ms.parent->attach_count == 0 && !ms.parent->last_commit_had_buf);
+    assert(ms.subsurface_count == 4 && ms.sync_count == 4);
+
+    /* After configure is acked, committing maps the parent with a 1x1 transparent buffer scaled to size. */
+    mock_strip_configure(&ms, 7U, 1920U, 1080U);
+    assert(ush_layer_roundtrip(layer) == USH_OK);
+    assert(ush_layer_surface_is_configured(surf));
+    assert(ush_layer_roundtrip(layer) == USH_OK);
+    assert(ms.acked_serial == 7U && ms.parent->attach_count == 0);
+    assert(ush_layer_surface_commit(surf) == USH_OK);
+    assert(ush_layer_roundtrip(layer) == USH_OK);
+    assert(ms.parent->attach_count == 1 && ms.parent->last_commit_had_buf);
+    assert(ms.parent->last_buf_w == 1 && ms.parent->last_buf_h == 1);
+    assert(ms.parent->last_buf_fmt == WL_SHM_FORMAT_ARGB8888 && ms.parent->last_pixel0 == 0x00000000U);
+    assert(ms.parent->vp_w == 1920 && ms.parent->vp_h == 1080);
+
+    /* Strip updates reuse the already-attached parent buffer without redundant attaches. */
+    int seen_before_update = ms.buf_seen;
+    for (size_t i = 0U; i < 4U; i++) {
+        specs[i].rgba = 0xEB6F92FFU;
+        assert(ush_layer_strip_update(strips[i], &specs[i]) == USH_OK);
+    }
+    assert(ush_layer_surface_commit(surf) == USH_OK);
+    assert(ush_layer_roundtrip(layer) == USH_OK);
+    assert(ms.parent->attach_count == 1);
+
+    /* A reconfigure updates the parent viewport destination while reusing the same 1x1 buffer. */
+    int seen_before_reconf = ms.buf_seen;
+    assert(seen_before_reconf > seen_before_update);
+    mock_strip_configure(&ms, 8U, 1280U, 720U);
+    assert(ush_layer_roundtrip(layer) == USH_OK);
+    assert(ush_layer_surface_commit(surf) == USH_OK);
+    assert(ush_layer_roundtrip(layer) == USH_OK);
+    assert(ms.acked_serial == 8U && ms.parent->attach_count == 2);
+    assert(ms.parent->vp_w == 1280 && ms.parent->vp_h == 720);
+    assert(ms.buf_seen == seen_before_reconf);
+
+    for (size_t i = 0U; i < 4U; i++) {
+        ush_layer_strip_close(strips[i]);
+    }
+    ush_layer_surface_close(surf);
+    assert(ush_layer_roundtrip(layer) == USH_OK);
+    assert(ms.buf_seen >= 5 && ms.buf_destroyed == ms.buf_seen);
+    ush_layer_close(layer);
+    mock_strip_stop(&ms);
+}
+
+static void test_strip_parent_buffer_viewport_modes(void) {
+    for (int mode = 0; mode < 2; mode++) {
+        bool has_vp = (mode == 0);
+        mock_strip_server ms;
+        mock_strip_start(&ms, has_vp, false, false);
+
+        ush_layer *layer = NULL;
+        assert(ush_layer_open(ms.socket_name, &layer) == USH_OK);
+        assert(ush_layer_roundtrip(layer) == USH_OK);
+
+        ush_layer_surface_config cfg = ush_layer_surface_config_default();
+        cfg.anchor = USH_LAYER_ANCHOR_TOP | USH_LAYER_ANCHOR_BOTTOM | USH_LAYER_ANCHOR_LEFT | USH_LAYER_ANCHOR_RIGHT;
+        cfg.width = 0U;
+        cfg.height = 0U;
+        cfg.exclusive_zone = -1;
+        cfg.input_mode = USH_LAYER_INPUT_NONE;
+
+        ush_layer_surface *surf = NULL;
+        assert(ush_layer_surface_open(layer, &cfg, &surf) == USH_OK);
+        assert(ush_layer_roundtrip(layer) == USH_OK);
+        assert(ush_layer_surface_is_configured(surf));
+
+        ush_layer_strip_spec spec = {.x = 4, .y = 4, .width = 40, .height = 4, .rgba = 0xFFFFFFFFU, .visible = true};
+        ush_layer_strip *strip = NULL;
+        assert(ush_layer_strip_open(surf, &spec, &strip) == USH_OK);
+        assert(ush_layer_surface_commit(surf) == USH_OK);
+        assert(ush_layer_roundtrip(layer) == USH_OK);
+
+        assert(ms.parent != NULL && ms.parent->attach_count == 1 && ms.parent->last_commit_had_buf);
+        assert(ms.parent->last_buf_w == 1 && ms.parent->last_buf_h == 1);
+        assert(ms.parent->last_buf_fmt == WL_SHM_FORMAT_ARGB8888 && ms.parent->last_pixel0 == 0x00000000U);
+        if (has_vp) {
+            assert(ms.parent->vp_w == 800 && ms.parent->vp_h == 600);
+        } else {
+            assert(ms.parent->vp_w == 0 && ms.parent->vp_h == 0);
+        }
+
+        ush_layer_strip_close(strip);
+        ush_layer_surface_close(surf);
+        assert(ush_layer_roundtrip(layer) == USH_OK);
+        assert(ms.buf_seen >= 2 && ms.buf_destroyed == ms.buf_seen);
+        ush_layer_close(layer);
+        mock_strip_stop(&ms);
+    }
+}
+#endif
+
 int main(void) {
     test_math_helpers();
     test_defaults_and_null_guards();
+#ifdef USH_HAVE_WAYLAND_SERVER
+    test_strip_parent_buffer_delayed_configure_and_resize();
+    test_strip_parent_buffer_viewport_modes();
+#endif
     test_live_wayland_layer_and_strips();
     puts("test_layer: OK");
     return 0;

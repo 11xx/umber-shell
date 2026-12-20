@@ -749,6 +749,11 @@ void ush_layer_surface_close(ush_layer_surface *surface) {
         (void)wl->proxy_marshal_flags(surface->wl_surface, USH_WL_SURFACE_DESTROY, NULL,
                                       wl->proxy_get_version(surface->wl_surface), USH_WL_MARSHAL_FLAG_DESTROY);
     }
+    if (surface->strip_parent_buf != NULL) {
+        (void)wl->proxy_marshal_flags(surface->strip_parent_buf, USH_WL_BUFFER_DESTROY, NULL, 1U,
+                                      USH_WL_MARSHAL_FLAG_DESTROY);
+        surface->strip_parent_buf = NULL;
+    }
     while (surface->entered != NULL) {
         ush_layer_entered *e = surface->entered;
         surface->entered = e->next;
@@ -1125,6 +1130,9 @@ void ush_layer_internal_surface_stage_present(ush_layer_surface *surface, uint32
         (void)wl->proxy_marshal_flags(surface->viewport, USH_WP_VIEWPORT_SET_DESTINATION, NULL, 1U, 0U,
                                       (int32_t)logical_w, (int32_t)logical_h);
     }
+    surface->strip_parent_attached = false;
+    surface->strip_parent_dst_w = 0U;
+    surface->strip_parent_dst_h = 0U;
     (void)ush_layer_surface_apply_buffer_scale(surface, scale_num);
 }
 
@@ -1165,9 +1173,64 @@ ush_status ush_layer_surface_set_input_region(ush_layer_surface *surface, ush_la
     return apply_input_region(surface->layer, surface->wl_surface, mode, rects, count);
 }
 
+static ush_status ensure_strip_parent_buffer(ush_layer_surface *surface) {
+    if (surface->strip_count == 0U || !surface->configured || surface->cpu_targets != NULL ||
+        surface->has_umber_target || surface->layer->shm == NULL) {
+        return USH_OK;
+    }
+    ush_layer *layer = surface->layer;
+    const ush_wl_api *wl = &layer->wl;
+    if (surface->viewport == NULL && layer->viewporter != NULL) {
+        surface->viewport = wl->proxy_marshal_flags(layer->viewporter, USH_WP_VIEWPORTER_GET_VIEWPORT,
+                                                    &layer->proto.vp_iface, 1U, 0U, NULL, surface->wl_surface);
+        if (surface->viewport == NULL) {
+            return USH_ERR_NO_MEMORY;
+        }
+    }
+    uint32_t dst_w = 1U;
+    uint32_t dst_h = 1U;
+    if (surface->viewport != NULL && surface->configured_w > 0U && surface->configured_h > 0U &&
+        surface->configured_w <= (uint32_t)INT32_MAX && surface->configured_h <= (uint32_t)INT32_MAX) {
+        dst_w = surface->configured_w;
+        dst_h = surface->configured_h;
+    }
+    bool size_changed =
+        surface->viewport != NULL && (dst_w != surface->strip_parent_dst_w || dst_h != surface->strip_parent_dst_h);
+    if (surface->strip_parent_attached && !size_changed) {
+        return USH_OK;
+    }
+    if (surface->strip_parent_buf == NULL) {
+        ush_status st = ush_layer_internal_make_shm_buffer(layer, 1U, 1U, 0x00000000U, &surface->strip_parent_buf);
+        if (st != USH_OK) {
+            return st;
+        }
+    }
+    uint32_t sver = wl->proxy_get_version(surface->wl_surface);
+    (void)wl->proxy_marshal_flags(surface->wl_surface, USH_WL_SURFACE_ATTACH, NULL, sver, 0U, surface->strip_parent_buf,
+                                  0, 0);
+    if (surface->viewport != NULL) {
+        (void)wl->proxy_marshal_flags(surface->viewport, USH_WP_VIEWPORT_SET_DESTINATION, NULL, 1U, 0U, (int32_t)dst_w,
+                                      (int32_t)dst_h);
+    }
+    if (sver >= 4U) {
+        (void)wl->proxy_marshal_flags(surface->wl_surface, USH_WL_SURFACE_DAMAGE_BUFFER, NULL, sver, 0U, 0, 0, 1, 1);
+    } else {
+        (void)wl->proxy_marshal_flags(surface->wl_surface, USH_WL_SURFACE_DAMAGE, NULL, sver, 0U, 0, 0, (int32_t)dst_w,
+                                      (int32_t)dst_h);
+    }
+    surface->strip_parent_attached = true;
+    surface->strip_parent_dst_w = dst_w;
+    surface->strip_parent_dst_h = dst_h;
+    return USH_OK;
+}
+
 ush_status ush_layer_surface_commit(ush_layer_surface *surface) {
     if (surface == NULL || surface->wl_surface == NULL) {
         return USH_ERR_INVALID_ARG;
+    }
+    ush_status st = ensure_strip_parent_buffer(surface);
+    if (st != USH_OK) {
+        return st;
     }
     const ush_wl_api *wl = &surface->layer->wl;
     (void)wl->proxy_marshal_flags(surface->wl_surface, USH_WL_SURFACE_COMMIT, NULL,
@@ -1277,6 +1340,7 @@ ush_status ush_layer_surface_open_umber_target(ush_layer_surface *surface, umber
     if (target == NULL) {
         return USH_ERR_IO;
     }
+    surface->has_umber_target = true;
     *out_target = target;
     return USH_OK;
 }
@@ -1394,6 +1458,8 @@ ush_status ush_layer_strip_open(ush_layer_surface *parent, const ush_layer_strip
         ush_layer_strip_close(strip);
         return st;
     }
+    strip->counted = true;
+    parent->strip_count++;
     *out = strip;
     return USH_OK;
 }
@@ -1408,6 +1474,10 @@ ush_status ush_layer_strip_update(ush_layer_strip *strip, const ush_layer_strip_
 void ush_layer_strip_close(ush_layer_strip *strip) {
     if (strip == NULL) {
         return;
+    }
+    if (strip->counted && strip->parent != NULL && strip->parent->strip_count > 0U) {
+        strip->parent->strip_count--;
+        strip->counted = false;
     }
     const ush_wl_api *wl = &strip->parent->layer->wl;
     if (strip->wl_buffer != NULL) {

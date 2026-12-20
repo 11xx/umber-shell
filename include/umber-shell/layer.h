@@ -410,6 +410,7 @@ bool ush_layer_cpu_target_has_backdrop(const ush_layer_cpu_target *target);
 void ush_layer_cpu_target_clear_backdrop(ush_layer_cpu_target *target);
 void ush_layer_cpu_target_close(ush_layer_cpu_target *target);
 
+/* Committing a configured parent with strips and no render target attaches a 1x1 transparent buffer. */
 ush_status ush_layer_strip_open(ush_layer_surface *parent, const ush_layer_strip_spec *spec, ush_layer_strip **out);
 ush_status ush_layer_strip_update(ush_layer_strip *strip, const ush_layer_strip_spec *spec);
 void ush_layer_strip_close(ush_layer_strip *strip);

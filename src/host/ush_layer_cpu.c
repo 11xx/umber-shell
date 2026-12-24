@@ -56,6 +56,7 @@ typedef struct ush_cpu_cmd_snap {
     uint32_t ref;
     uint32_t text_len;
     uint64_t text_hash;
+    uint64_t fallback_sig;
     size_t text_off;
     int32_t clip[4];
     bool has_clip;
@@ -78,6 +79,7 @@ typedef struct ush_cpu_frame_snap {
     uint8_t *studio;
     size_t studio_bytes;
     uint32_t clear;
+    bool has_glass;
 } ush_cpu_frame_snap;
 
 typedef struct ush_cpu_owned_face {
@@ -683,6 +685,38 @@ static bool snapshot_aux_tables(ush_cpu_frame_snap *dst, const umber_frame *fram
            copy_aux_blob(&dst->studio, &dst->studio_bytes, frame->studio, sbytes);
 }
 
+static void mark_fallbacks_and_glass(ush_cpu_frame_snap *dst, const umber_frame *frame) {
+    dst->has_glass = false;
+    for (uint32_t i = 0U; i < frame->count; i++) {
+        const umber_command *cmd = &frame->commands[i];
+        uint32_t fb = 0U;
+        if (cmd->kind == UMBER_MATERIAL && frame->placements != NULL && cmd->ref < frame->placement_count) {
+            const umber_material_placement *pl = &frame->placements[cmd->ref];
+            fb = pl->fallbacks;
+            if (frame->materials != NULL && pl->material < frame->material_count) {
+                float tr = frame->materials[pl->material].transmission;
+                if (isfinite(tr) && tr > 0.0f) {
+                    dst->has_glass = true;
+                }
+            }
+        } else if (cmd->kind == UMBER_LENS && frame->lenses != NULL && cmd->ref < frame->lens_count) {
+            fb = frame->lenses[cmd->ref].fallbacks;
+            dst->has_glass = true;
+        }
+        if (fb == 0U) {
+            continue;
+        }
+        uint32_t rem = frame->count - i - 1U;
+        uint32_t end = fb >= rem ? frame->count : i + 1U + fb;
+        uint64_t tag = (((uint64_t)cmd->kind << 32) | (uint64_t)cmd->ref) ^ UINT64_C(0x9E3779B97F4A7C15);
+        tag ^= dst->cmds[i].fallback_sig * UINT64_C(0xBF58476D1CE4E5B9);
+        for (uint32_t j = i + 1U; j < end; j++) {
+            uint64_t sig = dst->cmds[j].fallback_sig * UINT64_C(0x100000001B3) ^ tag;
+            dst->cmds[j].fallback_sig = sig == 0U ? 1U : sig;
+        }
+    }
+}
+
 static bool build_frame_snapshot(ush_cpu_frame_snap *dst, const umber_frame *frame, bool text_quarter, uint32_t pw,
                                  uint32_t ph) {
     dst->count = 0U;
@@ -740,6 +774,7 @@ static bool build_frame_snapshot(ush_cpu_frame_snap *dst, const umber_frame *fra
         }
         s->bbox = compute_cmd_bbox(cmd, s->has_clip, s->clip, text_quarter, pw, ph);
     }
+    mark_fallbacks_and_glass(dst, frame);
     dst->count = frame->count;
     return true;
 }
@@ -747,7 +782,8 @@ static bool build_frame_snapshot(ush_cpu_frame_snap *dst, const umber_frame *fra
 static bool cmd_snap_equal(const ush_cpu_frame_snap *pa, const ush_cpu_cmd_snap *a, const ush_cpu_frame_snap *pb,
                            const ush_cpu_cmd_snap *b) {
     if (a->kind != b->kind || a->colour != b->colour || a->colour2 != b->colour2 || a->ref != b->ref ||
-        a->has_clip != b->has_clip || a->text_len != b->text_len || a->text_hash != b->text_hash) {
+        a->has_clip != b->has_clip || a->text_len != b->text_len || a->text_hash != b->text_hash ||
+        a->fallback_sig != b->fallback_sig) {
         return false;
     }
     if (memcmp(&a->x, &b->x, sizeof a->x) != 0 || memcmp(&a->y, &b->y, sizeof a->y) != 0 ||
@@ -764,6 +800,12 @@ static bool cmd_snap_equal(const ush_cpu_frame_snap *pa, const ush_cpu_cmd_snap 
     return true;
 }
 
+static uint64_t cpu_now_ns(void) {
+    struct timespec ts = {0};
+    (void)clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * UINT64_C(1000000000) + (uint64_t)ts.tv_nsec;
+}
+
 static void diff_frame_snaps(const ush_cpu_frame_snap *prev, const ush_cpu_frame_snap *curr, uint32_t pw, uint32_t ph,
                              ush_cpu_damage_list *out) {
     *out = (ush_cpu_damage_list){0};
@@ -776,27 +818,77 @@ static void diff_frame_snaps(const ush_cpu_frame_snap *prev, const ush_cpu_frame
         out->full = true;
         return;
     }
-    uint32_t min_n = prev->count < curr->count ? prev->count : curr->count;
-    for (uint32_t i = 0U; i < min_n; i++) {
-        if (!cmd_snap_equal(prev, &prev->cmds[i], curr, &curr->cmds[i])) {
-            damage_add_rect(out, prev->cmds[i].bbox, pw, ph);
-            damage_add_rect(out, curr->cmds[i].bbox, pw, ph);
+    uint32_t p = 0U;
+    uint32_t c = 0U;
+    uint32_t pe = prev->count;
+    uint32_t ce = curr->count;
+    while (p < pe && c < ce && cmd_snap_equal(prev, &prev->cmds[p], curr, &curr->cmds[c])) {
+        p++;
+        c++;
+    }
+    while (pe > p && ce > c && cmd_snap_equal(prev, &prev->cmds[pe - 1U], curr, &curr->cmds[ce - 1U])) {
+        pe--;
+        ce--;
+    }
+    enum { RESYNC_MAX = 16 };
+    while (p < pe && c < ce) {
+        if (cmd_snap_equal(prev, &prev->cmds[p], curr, &curr->cmds[c])) {
+            p++;
+            c++;
+            continue;
+        }
+        uint32_t ins = 0U;
+        uint32_t del = 0U;
+        for (uint32_t d = 1U; d <= (uint32_t)RESYNC_MAX; d++) {
+            if (c + d < ce && cmd_snap_equal(prev, &prev->cmds[p], curr, &curr->cmds[c + d])) {
+                ins = d;
+                break;
+            }
+            if (p + d < pe && cmd_snap_equal(prev, &prev->cmds[p + d], curr, &curr->cmds[c])) {
+                del = d;
+                break;
+            }
+        }
+        if (ins > 0U) {
+            for (uint32_t k = 0U; k < ins; k++) {
+                damage_add_rect(out, curr->cmds[c + k].bbox, pw, ph);
+                if (out->full) {
+                    return;
+                }
+            }
+            c += ins;
+        } else if (del > 0U) {
+            for (uint32_t k = 0U; k < del; k++) {
+                damage_add_rect(out, prev->cmds[p + k].bbox, pw, ph);
+                if (out->full) {
+                    return;
+                }
+            }
+            p += del;
+        } else {
+            damage_add_rect(out, prev->cmds[p].bbox, pw, ph);
+            damage_add_rect(out, curr->cmds[c].bbox, pw, ph);
             if (out->full) {
                 return;
             }
+            p++;
+            c++;
         }
     }
-    for (uint32_t i = min_n; i < prev->count; i++) {
-        damage_add_rect(out, prev->cmds[i].bbox, pw, ph);
+    for (; p < pe; p++) {
+        damage_add_rect(out, prev->cmds[p].bbox, pw, ph);
         if (out->full) {
             return;
         }
     }
-    for (uint32_t i = min_n; i < curr->count; i++) {
-        damage_add_rect(out, curr->cmds[i].bbox, pw, ph);
+    for (; c < ce; c++) {
+        damage_add_rect(out, curr->cmds[c].bbox, pw, ph);
         if (out->full) {
             return;
         }
+    }
+    if ((prev->has_glass || curr->has_glass) && out->count > 0U) {
+        out->full = true;
     }
 }
 
@@ -891,18 +983,22 @@ static ush_status sync_surface_geometry(ush_layer_cpu_target *t, bool *out_chang
     return USH_OK;
 }
 
-static void record_damage_stats(ush_layer_cpu_target *t, const ush_cpu_damage_list *dmg) {
+static uint64_t damage_list_pixels(const ush_layer_cpu_target *t, const ush_cpu_damage_list *dmg) {
     if (dmg->full) {
-        t->stats.last_damage_count = 1U;
-        t->stats.last_damage_pixels = (uint64_t)t->pixel_w * (uint64_t)t->pixel_h;
-        return;
+        return (uint64_t)t->pixel_w * (uint64_t)t->pixel_h;
     }
     uint64_t area = 0U;
     for (uint32_t i = 0U; i < dmg->count; i++) {
         area += rect_area(dmg->rects[i]);
     }
-    t->stats.last_damage_count = dmg->count;
-    t->stats.last_damage_pixels = area;
+    return area;
+}
+
+static void record_damage_stats(ush_layer_cpu_target *t, const ush_cpu_damage_list *frame_dmg,
+                                const ush_cpu_damage_list *raster_dmg) {
+    t->stats.last_damage_count = frame_dmg->full ? 1U : frame_dmg->count;
+    t->stats.last_damage_pixels = damage_list_pixels(t, frame_dmg);
+    t->stats.last_raster_damage_pixels = damage_list_pixels(t, raster_dmg);
 }
 
 ush_layer_cpu_config ush_layer_cpu_config_default(void) {
@@ -1025,12 +1121,16 @@ ush_status ush_layer_cpu_target_draw_damaged(ush_layer_cpu_target *target, const
     }
     bool snap_ok = false;
     ush_cpu_damage_list frame_dmg = {0};
+    uint64_t t_diff0 = cpu_now_ns();
     (void)compute_frame_damage(target, frame, damage, damage_count, &snap_ok, &frame_dmg);
+    target->stats.last_diff_ns = cpu_now_ns() - t_diff0;
     bool geom_commit = ush_layer_internal_surface_needs_commit(target->surface);
     if (!frame_dmg.full && frame_dmg.count == 0U && !geom_commit) {
         target->stats.frames_skipped_unchanged++;
         target->stats.last_damage_count = 0U;
         target->stats.last_damage_pixels = 0U;
+        target->stats.last_raster_damage_pixels = 0U;
+        target->stats.last_draw_ns = 0U;
         return USH_OK;
     }
     if (!frame_dmg.full && frame_dmg.count == 0U && geom_commit) {
@@ -1051,11 +1151,15 @@ ush_status ush_layer_cpu_target_draw_damaged(ush_layer_cpu_target *target, const
         .stride = slot->stride,
         .format = fmt,
     };
+    uint64_t t_draw0 = cpu_now_ns();
     bool ok = raster_dmg.full ? umber_cpu_draw_target(target->cpu, frame, &ct)
                               : umber_cpu_draw_damaged(target->cpu, frame, &ct, raster_dmg.rects, raster_dmg.count);
+    uint64_t draw_ns = cpu_now_ns() - t_draw0;
     if (!ok) {
         return USH_ERR_IO;
     }
+    target->stats.last_draw_ns = draw_ns;
+    target->stats.total_draw_ns += draw_ns;
     const ush_wl_api *wl = &target->layer->wl;
     void *wl_surf = target->surface->wl_surface;
     uint32_t sver = wl->proxy_get_version(wl_surf);
@@ -1087,7 +1191,7 @@ ush_status ush_layer_cpu_target_draw_damaged(ush_layer_cpu_target *target, const
     } else {
         target->stats.partial_redraws++;
     }
-    record_damage_stats(target, &frame_dmg);
+    record_damage_stats(target, &frame_dmg, &raster_dmg);
     return USH_OK;
 }
 

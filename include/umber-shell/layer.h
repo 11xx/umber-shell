@@ -212,6 +212,10 @@ typedef struct ush_layer_cpu_stats {
     uint32_t retired_slots;
     uint32_t last_damage_count;
     uint64_t last_damage_pixels;
+    uint64_t last_raster_damage_pixels;
+    uint64_t last_diff_ns;
+    uint64_t last_draw_ns;
+    uint64_t total_draw_ns;
     uint32_t pixel_width;
     uint32_t pixel_height;
     uint32_t scale_num;

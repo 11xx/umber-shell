@@ -928,6 +928,250 @@ static void test_damage_and_buffer_age(mock_compositor *mc) {
     ush_layer_cpu_stats st = {0};
     ush_layer_cpu_target_stats(target, &st);
     assert(st.partial_redraws >= 2U && st.frames_skipped_unchanged == 1U);
+    assert(st.total_draw_ns > 0U && st.last_raster_damage_pixels > 0U);
+
+    ush_layer_cpu_target_close(target);
+    ush_layer_surface_close(surf);
+    ush_layer_close(layer);
+}
+
+static void test_command_insert_delete_partial_damage(mock_compositor *mc) {
+    ush_layer *layer = NULL;
+    assert(ush_layer_open(mc->socket_name, &layer) == USH_OK);
+    assert(ush_layer_roundtrip(layer) == USH_OK);
+
+    ush_layer_surface_config scfg = ush_layer_surface_config_default();
+    scfg.width = 240U;
+    scfg.height = 200U;
+    ush_layer_surface *surf = NULL;
+    assert(ush_layer_surface_open(layer, &scfg, &surf) == USH_OK);
+    assert(ush_layer_roundtrip(layer) == USH_OK);
+
+    ush_layer_cpu_config ccfg = ush_layer_cpu_config_default();
+    ush_layer_cpu_target *target = NULL;
+    assert(ush_layer_surface_open_cpu_target(surf, &ccfg, &target) == USH_OK);
+
+    /* Base scene: background + 6 stacked rows. */
+    umber_command base[7] = {
+        {.kind = UMBER_FILL, .x = 0.0f, .y = 0.0f, .w = 240.0f, .h = 200.0f, .colour = RGBA(24, 24, 30, 255)},
+    };
+    for (int i = 0; i < 6; i++) {
+        base[1 + i] = (umber_command){
+            .kind = UMBER_FILL,
+            .x = 12.0f,
+            .y = (float)(12 + i * 30),
+            .w = 216.0f,
+            .h = 22.0f,
+            .colour = RGBA(40 + i * 8, 44, 56, 255),
+        };
+    }
+    umber_frame fr0 = {.commands = base, .count = 7U, .clear = RGBA(0, 0, 0, 0)};
+    assert(ush_layer_cpu_target_draw(target, &fr0) == USH_OK);
+    assert(ush_layer_roundtrip(layer) == USH_OK);
+    assert_pixels_match_reference(mc, &fr0, true);
+
+    ush_layer_cpu_stats s0 = {0};
+    ush_layer_cpu_target_stats(target, &s0);
+    assert(s0.full_redraws == 1U && s0.partial_redraws == 0U && s0.last_draw_ns > 0U);
+
+    /* Insert a hover highlight mid-stream after row 1; must stay partial, not full. */
+    umber_command ins[8] = {0};
+    ins[0] = base[0];
+    ins[1] = base[1];
+    ins[2] = base[2];
+    ins[3] = (umber_command){
+        .kind = UMBER_FILL, .x = 12.0f, .y = 42.0f, .w = 216.0f, .h = 22.0f, .colour = RGBA(90, 120, 200, 120)};
+    memcpy(&ins[4], &base[3], 4U * sizeof(umber_command));
+    umber_frame fr1 = {.commands = ins, .count = 8U, .clear = RGBA(0, 0, 0, 0)};
+    assert(ush_layer_cpu_target_draw(target, &fr1) == USH_OK);
+    assert(ush_layer_roundtrip(layer) == USH_OK);
+    assert_pixels_match_reference(mc, &fr1, true);
+
+    ush_layer_cpu_stats s1 = {0};
+    ush_layer_cpu_target_stats(target, &s1);
+    assert(s1.full_redraws == 1U && s1.partial_redraws == 1U);
+    assert(s1.last_damage_pixels < (uint64_t)(240U * 200U) / 4U);
+    assert(s1.last_raster_damage_pixels > 0U);
+
+    /* Move the hover highlight from row 1 to row 4 (simultaneous delete + insert). */
+    umber_command mov[8] = {0};
+    memcpy(&mov[0], &base[0], 6U * sizeof(umber_command));
+    mov[6] = (umber_command){
+        .kind = UMBER_FILL, .x = 12.0f, .y = 132.0f, .w = 216.0f, .h = 22.0f, .colour = RGBA(90, 120, 200, 120)};
+    mov[7] = base[6];
+    umber_frame fr2 = {.commands = mov, .count = 8U, .clear = RGBA(0, 0, 0, 0)};
+    assert(ush_layer_cpu_target_draw(target, &fr2) == USH_OK);
+    assert(ush_layer_roundtrip(layer) == USH_OK);
+    assert_pixels_match_reference(mc, &fr2, true);
+
+    ush_layer_cpu_stats s2 = {0};
+    ush_layer_cpu_target_stats(target, &s2);
+    assert(s2.full_redraws == 1U && s2.partial_redraws == 2U);
+    assert(s2.last_damage_pixels < (uint64_t)(240U * 200U) / 2U);
+
+    /* Remove the hover highlight completely; must stay partial and restore base pixels. */
+    assert(ush_layer_cpu_target_draw(target, &fr0) == USH_OK);
+    assert(ush_layer_roundtrip(layer) == USH_OK);
+    assert_pixels_match_reference(mc, &fr0, true);
+
+    ush_layer_cpu_stats s3 = {0};
+    ush_layer_cpu_target_stats(target, &s3);
+    assert(s3.full_redraws == 1U && s3.partial_redraws == 3U);
+    assert(s3.total_draw_ns >= s0.total_draw_ns);
+
+    /* Material fallback shift: [BG, MAT(fb=1), A, X] -> [BG, MAT(fb=1), NEW, A, X]
+     * changes A from skipped fallback to drawn command and must damage A. */
+    umber_material mat = umber_default_material();
+    mat.base_colour[0] = 0.2f;
+    mat.base_colour[1] = 0.6f;
+    mat.base_colour[2] = 0.9f;
+    mat.base_colour[3] = 1.0f;
+    umber_material_placement pl = umber_default_placement(0U);
+    pl.fallbacks = 1U;
+    umber_command m0[4] = {
+        {.kind = UMBER_FILL, .x = 0.0f, .y = 0.0f, .w = 240.0f, .h = 200.0f, .colour = RGBA(20, 20, 26, 255)},
+        {.kind = UMBER_MATERIAL, .x = 10.0f, .y = 10.0f, .w = 40.0f, .h = 20.0f, .ref = 0U},
+        {.kind = UMBER_FILL, .x = 120.0f, .y = 120.0f, .w = 40.0f, .h = 30.0f, .colour = RGBA(240, 80, 60, 255)},
+        {.kind = UMBER_FILL, .x = 180.0f, .y = 20.0f, .w = 30.0f, .h = 20.0f, .colour = RGBA(80, 220, 120, 255)},
+    };
+    umber_frame mf0 = {
+        .commands = m0,
+        .count = 4U,
+        .clear = RGBA(0, 0, 0, 0),
+        .materials = &mat,
+        .material_count = 1U,
+        .placements = &pl,
+        .placement_count = 1U,
+    };
+    assert(ush_layer_cpu_target_draw(target, &mf0) == USH_OK);
+    assert(ush_layer_roundtrip(layer) == USH_OK);
+    assert_pixels_match_reference(mc, &mf0, true);
+
+    umber_command m1[5] = {
+        m0[0],
+        m0[1],
+        {.kind = UMBER_FILL, .x = 60.0f, .y = 10.0f, .w = 20.0f, .h = 20.0f, .colour = RGBA(220, 220, 40, 255)},
+        m0[2],
+        m0[3],
+    };
+    umber_frame mf1 = mf0;
+    mf1.commands = m1;
+    mf1.count = 5U;
+    assert(ush_layer_cpu_target_draw(target, &mf1) == USH_OK);
+    assert(ush_layer_roundtrip(layer) == USH_OK);
+    assert_pixels_match_reference(mc, &mf1, true);
+
+    /* Nested fallback shift: [BG, K(fb=1), M(fb=1), A, X] <-> [BG, K(fb=1), NEW, M(fb=1), A, X]. */
+    umber_command n0[5] = {
+        m0[0],
+        {.kind = UMBER_MATERIAL, .x = 10.0f, .y = 10.0f, .w = 40.0f, .h = 20.0f, .ref = 0U},
+        {.kind = UMBER_MATERIAL, .x = 10.0f, .y = 40.0f, .w = 40.0f, .h = 20.0f, .ref = 0U},
+        {.kind = UMBER_FILL, .x = 120.0f, .y = 120.0f, .w = 40.0f, .h = 30.0f, .colour = RGBA(240, 80, 60, 255)},
+        m0[3],
+    };
+    umber_frame nf0 = mf0;
+    nf0.commands = n0;
+    nf0.count = 5U;
+    assert(ush_layer_cpu_target_draw(target, &nf0) == USH_OK);
+    assert(ush_layer_roundtrip(layer) == USH_OK);
+    assert_pixels_match_reference(mc, &nf0, true);
+
+    umber_command n1[6] = {
+        n0[0],
+        n0[1],
+        {.kind = UMBER_FILL, .x = 60.0f, .y = 10.0f, .w = 20.0f, .h = 20.0f, .colour = RGBA(220, 220, 40, 255)},
+        n0[2],
+        n0[3],
+        n0[4],
+    };
+    umber_frame nf1 = mf0;
+    nf1.commands = n1;
+    nf1.count = 6U;
+    assert(ush_layer_cpu_target_draw(target, &nf1) == USH_OK);
+    assert(ush_layer_roundtrip(layer) == USH_OK);
+    assert_pixels_match_reference(mc, &nf1, true);
+    /* Reverse delete back to nf0 must also restore A cleanly. */
+    assert(ush_layer_cpu_target_draw(target, &nf0) == USH_OK);
+    assert(ush_layer_roundtrip(layer) == USH_OK);
+    assert_pixels_match_reference(mc, &nf0, true);
+
+    /* Inserting a command beneath screen-space CPU glass must repaint the glass. */
+    uint8_t *bg_px = calloc(240U * 200U * 4U, 1U);
+    assert(bg_px != NULL);
+    for (uint32_t i = 0U; i < 240U * 200U; i++) {
+        uint32_t px = RGBA(30, 50, 90, 255);
+        memcpy(bg_px + (size_t)i * 4U, &px, 4U);
+    }
+    umber_cpu_backdrop bd = {
+        .pixels = bg_px, .width = 240, .height = 200, .stride = 240U * 4U, .format = UMBER_CPU_FORMAT_RGBA8};
+    assert(umber_cpu_set_backdrop(ush_layer_cpu_target_cpu(target), &bd));
+
+    umber_material gmat = umber_default_material();
+    gmat.transmission = 1.0f;
+    gmat.frost = 24.0f;
+    umber_material_placement gpl = umber_default_placement(0U);
+    gpl.backdrop = UMBER_BACKDROP_SCREEN;
+    umber_command g0[2] = {
+        {.kind = UMBER_FILL,
+         .x = 0.0f,
+         .y = 0.0f,
+         .w = 240.0f,
+         .h = 200.0f,
+         .plane = 0U,
+         .colour = RGBA(16, 20, 28, 255)},
+        {.kind = UMBER_MATERIAL,
+         .x = 20.0f,
+         .y = 20.0f,
+         .w = 200.0f,
+         .h = 160.0f,
+         .plane = 1U,
+         .radii = {12.0f, 12.0f, 12.0f, 12.0f},
+         .ref = 0U},
+    };
+    umber_frame gf0 = {
+        .commands = g0,
+        .count = 2U,
+        .clear = RGBA(0, 0, 0, 0),
+        .materials = &gmat,
+        .material_count = 1U,
+        .placements = &gpl,
+        .placement_count = 1U,
+    };
+    assert(ush_layer_cpu_target_draw(target, &gf0) == USH_OK);
+    assert(ush_layer_roundtrip(layer) == USH_OK);
+
+    umber_command g1[3] = {
+        g0[0],
+        {.kind = UMBER_FILL,
+         .x = 90.0f,
+         .y = 70.0f,
+         .w = 60.0f,
+         .h = 60.0f,
+         .plane = 0U,
+         .colour = RGBA(255, 40, 20, 255)},
+        g0[1],
+    };
+    umber_frame gf1 = gf0;
+    gf1.commands = g1;
+    gf1.count = 3U;
+    assert(ush_layer_cpu_target_draw(target, &gf1) == USH_OK);
+    assert(ush_layer_roundtrip(layer) == USH_OK);
+
+    char why[128] = "";
+    umber_cpu *gref = umber_cpu_open(NULL, 0, why, sizeof why);
+    assert(gref != NULL && umber_cpu_set_backdrop(gref, &bd));
+    uint8_t *gref_px = calloc(240U * 200U * 4U, 1U);
+    assert(gref_px != NULL);
+    umber_cpu_target gt = {
+        .pixels = gref_px, .width = 240, .height = 200, .stride = 240U * 4U, .format = UMBER_CPU_FORMAT_ARGB8888};
+    assert(umber_cpu_draw_target(gref, &gf1, &gt));
+    pthread_mutex_lock(&mc->mu);
+    assert(mc->last_pixels_size == 240U * 200U * 4U && memcmp(mc->last_pixels, gref_px, mc->last_pixels_size) == 0);
+    pthread_mutex_unlock(&mc->mu);
+
+    free(gref_px);
+    umber_cpu_close(gref);
+    free(bg_px);
 
     ush_layer_cpu_target_close(target);
     ush_layer_surface_close(surf);
@@ -1140,6 +1384,7 @@ int main(void) {
     mock_start(&mc);
     test_buffer_reuse_release_and_scale(&mc);
     test_damage_and_buffer_age(&mc);
+    test_command_insert_delete_partial_damage(&mc);
     test_shed_restore_and_measure(&mc);
     test_geometry_presents_in_one_commit(&mc);
     mock_stop(&mc);

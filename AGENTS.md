@@ -23,3 +23,7 @@ Public headers install under `<includedir>/umber-shell/`:
 - `umber-shell/media.h` handles images only (not audio/video decoding).
 - On Wayland compositors such as Hyprland, a subsurface parent must have an attached buffer to map child strips, and synced child subsurfaces extending below a parent layer surface can be clipped to the parent box unless accounted for in geometry.
 - `pkg-config --static --libs umber-shell-host` links `gishur`, `umber`, and `umber_cpu` transitively; direct consumers still need to include `gishur.h` or `umber/cpu.h` explicitly to use them.
+
+## Mockups and experiments
+
+The sibling `umber-gallery` repository holds every visual option tried for overlays, controls and compositor effects, with the chosen one marked. Search it (`./gallery find WORDS`) before designing, and draw new options there first, following its `AGENTS.md`. Its `tools/nested-hyprland` runs a layer surface in a real Hyprland that no monitor shows: use it to check blur, layer rules and frame time.

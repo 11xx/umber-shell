@@ -782,6 +782,8 @@ static void on_registry_global(void *data, void *registry, uint32_t name, const 
         }
     } else if (strcmp(interface, wl->output_iface->name) == 0) {
         bind_output_global(layer, registry, name, version);
+    } else {
+        (void)ush_layer_internal_bind_blur(layer, registry, name, interface);
     }
 }
 
@@ -806,6 +808,7 @@ void ush_layer_internal_init_proto(ush_layer *layer) {
     init_extra_ifaces(&layer->proto, &layer->wl);
     init_ext_capture_ifaces(&layer->proto, &layer->wl);
     init_wlr_screencopy_ifaces(&layer->proto, &layer->wl);
+    ush_layer_internal_init_blur(layer);
 
     layer->reg_cb.global = on_registry_global;
     layer->reg_cb.global_remove = on_registry_global_remove;

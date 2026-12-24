@@ -8,7 +8,7 @@ Public headers install under `<includedir>/umber-shell/`:
 
 | Capability | Header | Key entry points |
 | --- | --- | --- |
-| Wayland layer-shell overlays, subsurfaces, border strips, CPU/Vulkan layer targets | `umber-shell/layer.h` | `ush_layer_open`, `ush_layer_surface_*`, `ush_layer_cpu_target_*`, `ush_layer_strip_*` |
+| Wayland layer-shell overlays, subsurfaces, border strips, CPU/Vulkan layer targets | `umber-shell/layer.h` | `ush_layer_open`, `ush_layer_surface_*`, `ush_layer_cpu_target_*`, `ush_layer_strip_*`, `ush_layer_surface_set_blur` (compositor blur behind a surface) |
 | SDL3 desktop host, render loop, drop batches, font/text scale snapping | `umber-shell/host.h`, `host_testing.h` | `ush_host_open_v2`, `ush_desktop_prepare`, `ush_snap_font_px`, `ush_snap_text_scale` |
 | Text input/area, scroll/scrollbar, toggles, numeric steppers, menu nav, overlay placement | `umber-shell/controls.h` | `ush_text_input_*`, `ush_text_area_*`, `ush_text_measure_ops_from_umber`, `ush_scroll`, `ush_overlay_scrollbar`, `ush_toggle`, `ush_numeric`, `ush_menu_nav_key`, `ush_overlay_place`, `ush_overlay_stack` |
 | `.skin` / `.layout` / `.keybindings` DSL parser | `umber-shell/dsl.h` | `ush_dsl_parse`, `ush_dsl_opts_skin`, `ush_dsl_opts_layout` |

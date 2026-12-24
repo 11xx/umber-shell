@@ -333,6 +333,20 @@ typedef struct ush_layer_proto {
     ush_wl_iface wlr_sc_frame_iface;
 } ush_layer_proto;
 
+typedef struct ush_wl_blur_mgr_cb {
+    void (*capabilities)(void *data, void *manager, uint32_t flags);
+} ush_wl_blur_mgr_cb;
+
+typedef struct ush_layer_blur_proto {
+    const ush_wl_iface *types[4];
+    ush_wl_msg mgr_reqs[2];
+    ush_wl_msg mgr_evts[1];
+    ush_wl_iface mgr_iface;
+    ush_wl_msg effect_reqs[2];
+    ush_wl_iface effect_iface;
+    ush_wl_blur_mgr_cb mgr_cb;
+} ush_layer_blur_proto;
+
 typedef struct ush_layer_output {
     struct ush_layer_output *next;
     ush_layer *layer;
@@ -362,6 +376,7 @@ struct ush_layer {
     ush_wl_api wl;
     ush_xkb_api xkb;
     ush_layer_proto proto;
+    ush_layer_blur_proto blur;
     ush_wl_registry_cb reg_cb;
     ush_wl_callback_cb sync_cb;
     ush_wl_callback_cb frame_cb;
@@ -387,6 +402,8 @@ struct ush_layer {
     void *ext_output_src_mgr;
     void *ext_copy_mgr;
     void *wlr_screencopy_mgr;
+    void *blur_mgr;
+    uint32_t blur_capabilities;
     void *subcompositor;
     void *shm;
     void *seat;
@@ -441,6 +458,10 @@ struct ush_layer_surface {
     void *viewport;
     void *frac_scale;
     void *frame_callback;
+    void *blur_effect;
+    ush_layer_blur_shape blur_shapes[USH_LAYER_MAX_BLUR_SHAPES];
+    uint32_t blur_count;
+    bool blur_staged; /* a blur change awaits the next commit */
 
     uint32_t requested_w;
     uint32_t requested_h;
@@ -493,6 +514,10 @@ ush_layer_output *ush_layer_internal_find_output_by_name(const ush_layer *layer,
 void ush_layer_internal_drop_output_refs(ush_layer *layer, const ush_layer_output *output);
 ush_status ush_layer_internal_make_shm_buffer(ush_layer *layer, uint32_t width, uint32_t height, uint32_t argb,
                                               void **out_buffer);
+void ush_layer_internal_init_blur(ush_layer *layer);
+bool ush_layer_internal_bind_blur(ush_layer *layer, void *registry, uint32_t name, const char *interface);
+void ush_layer_internal_unbind_blur(ush_layer *layer);
+void ush_layer_internal_drop_blur(ush_layer_surface *surface);
 void ush_layer_internal_init_keyboard(ush_layer *layer);
 void ush_layer_internal_destroy_keyboard(ush_layer *layer);
 void ush_layer_internal_cancel_repeat(ush_layer *layer);

@@ -106,10 +106,11 @@ PLAT_SRCS += src/plat/ush_protocol.c
 MEDIA_SRCS := src/media/ush_image_decode.c src/media/ush_image_bmp_gif.c \
 	src/media/ush_image_resample.c src/media/ush_cover_cache.c
 DSL_SRCS := src/dsl/ush_dsl_color.c src/dsl/ush_dsl.c src/dsl/ush_dsl_format.c
+LAYER_SRCS := src/host/ush_layer_proto.c src/host/ush_layer_input.c src/host/ush_layer.c \
+	src/host/ush_layer_blur.c src/host/ush_layer_capture.c src/host/ush_layer_cpu.c
 HOST_SRCS := src/host/ush_desktop.c src/host/ush_host.c src/host/ush_render_thread.c \
 	src/host/ush_events.c src/host/ush_see_through.c \
-	src/host/ush_layer_proto.c src/host/ush_layer_input.c src/host/ush_layer.c src/host/ush_layer_capture.c \
-	src/host/ush_layer_cpu.c \
+	$(LAYER_SRCS) \
 	src/host/ush_studio_window.c
 
 OBJ_DIR := $(BUILD_DIR)/obj
@@ -278,15 +279,15 @@ endif
 	$(CC_CLANG) $(C11_CLANG_FLAGS) $(SAN_FLAGS) $(DSL_CFLAGS) $(DSL_SRCS) tests/test_dsl.c -lm -o $(BUILD_DIR)/test_dsl_asan
 	$(BUILD_DIR)/test_dsl_asan
 ifeq ($(HAVE_WAYLAND_SERVER),1)
-	$(CC_CLANG) $(C11_CLANG_FLAGS) $(SAN_FLAGS) $(HOST_CFLAGS) -DUSH_HAVE_WAYLAND_SERVER=1 $(WL_SERVER_CFLAGS) src/host/ush_layer_proto.c src/host/ush_layer_input.c src/host/ush_layer.c src/host/ush_layer_capture.c src/host/ush_layer_cpu.c tests/test_layer.c $(UMBER_HOST_LIBS) $(WL_SERVER_LIBS) -lm -pthread -ldl -o $(BUILD_DIR)/test_layer_asan
+	$(CC_CLANG) $(C11_CLANG_FLAGS) $(SAN_FLAGS) $(HOST_CFLAGS) -DUSH_HAVE_WAYLAND_SERVER=1 $(WL_SERVER_CFLAGS) $(LAYER_SRCS) tests/test_layer.c $(UMBER_HOST_LIBS) $(WL_SERVER_LIBS) -lm -pthread -ldl -o $(BUILD_DIR)/test_layer_asan
 else
-	$(CC_CLANG) $(C11_CLANG_FLAGS) $(SAN_FLAGS) $(HOST_CFLAGS) src/host/ush_layer_proto.c src/host/ush_layer_input.c src/host/ush_layer.c src/host/ush_layer_capture.c src/host/ush_layer_cpu.c tests/test_layer.c $(UMBER_HOST_LIBS) -lm -pthread -ldl -o $(BUILD_DIR)/test_layer_asan
+	$(CC_CLANG) $(C11_CLANG_FLAGS) $(SAN_FLAGS) $(HOST_CFLAGS) $(LAYER_SRCS) tests/test_layer.c $(UMBER_HOST_LIBS) -lm -pthread -ldl -o $(BUILD_DIR)/test_layer_asan
 endif
 	ASAN_OPTIONS="detect_leaks=1" $(BUILD_DIR)/test_layer_asan
 ifeq ($(HAVE_WAYLAND_SERVER),1)
-	$(CC_CLANG) $(C11_CLANG_FLAGS) $(SAN_FLAGS) $(HOST_CFLAGS) $(CONTROLS_CFLAGS) $(WL_SERVER_CFLAGS) src/host/ush_layer_proto.c src/host/ush_layer_input.c src/host/ush_layer.c src/host/ush_layer_capture.c src/host/ush_layer_cpu.c $(CONTROLS_SRCS) tests/test_layer_cpu.c $(UMBER_HOST_LIBS) $(GISHUR_LIBS) $(WL_SERVER_LIBS) -lm -pthread -ldl -o $(BUILD_DIR)/test_layer_cpu_asan
+	$(CC_CLANG) $(C11_CLANG_FLAGS) $(SAN_FLAGS) $(HOST_CFLAGS) $(CONTROLS_CFLAGS) $(WL_SERVER_CFLAGS) $(LAYER_SRCS) $(CONTROLS_SRCS) tests/test_layer_cpu.c $(UMBER_HOST_LIBS) $(GISHUR_LIBS) $(WL_SERVER_LIBS) -lm -pthread -ldl -o $(BUILD_DIR)/test_layer_cpu_asan
 	ASAN_OPTIONS="detect_leaks=1" $(BUILD_DIR)/test_layer_cpu_asan
-	$(CC_CLANG) $(C11_CLANG_FLAGS) $(SAN_FLAGS) $(HOST_CFLAGS) $(CONTROLS_CFLAGS) $(WL_SERVER_CFLAGS) src/host/ush_layer_proto.c src/host/ush_layer_input.c src/host/ush_layer.c src/host/ush_layer_capture.c src/host/ush_layer_cpu.c $(CONTROLS_SRCS) tests/test_layer_capture.c $(UMBER_HOST_LIBS) $(GISHUR_LIBS) $(WL_SERVER_LIBS) -lm -pthread -ldl -o $(BUILD_DIR)/test_layer_capture_asan
+	$(CC_CLANG) $(C11_CLANG_FLAGS) $(SAN_FLAGS) $(HOST_CFLAGS) $(CONTROLS_CFLAGS) $(WL_SERVER_CFLAGS) $(LAYER_SRCS) $(CONTROLS_SRCS) tests/test_layer_capture.c $(UMBER_HOST_LIBS) $(GISHUR_LIBS) $(WL_SERVER_LIBS) -lm -pthread -ldl -o $(BUILD_DIR)/test_layer_capture_asan
 	ASAN_OPTIONS="detect_leaks=1" $(BUILD_DIR)/test_layer_capture_asan
 endif
 	$(CC_CLANG) $(C11_CLANG_FLAGS) $(SAN_FLAGS) $(HOST_CFLAGS) $(PLAT_CFLAGS) $(MEDIA_CFLAGS) $(HOST_SRCS) $(PLAT_SRCS) $(MEDIA_SRCS) tests/test_host.c $(UMBER_HOST_LIBS) $(SDL3_LIBS) $(FONTCONFIG_LIBS) $(SDBUS_LIBS) $(JSON_C_LIBS) $(PNG_LIBS) $(JPEG_LIBS) $(WEBP_LIBS) -lm -pthread -ldl -o $(BUILD_DIR)/test_host_asan

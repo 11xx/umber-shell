@@ -1131,7 +1131,7 @@ ush_status ush_layer_cpu_target_draw_damaged(ush_layer_cpu_target *target, const
         target->stats.last_damage_pixels = 0U;
         target->stats.last_raster_damage_pixels = 0U;
         target->stats.last_draw_ns = 0U;
-        return USH_OK;
+        return target->surface->blur_staged ? ush_layer_surface_commit(target->surface) : USH_OK;
     }
     if (!frame_dmg.full && frame_dmg.count == 0U && geom_commit) {
         frame_dmg.full = true;
@@ -1168,6 +1168,7 @@ ush_status ush_layer_cpu_target_draw_damaged(ush_layer_cpu_target *target, const
     (void)wl->proxy_marshal_flags(wl_surf, USH_WL_SURFACE_ATTACH, NULL, sver, 0U, slot->wl_buffer, 0, 0);
     emit_surface_damage(target, &frame_dmg);
     (void)wl->proxy_marshal_flags(wl_surf, USH_WL_SURFACE_COMMIT, NULL, sver, 0U);
+    target->surface->blur_staged = false;
     if (ush_layer_flush(target->layer) == USH_ERR_IO) {
         return USH_ERR_IO;
     }

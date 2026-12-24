@@ -202,6 +202,7 @@ ush_status ush_layer_open(const char *display_name, ush_layer **out) {
 static void destroy_globals(ush_layer *layer) {
     const ush_wl_api *wl = &layer->wl;
     ush_layer_internal_destroy_cursor_dev(layer);
+    ush_layer_internal_unbind_blur(layer);
     if (layer->cursor_shape_mgr != NULL) {
         (void)wl->proxy_marshal_flags(layer->cursor_shape_mgr, USH_WP_CURSOR_MGR_DESTROY, NULL, 1U,
                                       USH_WL_MARSHAL_FLAG_DESTROY);
@@ -729,6 +730,7 @@ void ush_layer_surface_close(ush_layer_surface *surface) {
     }
     ush_layer_internal_detach_cpu_targets(surface);
     ush_layer_surface_cancel_frame(surface);
+    ush_layer_internal_drop_blur(surface);
     if (surface->frac_scale != NULL) {
         (void)wl->proxy_marshal_flags(surface->frac_scale, USH_WP_FRAC_SCALE_DESTROY, NULL, 1U,
                                       USH_WL_MARSHAL_FLAG_DESTROY);
@@ -1235,6 +1237,7 @@ ush_status ush_layer_surface_commit(ush_layer_surface *surface) {
     const ush_wl_api *wl = &surface->layer->wl;
     (void)wl->proxy_marshal_flags(surface->wl_surface, USH_WL_SURFACE_COMMIT, NULL,
                                   wl->proxy_get_version(surface->wl_surface), 0U);
+    surface->blur_staged = false;
     return USH_OK;
 }
 

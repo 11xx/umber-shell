@@ -294,6 +294,7 @@ static void test_live_wayland_layer_and_strips(void) {
 enum {
     MOCK_MAX_BUFS = 64,
     MOCK_MAX_SURFS = 16,
+    MOCK_REGION = 64, /* covered logical pixels are tracked in a square this wide */
 };
 
 typedef struct mock_strip_server mock_strip_server;
@@ -303,6 +304,10 @@ typedef struct mock_buf_track {
     struct wl_listener destroy_listener;
     mock_strip_server *ms;
 } mock_buf_track;
+
+typedef struct mock_region {
+    bool on[MOCK_REGION][MOCK_REGION];
+} mock_region;
 
 typedef struct mock_surf_state {
     struct wl_resource *res;
@@ -322,6 +327,10 @@ typedef struct mock_surf_state {
     int last_buf_h;
     uint32_t last_buf_fmt;
     uint32_t last_pixel0;
+    bool has_effect;
+    int region_sets;
+    mock_region pending_blur;
+    mock_region blur; /* as of the last commit */
 } mock_surf_state;
 
 struct mock_strip_server {
@@ -339,6 +348,7 @@ struct mock_strip_server {
     bool expose_viewporter;
     bool expose_frac_mgr;
     bool delay_configure;
+    uint32_t blur_capabilities;
     bool pending_send_configure;
     uint32_t pending_conf_serial;
     uint32_t pending_conf_w;
@@ -465,11 +475,16 @@ static void mock_region_destroy(struct wl_client *client, struct wl_resource *re
 static void mock_region_add(struct wl_client *client, struct wl_resource *res, int32_t x, int32_t y, int32_t w,
                             int32_t h) {
     (void)client;
-    (void)res;
-    (void)x;
-    (void)y;
-    (void)w;
-    (void)h;
+    mock_region *region = wl_resource_get_user_data(res);
+    for (int32_t py = y < 0 ? 0 : y; py < y + h && py < MOCK_REGION; py++) {
+        for (int32_t px = x < 0 ? 0 : x; px < x + w && px < MOCK_REGION; px++) {
+            region->on[py][px] = true;
+        }
+    }
+}
+
+static void mock_region_free(struct wl_resource *res) {
+    free(wl_resource_get_user_data(res));
 }
 
 static void mock_region_subtract(struct wl_client *client, struct wl_resource *res, int32_t x, int32_t y, int32_t w,
@@ -559,6 +574,7 @@ static void mock_surf_commit(struct wl_client *client, struct wl_resource *res) 
         wl_buffer_send_release(ss->attached_buf);
         ss->attached_buf = NULL;
     }
+    ss->blur = ss->pending_blur;
     ss->vp_w = ss->pending_vp_w;
     ss->vp_h = ss->pending_vp_h;
     pthread_mutex_unlock(&ms->mu);
@@ -615,7 +631,7 @@ static void mock_comp_create_surface(struct wl_client *client, struct wl_resourc
 static void mock_comp_create_region(struct wl_client *client, struct wl_resource *res, uint32_t id) {
     (void)res;
     struct wl_resource *rr = wl_resource_create(client, &wl_region_interface, 1, id);
-    wl_resource_set_implementation(rr, &mock_region_impl, NULL, NULL);
+    wl_resource_set_implementation(rr, &mock_region_impl, calloc(1U, sizeof(mock_region)), mock_region_free);
 }
 
 static const struct wl_compositor_interface mock_comp_impl = {
@@ -958,6 +974,82 @@ static void mock_bind_frac_mgr(struct wl_client *c, void *data, uint32_t ver, ui
     wl_resource_set_implementation(r, &mock_frac_mgr_methods, data, NULL);
 }
 
+static const struct wl_interface mock_effect_iface;
+static const struct wl_interface *mock_blur_mgr_types[] = {&mock_effect_iface, &wl_surface_interface};
+static const struct wl_interface *mock_effect_types[] = {&wl_region_interface};
+static const struct wl_message mock_blur_mgr_reqs[] = {
+    {"destroy", "", NULL},
+    {"get_background_effect", "no", mock_blur_mgr_types},
+};
+static const struct wl_message mock_blur_mgr_evts[] = {{"capabilities", "u", mock_null_types}};
+static const struct wl_interface mock_blur_mgr_iface = {
+    "ext_background_effect_manager_v1", 1, 2, mock_blur_mgr_reqs, 1, mock_blur_mgr_evts,
+};
+static const struct wl_message mock_effect_reqs[] = {
+    {"destroy", "", NULL},
+    {"set_blur_region", "?o", mock_effect_types},
+};
+static const struct wl_interface mock_effect_iface = {
+    "ext_background_effect_surface_v1", 1, 2, mock_effect_reqs, 0, NULL,
+};
+
+typedef struct mock_effect_impl {
+    void (*destroy)(struct wl_client *c, struct wl_resource *r);
+    void (*set_blur_region)(struct wl_client *c, struct wl_resource *r, struct wl_resource *region);
+} mock_effect_impl;
+
+static void mock_effect_destroy(struct wl_client *c, struct wl_resource *r) {
+    (void)c;
+    mock_surf_state *ss = wl_resource_get_user_data(r);
+    ss->has_effect = false;
+    ss->pending_blur = (mock_region){0};
+    wl_resource_destroy(r);
+}
+
+static void mock_effect_set(struct wl_client *c, struct wl_resource *r, struct wl_resource *region) {
+    (void)c;
+    mock_surf_state *ss = wl_resource_get_user_data(r);
+    ss->region_sets++;
+    ss->pending_blur = region != NULL ? *(mock_region *)wl_resource_get_user_data(region) : (mock_region){0};
+}
+
+static const mock_effect_impl mock_effect_methods = {
+    .destroy = mock_effect_destroy,
+    .set_blur_region = mock_effect_set,
+};
+
+typedef struct mock_blur_mgr_impl {
+    void (*destroy)(struct wl_client *c, struct wl_resource *r);
+    void (*get_effect)(struct wl_client *c, struct wl_resource *r, uint32_t id, struct wl_resource *surf);
+} mock_blur_mgr_impl;
+
+static void mock_blur_mgr_destroy(struct wl_client *c, struct wl_resource *r) {
+    (void)c;
+    wl_resource_destroy(r);
+}
+
+static void mock_blur_mgr_get(struct wl_client *c, struct wl_resource *r, uint32_t id, struct wl_resource *surf) {
+    (void)r;
+    mock_surf_state *ss = wl_resource_get_user_data(surf);
+    assert(!ss->has_effect);
+    ss->has_effect = true;
+    struct wl_resource *er = wl_resource_create(c, &mock_effect_iface, 1, id);
+    wl_resource_set_implementation(er, &mock_effect_methods, ss, NULL);
+}
+
+static const mock_blur_mgr_impl mock_blur_mgr_methods = {
+    .destroy = mock_blur_mgr_destroy,
+    .get_effect = mock_blur_mgr_get,
+};
+
+static void mock_bind_blur_mgr(struct wl_client *c, void *data, uint32_t ver, uint32_t id) {
+    (void)ver;
+    mock_strip_server *ms = data;
+    struct wl_resource *r = wl_resource_create(c, &mock_blur_mgr_iface, 1, id);
+    wl_resource_set_implementation(r, &mock_blur_mgr_methods, ms, NULL);
+    wl_resource_post_event(r, 0U, ms->blur_capabilities);
+}
+
 static void *mock_strip_thread(void *arg) {
     mock_strip_server *ms = arg;
     int wl_fd = wl_event_loop_get_fd(ms->loop);
@@ -1155,6 +1247,56 @@ static void test_strip_parent_buffer_delayed_configure_and_resize(void) {
     mock_strip_stop(&ms);
 }
 
+static void test_blur_region(void) {
+    for (uint32_t offered = 0U; offered < 2U; offered++) {
+        mock_strip_server ms;
+        mock_strip_start(&ms, true, false, false);
+        ms.blur_capabilities = offered;
+        assert(wl_global_create(ms.dpy, &mock_blur_mgr_iface, 1, &ms, mock_bind_blur_mgr) != NULL);
+        ush_layer *layer = NULL;
+        assert(ush_layer_open(ms.socket_name, &layer) == USH_OK);
+        assert(ush_layer_roundtrip(layer) == USH_OK && ush_layer_roundtrip(layer) == USH_OK);
+        assert(ush_layer_has_blur(layer) == (offered == 1U));
+        ush_layer_surface_config cfg = ush_layer_surface_config_default();
+        cfg.width = 60U;
+        cfg.height = 40U;
+        ush_layer_surface *surf = NULL;
+        assert(ush_layer_surface_open(layer, &cfg, &surf) == USH_OK && ush_layer_roundtrip(layer) == USH_OK);
+        ush_layer_blur_shape pill = {.rect = {.x = 4, .y = 6, .width = 50, .height = 20}, .radius = 99};
+        assert(ush_layer_surface_set_blur(surf, NULL, 1U) == USH_ERR_INVALID_ARG);
+        assert(ush_layer_surface_set_blur(surf, &pill, USH_LAYER_MAX_BLUR_SHAPES + 1U) == USH_ERR_CAPACITY);
+        if (offered == 0U) {
+            assert(ush_layer_surface_set_blur(surf, &pill, 1U) == USH_ERR_UNAVAILABLE);
+        } else {
+            assert(ush_layer_surface_set_blur(surf, &pill, 1U) == USH_OK && ush_layer_surface_is_blurred(surf));
+            assert(ush_layer_surface_set_blur(surf, &pill, 1U) == USH_OK);
+            assert(ush_layer_surface_commit(surf) == USH_OK && ush_layer_roundtrip(layer) == USH_OK);
+            const mock_surf_state *ss = ms.parent;
+            assert(ss->has_effect && ss->region_sets == 1);
+            /* Full across the middle, inside the curve at the ends, symmetric, and nowhere else. */
+            assert(ss->blur.on[16][4] && ss->blur.on[16][53] && !ss->blur.on[16][3] && !ss->blur.on[16][54]);
+            assert(ss->blur.on[6][29] && ss->blur.on[25][29] && !ss->blur.on[5][29] && !ss->blur.on[26][29]);
+            for (int y = 0; y < MOCK_REGION; y++) {
+                for (int x = 0; x < MOCK_REGION; x++) {
+                    double dx = fmax(fabs((double)x + 0.5 - 29.0) - 15.0, 0.0);
+                    double dy = (double)y + 0.5 - 16.0;
+                    double d = sqrt(dx * dx + dy * dy);
+                    assert(!ss->blur.on[y][x] || d <= 10.0);
+                    assert(ss->blur.on[y][x] || d > 8.5);
+                }
+            }
+            assert(ush_layer_surface_set_blur(surf, NULL, 0U) == USH_OK && !ush_layer_surface_is_blurred(surf));
+            assert(ush_layer_surface_commit(surf) == USH_OK && ush_layer_roundtrip(layer) == USH_OK);
+            assert(!ss->has_effect && !ss->blur.on[16][29]);
+            assert(ush_layer_surface_set_blur(surf, &pill, 1U) == USH_OK);
+        }
+        ush_layer_surface_close(surf);
+        assert(ush_layer_roundtrip(layer) == USH_OK);
+        ush_layer_close(layer);
+        mock_strip_stop(&ms);
+    }
+}
+
 static void test_strip_parent_buffer_viewport_modes(void) {
     for (int mode = 0; mode < 2; mode++) {
         bool has_vp = (mode == 0);
@@ -1208,6 +1350,7 @@ int main(void) {
 #ifdef USH_HAVE_WAYLAND_SERVER
     test_strip_parent_buffer_delayed_configure_and_resize();
     test_strip_parent_buffer_viewport_modes();
+    test_blur_region();
 #endif
     test_live_wayland_layer_and_strips();
     puts("test_layer: OK");

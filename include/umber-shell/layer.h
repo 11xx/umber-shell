@@ -41,6 +41,7 @@ typedef struct ush_layer_capture ush_layer_capture;
 enum {
     USH_LAYER_SCALE_UNIT = 120,
     USH_LAYER_MAX_INPUT_RECTS = 16,
+    USH_LAYER_MAX_BLUR_SHAPES = 8,
 };
 
 #define USH_LAYER_ANCHOR_TOP (UINT32_C(1) << 0)
@@ -371,6 +372,20 @@ ush_status ush_layer_surface_set_keyboard_interactivity(ush_layer_surface *surfa
 ush_status ush_layer_surface_set_input_region(ush_layer_surface *surface, ush_layer_input_mode mode,
                                               const ush_layer_rect *rects, uint32_t count);
 ush_status ush_layer_surface_commit(ush_layer_surface *surface);
+
+/* A rounded box to blur behind, in logical surface coordinates. */
+typedef struct ush_layer_blur_shape {
+    ush_layer_rect rect;
+    int32_t radius;
+} ush_layer_blur_shape;
+
+/* True when the compositor offers ext_background_effect_v1 with blur (known after a second roundtrip). */
+bool ush_layer_has_blur(const ush_layer *layer);
+/* Asks the compositor to blur what lies behind SHAPES; its strength stays the user's choice. COUNT 0
+ * withdraws the request, which returns the surface to the compositor's own rules. Unchanged shapes cost
+ * nothing. Shows with the surface's next draw or commit. USH_ERR_UNAVAILABLE without compositor support. */
+ush_status ush_layer_surface_set_blur(ush_layer_surface *surface, const ush_layer_blur_shape *shapes, uint32_t count);
+bool ush_layer_surface_is_blurred(const ush_layer_surface *surface);
 
 ush_status ush_layer_surface_request_frame(ush_layer_surface *surface);
 void ush_layer_surface_cancel_frame(ush_layer_surface *surface);

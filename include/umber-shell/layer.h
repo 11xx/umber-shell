@@ -24,6 +24,7 @@
 
 #include <umber-shell/common.h>
 #include <umber-shell/controls.h>
+#include <umber-shell/glass.h>
 
 #include <umber.h>
 #include <umber/cpu.h>
@@ -386,6 +387,15 @@ bool ush_layer_has_blur(const ush_layer *layer);
  * nothing. Shows with the surface's next draw or commit. USH_ERR_UNAVAILABLE without compositor support. */
 ush_status ush_layer_surface_set_blur(ush_layer_surface *surface, const ush_layer_blur_shape *shapes, uint32_t count);
 bool ush_layer_surface_is_blurred(const ush_layer_surface *surface);
+
+/* True while the compositor draws umber_glass_v1 (known after a second roundtrip). May change after any
+ * dispatch: an application then redraws, with its own background when glass is gone. */
+bool ush_layer_has_glass(const ush_layer *layer);
+/* Asks the compositor to draw GLASS beneath SURFACE in place of its own blur. NULL or no shapes withdraws
+ * it. Unchanged glass costs nothing. Shows with the surface's next draw or commit. USH_ERR_UNAVAILABLE
+ * without compositor support. */
+ush_status ush_layer_surface_set_glass(ush_layer_surface *surface, const ush_glass *glass);
+bool ush_layer_surface_is_glass(const ush_layer_surface *surface);
 
 ush_status ush_layer_surface_request_frame(ush_layer_surface *surface);
 void ush_layer_surface_cancel_frame(ush_layer_surface *surface);

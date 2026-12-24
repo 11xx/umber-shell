@@ -1,6 +1,8 @@
 #ifndef USH_HOST_INTERNAL_H
 #define USH_HOST_INTERNAL_H
 
+#include "ush_glass_internal.h"
+
 #include <umber-shell/host_testing.h>
 
 #include <pthread.h>
@@ -98,6 +100,7 @@ typedef struct ush_blur_stage {
     int logical_h;
     uint32_t count;
     ush_blur_rect rects[USH_BLUR_MAX_REGIONS];
+    ush_glass_state glass;
 } ush_blur_stage;
 
 struct ush_host {
@@ -123,6 +126,7 @@ struct ush_host {
     ush_sdl_teardown *wsi_teardown;
     ush_see_through *see_through;
     _Atomic ush_see_through_state see_through_state;
+    atomic_bool has_glass;
     ush_blur_stage blur;
 
     pthread_t owner_thread;
@@ -307,5 +311,8 @@ bool ush_rt_take_worker_failure(ush_render_thread *rt, char *out_error, size_t e
 bool ush_rt_has_image_error(const ush_render_thread *rt);
 bool ush_rt_take_image_error(ush_render_thread *rt, uint32_t *out_slot, char *out_error, size_t error_cap);
 void ush_rt_stats_get(const ush_render_thread *rt, ush_host_stats *out);
+
+/* Sends packed glass; ush_see_through_set_glass packs and calls it. */
+void ush_see_through_send_glass(ush_see_through *st, const ush_glass_state *state);
 
 #endif

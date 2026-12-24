@@ -8,7 +8,7 @@ Public headers install under `<includedir>/umber-shell/`:
 
 | Capability | Header | Key entry points |
 | --- | --- | --- |
-| Wayland layer-shell overlays, subsurfaces, border strips, CPU/Vulkan layer targets | `umber-shell/layer.h` | `ush_layer_open`, `ush_layer_surface_*`, `ush_layer_cpu_target_*`, `ush_layer_strip_*`, `ush_layer_surface_set_blur` (compositor blur behind a surface) |
+| Wayland layer-shell overlays, subsurfaces, border strips, CPU/Vulkan layer targets | `umber-shell/layer.h` | `ush_layer_open`, `ush_layer_surface_*`, `ush_layer_cpu_target_*`, `ush_layer_strip_*`, `ush_layer_surface_set_blur` (compositor blur behind a surface), `ush_layer_surface_set_glass` (compositor glass, `umber-shell/glass.h`) |
 | SDL3 desktop host, render loop, drop batches, font/text scale snapping | `umber-shell/host.h`, `host_testing.h` | `ush_host_open_v2`, `ush_desktop_prepare`, `ush_snap_font_px`, `ush_snap_text_scale` |
 | Text input/area, scroll/scrollbar, toggles, numeric steppers, menu nav, overlay placement | `umber-shell/controls.h` | `ush_text_input_*`, `ush_text_area_*`, `ush_text_measure_ops_from_umber`, `ush_scroll`, `ush_overlay_scrollbar`, `ush_toggle`, `ush_numeric`, `ush_menu_nav_key`, `ush_overlay_place`, `ush_overlay_stack` |
 | `.skin` / `.layout` / `.keybindings` DSL parser | `umber-shell/dsl.h` | `ush_dsl_parse`, `ush_dsl_opts_skin`, `ush_dsl_opts_layout` |
@@ -19,6 +19,7 @@ Public headers install under `<includedir>/umber-shell/`:
 ## Non-obvious invariants
 
 - Check sibling `umber` (`AGENTS.md`, including `umber/cpu.h`) and `gishur` (`AGENTS.md`) before adding rendering or layout primitives here; `umber-shell` owns platform surfaces, input/control state, and desktop integration.
+- `umber-shell/glass.h` has the compositor draw umber's transmissive material beneath a surface (`ush_layer_surface_set_glass`, `ush_host_set_glass`), so it bends the real desktop. Only the `hypr-umber-glass` plugin offers it today, and it can come and go while an application runs: ask `ush_layer_has_glass` or `ush_host_has_glass` each frame and paint an own background, with blur, when it says no.
 - `ush_snap_font_px` and `ush_snap_text_scale` currently live in `host.h` even when needed by `layer.h`-only consumers.
 - `umber-shell/media.h` handles images only (not audio/video decoding).
 - On Wayland compositors such as Hyprland, a subsurface parent must have an attached buffer to map child strips, and synced child subsurfaces extending below a parent layer surface can be clipped to the parent box unless accounted for in geometry.

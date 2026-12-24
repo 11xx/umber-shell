@@ -1,9 +1,12 @@
 #define _POSIX_C_SOURCE 200809L
 
+#include "../src/host/ush_glass_internal.h"
+
 #include <umber-shell/host_testing.h>
 #include <umber_vulkan.h>
 
 #include <assert.h>
+#include <math.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -24,6 +27,8 @@ static struct {
     unsigned updates;
     uint32_t count;
     ush_blur_rect rect;
+    uint32_t glass_shapes;
+    float glass_x;
     const char *cache;
     unsigned prepares;
     atomic_bool stall;
@@ -41,6 +46,8 @@ void __wrap_ush_see_through_close(ush_see_through *st);
 bool __wrap_ush_see_through_attach(ush_see_through *st, SDL_Window *window);
 ush_see_through_state __wrap_ush_see_through_state_get(const ush_see_through *st);
 bool __wrap_ush_see_through_update(ush_see_through *st, const ush_blur_rect *rects, uint32_t count, int w, int h);
+bool __wrap_ush_see_through_has_glass(const ush_see_through *st);
+void __wrap_ush_see_through_send_glass(ush_see_through *st, const ush_glass_state *state);
 umber_target *__real_umber_window_target(umber_backend *backend, VkSurfaceKHR surface,
                                          const umber_window_options *options, char *why, size_t size);
 umber_target *__wrap_umber_window_target(umber_backend *backend, VkSurfaceKHR surface,
@@ -110,6 +117,16 @@ bool __wrap_ush_see_through_update(ush_see_through *st, const ush_blur_rect *rec
         probe.rect = rects[0];
     }
     return true;
+}
+
+bool __wrap_ush_see_through_has_glass(const ush_see_through *st) {
+    return st != NULL && st->window != NULL;
+}
+
+void __wrap_ush_see_through_send_glass(ush_see_through *st, const ush_glass_state *state) {
+    assert(st->window != NULL);
+    probe.glass_shapes = state->shape_count;
+    probe.glass_x = state->shapes[0].x;
 }
 
 umber_target *__wrap_umber_window_target(umber_backend *backend, VkSurfaceKHR surface,
@@ -186,6 +203,7 @@ static void test_clock_and_transient_skip(bool threaded) {
     assert(!ush_host_is_transparent(host));
     assert(ush_host_see_through_state(host) == USH_SEE_THROUGH_OFF);
     assert(ush_host_set_blur_regions(host, NULL, 0U) == USH_ERR_UNAVAILABLE);
+    assert(ush_host_set_glass(host, NULL) == USH_ERR_UNAVAILABLE && !ush_host_has_glass(host));
     assert(ush_host_set_blur_regions(host, NULL, 1U) == USH_ERR_INVALID_ARG);
     assert(ush_host_hidden_ns(host) == 0U);
 
@@ -282,6 +300,12 @@ static void test_blur_wsi(void) {
     assert(probe.windows == 1U && (probe.flags[0] & SDL_WINDOW_TRANSPARENT) != 0U);
     ush_blur_rect rect = {.x = 4, .y = 2, .width = 16, .height = 17};
     assert(ush_host_set_blur_regions(host, &rect, 1U) == USH_OK);
+    ush_glass_material material = ush_glass_material_default();
+    ush_glass_shape shape = {.x = 5.0f, .y = 2.0f, .width = 16.0f, .height = 17.0f};
+    ush_glass glass = {.materials = &material, .material_count = 1U, .shapes = &shape, .shape_count = 1U};
+    assert(ush_host_has_glass(host) && ush_host_set_glass(host, &glass) == USH_OK);
+    shape.material = 1U;
+    assert(ush_host_set_glass(host, &glass) == USH_ERR_INVALID_ARG);
     rect.x = 18;
     umber_frame frame = {.clear = 0xff221100U};
 
@@ -289,6 +313,7 @@ static void test_blur_wsi(void) {
     assert(ush_host_set_blur_regions(host, &rect, 1U) == USH_OK);
     release_draw(host);
     assert(probe.updates == 1U && probe.count == 1U && probe.rect.x == 4 && probe.prepares == 1U);
+    assert(probe.glass_shapes == 1U && fabsf(probe.glass_x - 5.0f) < 1e-6f);
     assert(ush_host_submit_frame(host, &frame) == USH_OK);
     assert(ush_host_wait_idle(host) == USH_OK);
     assert(probe.updates == 2U && probe.rect.x == 18 && probe.prepares == 1U);
@@ -299,7 +324,7 @@ static void test_blur_wsi(void) {
     assert(probe.updates == 2U);
     assert(ush_host_submit_frame(host, &frame) == USH_OK);
     assert(ush_host_wait_idle(host) == USH_OK);
-    assert(probe.updates == 3U && probe.count == 0U);
+    assert(probe.updates == 3U && probe.count == 0U && probe.glass_shapes == 0U);
     assert(ush_host_set_blur_regions(host, &rect, 1U) == USH_OK);
     uint8_t *pixels = NULL;
     int width = 0;

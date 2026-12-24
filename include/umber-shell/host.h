@@ -22,6 +22,7 @@
  */
 
 #include <umber-shell/common.h>
+#include <umber-shell/glass.h>
 
 #include <SDL3/SDL.h>
 #include <math.h>
@@ -322,6 +323,12 @@ bool ush_host_is_transparent(const ush_host *h);
  * Copies logical surface rectangles. A zero count clears blur. Returns
  * USH_ERR_UNAVAILABLE on opaque hosts. Restage after a geometry change. */
 ush_status ush_host_set_blur_regions(ush_host *h, const ush_blur_rect *rects, uint32_t count);
+/* True while the compositor draws umber_glass_v1; refreshed by every drawn frame. A window without it
+ * paints its own background and relies on blur. */
+bool ush_host_has_glass(const ush_host *h);
+/* Stages GLASS beneath the window like ush_host_set_blur_regions, and takes the place of blur where it is
+ * drawn. Keep the blur regions staged: they also mark the window as see-through. NULL clears it. */
+ush_status ush_host_set_glass(ush_host *h, const ush_glass *glass);
 
 ush_status ush_see_through_open(bool enabled, ush_see_through **out);
 void ush_see_through_close(ush_see_through *st);
@@ -330,6 +337,9 @@ bool ush_see_through_is_transparent(const ush_see_through *st);
 bool ush_see_through_is_opaque(const ush_see_through *st);
 bool ush_see_through_attach(ush_see_through *st, SDL_Window *window);
 bool ush_see_through_update(ush_see_through *st, const ush_blur_rect *regions, uint32_t count, int width, int height);
+bool ush_see_through_has_glass(const ush_see_through *st);
+/* Shows with the window's next surface commit, as ush_see_through_update does. */
+ush_status ush_see_through_set_glass(ush_see_through *st, const ush_glass *glass);
 uint32_t ush_see_through_shown(const ush_see_through *st, ush_blur_rect *out_regions, uint32_t capacity);
 
 /* Dedicated HiDPI Studio pop-out OS window (Vulkan swapchain target or CPU surface fallback). */

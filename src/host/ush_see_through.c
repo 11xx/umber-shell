@@ -1,5 +1,7 @@
 #define _GNU_SOURCE
 
+#include "ush_host_internal.h"
+
 #include <umber-shell/host.h>
 
 #include <dlfcn.h>
@@ -85,6 +87,8 @@ struct ush_see_through {
     wl_iface surf_iface;
     wl_registry_callbacks reg_cb;
     bg_manager_callbacks mgr_cb;
+    ush_glass_client glass_client;
+    ush_glass_slot glass;
 
     void *display;
     void *queue;
@@ -141,6 +145,9 @@ static void on_manager_capabilities(void *data, void *manager, uint32_t flags) {
 
 static void on_registry_global(void *data, void *registry, uint32_t name, const char *interface, uint32_t version) {
     ush_see_through *st = data;
+    if (ush_glass_client_bind(&st->glass_client, registry, name, interface)) {
+        return;
+    }
     if (strcmp(interface, st->wl.compositor_iface->name) == 0 && st->compositor == NULL) {
         uint32_t bind_ver = version < 4U ? version : 4U;
         st->compositor = st->wl.proxy_marshal_flags(registry, WL_REGISTRY_BIND, st->wl.compositor_iface, bind_ver, 0U,
@@ -158,9 +165,9 @@ static void on_registry_global(void *data, void *registry, uint32_t name, const 
 }
 
 static void on_registry_global_remove(void *data, void *registry, uint32_t name) {
-    (void)data;
     (void)registry;
-    (void)name;
+    ush_see_through *st = data;
+    ush_glass_client_withdraw(&st->glass_client, name);
 }
 
 static void init_protocol_tables(ush_see_through *st) {
@@ -195,12 +202,16 @@ static void init_protocol_tables(ush_see_through *st) {
     st->reg_cb.global = on_registry_global;
     st->reg_cb.global_remove = on_registry_global_remove;
     st->mgr_cb.capabilities = on_manager_capabilities;
+    ush_glass_client_init(&st->glass_client, &st->wl.proxy_marshal_flags, &st->wl.proxy_add_listener,
+                          st->wl.surface_iface);
 }
 
 static void release_wayland_objects(ush_see_through *st) {
     if (st->wl.lib == NULL) {
         return;
     }
+    ush_glass_slot_drop(&st->glass_client, &st->glass);
+    ush_glass_client_close(&st->glass_client);
     if (st->effect != NULL) {
         (void)st->wl.proxy_marshal_flags(st->effect, BG_SURFACE_DESTROY, NULL, st->wl.proxy_get_version(st->effect),
                                          WL_MARSHAL_FLAG_DESTROY);
@@ -407,6 +418,30 @@ bool ush_see_through_update(ush_see_through *st, const ush_blur_rect *regions, u
         memcpy(st->regions, regions, (size_t)count * sizeof *regions);
     }
     return true;
+}
+
+bool ush_see_through_has_glass(const ush_see_through *st) {
+    return st != NULL && st->transparent && ush_glass_client_ready(&st->glass_client);
+}
+
+void ush_see_through_send_glass(ush_see_through *st, const ush_glass_state *state) {
+    if (st != NULL && st->transparent && st->surface != NULL) {
+        (void)st->wl.display_dispatch_queue_pending(st->display, st->queue);
+        ush_glass_slot_send(&st->glass_client, &st->glass, st->surface, state);
+    }
+}
+
+ush_status ush_see_through_set_glass(ush_see_through *st, const ush_glass *glass) {
+    if (st == NULL) {
+        return USH_ERR_INVALID_ARG;
+    }
+    ush_glass_state state;
+    ush_status status = ush_glass_pack(glass, &state);
+    if (status != USH_OK) {
+        return status;
+    }
+    ush_see_through_send_glass(st, &state);
+    return state.shape_count > 0U && !ush_see_through_has_glass(st) ? USH_ERR_UNAVAILABLE : USH_OK;
 }
 
 uint32_t ush_see_through_shown(const ush_see_through *st, ush_blur_rect *out_regions, uint32_t capacity) {

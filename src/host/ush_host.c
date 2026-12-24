@@ -296,6 +296,7 @@ static void drop_see_through(ush_host *h, ush_see_through_state state) {
     ush_see_through_close(h->see_through);
     h->see_through = NULL;
     atomic_store(&h->see_through_state, state);
+    atomic_store(&h->has_glass, false);
 }
 
 static void destroy_host_window(ush_host *h) {
@@ -464,6 +465,7 @@ static bool open_vulkan_target(ush_host *h, const ush_host_config *cfg, bool try
         if (h->see_through != NULL) {
             if (open_wsi_target(h, cfg, true) && umber_vulkan_window_alpha(h->vk_target)) {
                 atomic_store(&h->see_through_state, USH_SEE_THROUGH_ON);
+                atomic_store(&h->has_glass, ush_see_through_has_glass(h->see_through));
                 h->wsi_direct = true;
                 return true;
             }
@@ -632,6 +634,7 @@ static void init_host_fields(ush_host *h, const ush_host_config *cfg) {
     h->viewport_h = (float)cfg->height;
     h->refresh_hz = 60.0;
     atomic_init(&h->see_through_state, USH_SEE_THROUGH_OFF);
+    atomic_init(&h->has_glass, false);
     atomic_init(&h->geometry_gen, UINT64_C(1));
     atomic_init(&h->present_gen, UINT64_C(1));
     atomic_init(&h->drawable_snapshot, true);
@@ -1538,6 +1541,31 @@ ush_status ush_host_set_blur_regions(ush_host *h, const ush_blur_rect *rects, ui
     return USH_OK;
 }
 
+bool ush_host_has_glass(const ush_host *h) {
+    return h != NULL && atomic_load(&h->has_glass);
+}
+
+ush_status ush_host_set_glass(ush_host *h, const ush_glass *glass) {
+    if (h == NULL) {
+        return USH_ERR_INVALID_ARG;
+    }
+    ush_glass_state state;
+    ush_status st = ush_glass_pack(glass, &state);
+    if (st != USH_OK) {
+        return st;
+    }
+    if (!is_owner_thread(h)) {
+        return USH_ERR_DENIED;
+    }
+    if (!ush_host_is_transparent(h)) {
+        return USH_ERR_UNAVAILABLE;
+    }
+    pthread_mutex_lock(&h->staging.mu);
+    h->blur.glass = state;
+    pthread_mutex_unlock(&h->staging.mu);
+    return USH_OK;
+}
+
 static const ush_blur_stage *copy_blur_stage(ush_host *h, ush_blur_stage *copy) {
     if (h->see_through == NULL) {
         return NULL;
@@ -2165,9 +2193,13 @@ static bool draw_blur_pre_acquire(void *data) {
     }
     if (!ctx->staged) {
         /* Effect and opaque-region requests take effect on the WSI surface commit. */
-        uint32_t count = blur->geometry_gen == ctx->expected_gen ? blur->count : 0U;
+        bool current = blur->geometry_gen == ctx->expected_gen;
+        uint32_t count = current ? blur->count : 0U;
         (void)ush_see_through_update(h->see_through, blur->rects, count, blur->logical_w, blur->logical_h);
+        static const ush_glass_state none = {0};
+        ush_see_through_send_glass(h->see_through, current ? &blur->glass : &none);
         atomic_store(&h->see_through_state, ush_see_through_state_get(h->see_through));
+        atomic_store(&h->has_glass, ush_see_through_has_glass(h->see_through));
         ctx->staged = true;
     }
     return false;

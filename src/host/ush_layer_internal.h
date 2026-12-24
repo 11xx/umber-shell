@@ -1,6 +1,8 @@
 #ifndef USH_LAYER_INTERNAL_H
 #define USH_LAYER_INTERNAL_H
 
+#include "ush_glass_internal.h"
+
 #include <umber-shell/layer.h>
 
 #include <stdint.h>
@@ -377,6 +379,7 @@ struct ush_layer {
     ush_xkb_api xkb;
     ush_layer_proto proto;
     ush_layer_blur_proto blur;
+    ush_glass_client glass;
     ush_wl_registry_cb reg_cb;
     ush_wl_callback_cb sync_cb;
     ush_wl_callback_cb frame_cb;
@@ -462,6 +465,7 @@ struct ush_layer_surface {
     ush_layer_blur_shape blur_shapes[USH_LAYER_MAX_BLUR_SHAPES];
     uint32_t blur_count;
     bool blur_staged; /* a blur change awaits the next commit */
+    ush_glass_slot glass;
 
     uint32_t requested_w;
     uint32_t requested_h;

@@ -331,6 +331,12 @@ typedef struct mock_surf_state {
     int region_sets;
     mock_region pending_blur;
     mock_region blur; /* as of the last commit */
+    int glass_objects;
+    int glass_sends;
+    int glass_pending;
+    int glass_shapes; /* as of the last commit */
+    double glass_shape[9];
+    float glass_values[41];
 } mock_surf_state;
 
 struct mock_strip_server {
@@ -349,6 +355,9 @@ struct mock_strip_server {
     bool expose_frac_mgr;
     bool delay_configure;
     uint32_t blur_capabilities;
+    struct wl_global *glass_global;
+    struct wl_resource *glass_mgr;
+    int glass_step; /* 1 stops drawing, 2 withdraws the global, 3 offers it again */
     bool pending_send_configure;
     uint32_t pending_conf_serial;
     uint32_t pending_conf_w;
@@ -575,6 +584,7 @@ static void mock_surf_commit(struct wl_client *client, struct wl_resource *res) 
         ss->attached_buf = NULL;
     }
     ss->blur = ss->pending_blur;
+    ss->glass_shapes = ss->glass_pending;
     ss->vp_w = ss->pending_vp_w;
     ss->vp_h = ss->pending_vp_h;
     pthread_mutex_unlock(&ms->mu);
@@ -1050,6 +1060,102 @@ static void mock_bind_blur_mgr(struct wl_client *c, void *data, uint32_t ver, ui
     wl_resource_post_event(r, 0U, ms->blur_capabilities);
 }
 
+static const struct wl_interface mock_glass_iface;
+static const struct wl_interface *mock_glass_get_types[] = {&mock_glass_iface, &wl_surface_interface};
+static const struct wl_message mock_glass_mgr_reqs[] = {
+    {"destroy", "", NULL},
+    {"get_glass", "no", mock_glass_get_types},
+};
+static const struct wl_interface mock_glass_mgr_iface = {
+    "umber_glass_manager_v1", 1, 2, mock_glass_mgr_reqs, 1, mock_blur_mgr_evts,
+};
+static const struct wl_interface *mock_nine_types[9];
+static const struct wl_message mock_glass_reqs[] = {
+    {"destroy", "", NULL},
+    {"clear", "", NULL},
+    {"set_material", "ua", mock_nine_types},
+    {"add_shape", "uffffffff", mock_nine_types},
+};
+static const struct wl_interface mock_glass_iface = {"umber_glass_surface_v1", 1, 4, mock_glass_reqs, 0, NULL};
+
+typedef struct mock_glass_impl {
+    void (*destroy)(struct wl_client *c, struct wl_resource *r);
+    void (*clear)(struct wl_client *c, struct wl_resource *r);
+    void (*set_material)(struct wl_client *c, struct wl_resource *r, uint32_t index, struct wl_array *values);
+    void (*add_shape)(struct wl_client *c, struct wl_resource *r, uint32_t material, wl_fixed_t x, wl_fixed_t y,
+                      wl_fixed_t w, wl_fixed_t h, wl_fixed_t tl, wl_fixed_t tr, wl_fixed_t br, wl_fixed_t bl);
+} mock_glass_impl;
+
+static void mock_glass_destroy(struct wl_client *c, struct wl_resource *r) {
+    (void)c;
+    ((mock_surf_state *)wl_resource_get_user_data(r))->glass_objects--;
+    wl_resource_destroy(r);
+}
+
+static void mock_glass_clear(struct wl_client *c, struct wl_resource *r) {
+    (void)c;
+    mock_surf_state *ss = wl_resource_get_user_data(r);
+    ss->glass_pending = 0;
+    ss->glass_sends++;
+}
+
+static void mock_glass_material(struct wl_client *c, struct wl_resource *r, uint32_t index, struct wl_array *values) {
+    (void)c;
+    mock_surf_state *ss = wl_resource_get_user_data(r);
+    assert(index == 0U && values->size == sizeof ss->glass_values);
+    memcpy(ss->glass_values, values->data, values->size);
+}
+
+static void mock_glass_shape(struct wl_client *c, struct wl_resource *r, uint32_t material, wl_fixed_t x, wl_fixed_t y,
+                             wl_fixed_t w, wl_fixed_t h, wl_fixed_t tl, wl_fixed_t tr, wl_fixed_t br, wl_fixed_t bl) {
+    (void)c;
+    mock_surf_state *ss = wl_resource_get_user_data(r);
+    const wl_fixed_t all[8] = {x, y, w, h, tl, tr, br, bl};
+    ss->glass_pending++;
+    ss->glass_shape[8] = (double)material;
+    for (int i = 0; i < 8; i++) {
+        ss->glass_shape[i] = wl_fixed_to_double(all[i]);
+    }
+}
+
+static const mock_glass_impl mock_glass_methods = {
+    .destroy = mock_glass_destroy,
+    .clear = mock_glass_clear,
+    .set_material = mock_glass_material,
+    .add_shape = mock_glass_shape,
+};
+
+static void mock_glass_get(struct wl_client *c, struct wl_resource *r, uint32_t id, struct wl_resource *surf) {
+    (void)r;
+    mock_surf_state *ss = wl_resource_get_user_data(surf);
+    ss->glass_objects++;
+    wl_resource_set_implementation(wl_resource_create(c, &mock_glass_iface, 1, id), &mock_glass_methods, ss, NULL);
+}
+
+static const mock_blur_mgr_impl mock_glass_mgr_methods = {
+    .destroy = mock_blur_mgr_destroy,
+    .get_effect = mock_glass_get,
+};
+
+static void mock_bind_glass_mgr(struct wl_client *c, void *data, uint32_t ver, uint32_t id) {
+    (void)ver;
+    mock_strip_server *ms = data;
+    ms->glass_mgr = wl_resource_create(c, &mock_glass_mgr_iface, 1, id);
+    wl_resource_set_implementation(ms->glass_mgr, &mock_glass_mgr_methods, ms, NULL);
+    wl_resource_post_event(ms->glass_mgr, 0U, 1U);
+}
+
+static void mock_glass_step(mock_strip_server *ms) {
+    if (ms->glass_step == 1) {
+        wl_resource_post_event(ms->glass_mgr, 0U, 0U);
+    } else if (ms->glass_step == 2) {
+        wl_global_remove(ms->glass_global);
+    } else if (ms->glass_step == 3) {
+        ms->glass_global = wl_global_create(ms->dpy, &mock_glass_mgr_iface, 1, ms, mock_bind_glass_mgr);
+    }
+    ms->glass_step = 0;
+}
+
 static void *mock_strip_thread(void *arg) {
     mock_strip_server *ms = arg;
     int wl_fd = wl_event_loop_get_fd(ms->loop);
@@ -1063,6 +1169,7 @@ static void *mock_strip_thread(void *arg) {
             }
             ms->pending_send_configure = false;
         }
+        mock_glass_step(ms);
         pthread_mutex_unlock(&ms->mu);
         wl_display_flush_clients(ms->dpy);
         if (!keep) {
@@ -1297,6 +1404,73 @@ static void test_blur_region(void) {
     }
 }
 
+static void glass_step_until(mock_strip_server *ms, ush_layer *layer, int step, bool ready) {
+    pthread_mutex_lock(&ms->mu);
+    ms->glass_step = step;
+    pthread_mutex_unlock(&ms->mu);
+    mock_strip_wake(ms);
+    for (bool taken = false; !taken;) {
+        assert(ush_layer_roundtrip(layer) == USH_OK);
+        pthread_mutex_lock(&ms->mu);
+        taken = ms->glass_step == 0;
+        pthread_mutex_unlock(&ms->mu);
+    }
+    assert(ush_layer_roundtrip(layer) == USH_OK && ush_layer_roundtrip(layer) == USH_OK);
+    assert(ush_layer_has_glass(layer) == ready);
+}
+
+/* What a surface asks for arrives whole, once, with its commit, and survives a manager that comes and goes. */
+static void test_glass(void) {
+    mock_strip_server ms;
+    mock_strip_start(&ms, true, false, false);
+    ms.glass_global = wl_global_create(ms.dpy, &mock_glass_mgr_iface, 1, &ms, mock_bind_glass_mgr);
+    ush_layer *layer = NULL;
+    assert(ush_layer_open(ms.socket_name, &layer) == USH_OK && !ush_layer_has_glass(layer));
+    assert(ush_layer_roundtrip(layer) == USH_OK && ush_layer_roundtrip(layer) == USH_OK && ush_layer_has_glass(layer));
+    ush_layer_surface_config cfg = ush_layer_surface_config_default();
+    cfg.width = 60U;
+    cfg.height = 40U;
+    ush_layer_surface *surf = NULL;
+    assert(ush_layer_surface_open(layer, &cfg, &surf) == USH_OK && ush_layer_roundtrip(layer) == USH_OK);
+
+    ush_glass_material material = ush_glass_material_default();
+    material.optics.frost = 12.0f;
+    material.optics.rim_light_tail = 0.25f;
+    material.clear_rim = 7.0f;
+    ush_glass_shape shape = {.x = 1.5f, .y = 2.0f, .width = 50.0f, .height = 20.0f, .radii = {10, 9, 8, 7}};
+    ush_glass glass = {.materials = &material, .material_count = 1U, .shapes = &shape, .shape_count = 1U};
+    assert(ush_layer_surface_set_glass(NULL, &glass) == USH_ERR_INVALID_ARG);
+    shape.width = NAN;
+    assert(ush_layer_surface_set_glass(surf, &glass) == USH_ERR_INVALID_ARG);
+    shape.width = 50.0f;
+    glass.shape_count = USH_GLASS_MAX_SHAPES + 1U;
+    assert(ush_layer_surface_set_glass(surf, &glass) == USH_ERR_CAPACITY);
+    glass.shape_count = 1U;
+    assert(ush_layer_surface_set_glass(surf, &glass) == USH_OK && ush_layer_surface_is_glass(surf));
+    assert(ush_layer_surface_set_glass(surf, &glass) == USH_OK && ush_layer_roundtrip(layer) == USH_OK);
+    const mock_surf_state *ss = ms.parent;
+    assert(ss->glass_objects == 1 && ss->glass_sends == 1 && ss->glass_shapes == 0);
+    assert(ush_layer_surface_commit(surf) == USH_OK && ush_layer_roundtrip(layer) == USH_OK);
+    assert(ss->glass_shapes == 1 && fabs(ss->glass_shape[0] - 1.5) < 1e-6 && fabs(ss->glass_shape[7] - 7.0) < 1e-6);
+    assert(fabsf(ss->glass_values[0] - 1.0f) < 1e-6f && fabsf(ss->glass_values[1] - 12.0f) < 1e-6f);
+    assert(fabsf(ss->glass_values[38] - 0.25f) < 1e-6f && fabsf(ss->glass_values[39] - 7.0f) < 1e-6f &&
+           fabsf(ss->glass_values[40] - 1.0f) < 1e-6f);
+
+    glass_step_until(&ms, layer, 1, false);
+    assert(ush_layer_surface_set_glass(surf, &glass) == USH_ERR_UNAVAILABLE && !ush_layer_surface_is_glass(surf));
+    assert(ush_layer_surface_commit(surf) == USH_OK && ush_layer_roundtrip(layer) == USH_OK && ss->glass_shapes == 0);
+    glass_step_until(&ms, layer, 2, false);
+    glass_step_until(&ms, layer, 3, true);
+    assert(!ush_layer_surface_is_glass(surf) && ush_layer_surface_set_glass(surf, &glass) == USH_OK);
+    assert(ush_layer_surface_commit(surf) == USH_OK && ush_layer_roundtrip(layer) == USH_OK);
+    assert(ss->glass_shapes == 1 && ss->glass_objects == 1);
+    assert(ush_layer_surface_set_glass(surf, NULL) == USH_OK && !ush_layer_surface_is_glass(surf));
+    ush_layer_surface_close(surf);
+    assert(ush_layer_roundtrip(layer) == USH_OK);
+    ush_layer_close(layer);
+    mock_strip_stop(&ms);
+}
+
 static void test_strip_parent_buffer_viewport_modes(void) {
     for (int mode = 0; mode < 2; mode++) {
         bool has_vp = (mode == 0);
@@ -1351,6 +1525,7 @@ int main(void) {
     test_strip_parent_buffer_delayed_configure_and_resize();
     test_strip_parent_buffer_viewport_modes();
     test_blur_region();
+    test_glass();
 #endif
     test_live_wayland_layer_and_strips();
     puts("test_layer: OK");

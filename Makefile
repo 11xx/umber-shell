@@ -92,7 +92,7 @@ BASE_CFLAGS := $(strip $(CFLAGS) $(C11_COMMON_FLAGS) $(if $(IS_CLANG),-Wcomma) -
 PUB_HEADERS := include/umber-shell/common.h include/umber-shell/controls.h \
 	include/umber-shell/plat.h include/umber-shell/media.h include/umber-shell/dsl.h \
 	include/umber-shell/host.h include/umber-shell/host_testing.h \
-	include/umber-shell/layer.h \
+	include/umber-shell/layer.h include/umber-shell/glass.h \
 	include/umber-shell/access.h include/umber-shell/atspi.h
 PUB_HEADERS += include/umber-shell/protocol.h
 
@@ -107,7 +107,8 @@ MEDIA_SRCS := src/media/ush_image_decode.c src/media/ush_image_bmp_gif.c \
 	src/media/ush_image_resample.c src/media/ush_cover_cache.c
 DSL_SRCS := src/dsl/ush_dsl_color.c src/dsl/ush_dsl.c src/dsl/ush_dsl_format.c
 LAYER_SRCS := src/host/ush_layer_proto.c src/host/ush_layer_input.c src/host/ush_layer.c \
-	src/host/ush_layer_blur.c src/host/ush_layer_capture.c src/host/ush_layer_cpu.c
+	src/host/ush_glass.c src/host/ush_layer_blur.c src/host/ush_layer_glass.c \
+	src/host/ush_layer_capture.c src/host/ush_layer_cpu.c
 HOST_SRCS := src/host/ush_desktop.c src/host/ush_host.c src/host/ush_render_thread.c \
 	src/host/ush_events.c src/host/ush_see_through.c \
 	$(LAYER_SRCS) \
@@ -148,7 +149,8 @@ $(OBJ_DIR)/src/dsl/%.o: src/dsl/%.c $(PUB_HEADERS) src/dsl/ush_dsl_internal.h
 	@mkdir -p $(dir $@)
 	$(CC) $(BASE_CFLAGS) $(DSL_CFLAGS) -c $< -o $@
 
-$(OBJ_DIR)/src/host/%.o: src/host/%.c $(PUB_HEADERS) src/host/ush_host_internal.h src/host/ush_layer_internal.h
+$(OBJ_DIR)/src/host/%.o: src/host/%.c $(PUB_HEADERS) src/host/ush_host_internal.h src/host/ush_layer_internal.h \
+	src/host/ush_glass_internal.h
 	@mkdir -p $(dir $@)
 	$(CC) $(BASE_CFLAGS) $(HOST_CFLAGS) -c $< -o $@
 
@@ -209,6 +211,7 @@ P1_OOM_WRAP_FLAGS := -DUSH_TEST_WRAP_ALLOC=1 -Wl,--wrap=malloc -Wl,--wrap=calloc
 P2_WRAP_FLAGS := -Wl,--wrap=SDL_GetWindowFlags -Wl,--wrap=SDL_RestoreWindow -Wl,--wrap=SDL_RaiseWindow \
 	-Wl,--wrap=SDL_CreateWindow -Wl,--wrap=ush_see_through_open -Wl,--wrap=ush_see_through_close \
 	-Wl,--wrap=ush_see_through_attach -Wl,--wrap=ush_see_through_state_get -Wl,--wrap=ush_see_through_update \
+	-Wl,--wrap=ush_see_through_has_glass -Wl,--wrap=ush_see_through_send_glass \
 	-Wl,--wrap=umber_vulkan_open -Wl,--wrap=umber_window_target -Wl,--wrap=umber_vulkan_window_alpha \
 	-Wl,--wrap=umber_prepare -Wl,--wrap=umber_draw
 

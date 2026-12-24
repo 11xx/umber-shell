@@ -782,7 +782,7 @@ static void on_registry_global(void *data, void *registry, uint32_t name, const 
         }
     } else if (strcmp(interface, wl->output_iface->name) == 0) {
         bind_output_global(layer, registry, name, version);
-    } else {
+    } else if (!ush_glass_client_bind(&layer->glass, registry, name, interface)) {
         (void)ush_layer_internal_bind_blur(layer, registry, name, interface);
     }
 }
@@ -790,6 +790,7 @@ static void on_registry_global(void *data, void *registry, uint32_t name, const 
 static void on_registry_global_remove(void *data, void *registry, uint32_t name) {
     (void)registry;
     ush_layer *layer = data;
+    ush_glass_client_withdraw(&layer->glass, name);
     for (ush_layer_output **p = &layer->outputs; *p != NULL; p = &(*p)->next) {
         ush_layer_output *out = *p;
         if (out->global_name == name) {
@@ -809,6 +810,8 @@ void ush_layer_internal_init_proto(ush_layer *layer) {
     init_ext_capture_ifaces(&layer->proto, &layer->wl);
     init_wlr_screencopy_ifaces(&layer->proto, &layer->wl);
     ush_layer_internal_init_blur(layer);
+    ush_glass_client_init(&layer->glass, &layer->wl.proxy_marshal_flags, &layer->wl.proxy_add_listener,
+                          layer->wl.surface_iface);
 
     layer->reg_cb.global = on_registry_global;
     layer->reg_cb.global_remove = on_registry_global_remove;

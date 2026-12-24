@@ -58,6 +58,7 @@ typedef struct ush_cpu_cmd_snap {
     uint64_t text_hash;
     uint64_t fallback_sig;
     size_t text_off;
+    uint32_t glass_reads; /* glass shows the commands before this index; 0 for anything else */
     int32_t clip[4];
     bool has_clip;
     umber_cpu_rect bbox;
@@ -79,7 +80,6 @@ typedef struct ush_cpu_frame_snap {
     uint8_t *studio;
     size_t studio_bytes;
     uint32_t clear;
-    bool has_glass;
 } ush_cpu_frame_snap;
 
 typedef struct ush_cpu_owned_face {
@@ -686,7 +686,6 @@ static bool snapshot_aux_tables(ush_cpu_frame_snap *dst, const umber_frame *fram
 }
 
 static void mark_fallbacks_and_glass(ush_cpu_frame_snap *dst, const umber_frame *frame) {
-    dst->has_glass = false;
     for (uint32_t i = 0U; i < frame->count; i++) {
         const umber_command *cmd = &frame->commands[i];
         uint32_t fb = 0U;
@@ -696,12 +695,12 @@ static void mark_fallbacks_and_glass(ush_cpu_frame_snap *dst, const umber_frame 
             if (frame->materials != NULL && pl->material < frame->material_count) {
                 float tr = frame->materials[pl->material].transmission;
                 if (isfinite(tr) && tr > 0.0f) {
-                    dst->has_glass = true;
+                    dst->cmds[i].glass_reads = pl->backdrop;
                 }
             }
         } else if (cmd->kind == UMBER_LENS && frame->lenses != NULL && cmd->ref < frame->lens_count) {
             fb = frame->lenses[cmd->ref].fallbacks;
-            dst->has_glass = true;
+            dst->cmds[i].glass_reads = frame->lenses[cmd->ref].backdrop;
         }
         if (fb == 0U) {
             continue;
@@ -806,6 +805,17 @@ static uint64_t cpu_now_ns(void) {
     return (uint64_t)ts.tv_sec * UINT64_C(1000000000) + (uint64_t)ts.tv_nsec;
 }
 
+/* Glass shows what lies beneath it, so a change from command FIRST on also changes every glass that reads it.
+ * Such glass counts as redrawn whole: how far it bends is the renderer's business. */
+static void damage_glass_over(const ush_cpu_frame_snap *curr, uint32_t first, uint32_t pw, uint32_t ph,
+                              ush_cpu_damage_list *out) {
+    for (uint32_t i = 0U; i < curr->count && out->count > 0U; i++) {
+        if (curr->cmds[i].glass_reads > first) {
+            damage_add_rect(out, curr->cmds[i].bbox, pw, ph);
+        }
+    }
+}
+
 static void diff_frame_snaps(const ush_cpu_frame_snap *prev, const ush_cpu_frame_snap *curr, uint32_t pw, uint32_t ph,
                              ush_cpu_damage_list *out) {
     *out = (ush_cpu_damage_list){0};
@@ -826,6 +836,7 @@ static void diff_frame_snaps(const ush_cpu_frame_snap *prev, const ush_cpu_frame
         p++;
         c++;
     }
+    const uint32_t first = c;
     while (pe > p && ce > c && cmd_snap_equal(prev, &prev->cmds[pe - 1U], curr, &curr->cmds[ce - 1U])) {
         pe--;
         ce--;
@@ -887,9 +898,7 @@ static void diff_frame_snaps(const ush_cpu_frame_snap *prev, const ush_cpu_frame
             return;
         }
     }
-    if ((prev->has_glass || curr->has_glass) && out->count > 0U) {
-        out->full = true;
-    }
+    damage_glass_over(curr, first, pw, ph, out);
 }
 
 static void accumulate_raster_damage(const ush_layer_cpu_target *t, const ush_cpu_slot *slot,

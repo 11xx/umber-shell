@@ -1178,6 +1178,86 @@ static void test_command_insert_delete_partial_damage(mock_compositor *mc) {
     ush_layer_close(layer);
 }
 
+/* A light moving beneath a clipped piece of glass, beside glass that lies under the light. */
+static void test_glass_partial_damage(mock_compositor *mc) {
+    ush_layer *layer = NULL;
+    assert(ush_layer_open(mc->socket_name, &layer) == USH_OK);
+    assert(ush_layer_roundtrip(layer) == USH_OK);
+    ush_layer_surface_config scfg = ush_layer_surface_config_default();
+    scfg.width = 240U;
+    scfg.height = 200U;
+    ush_layer_surface *surf = NULL;
+    assert(ush_layer_surface_open(layer, &scfg, &surf) == USH_OK);
+    assert(ush_layer_roundtrip(layer) == USH_OK);
+    ush_layer_cpu_config ccfg = ush_layer_cpu_config_default();
+    ccfg.transparent = true;
+    ush_layer_cpu_target *target = NULL;
+    assert(ush_layer_surface_open_cpu_target(surf, &ccfg, &target) == USH_OK);
+    const umber_cpu_backdrop nothing = {0};
+    char why[128] = "";
+    umber_cpu *ref = umber_cpu_open(NULL, 0, why, sizeof why);
+    uint8_t *expected = calloc(240U * 200U, 4U);
+    assert(ref != NULL && expected != NULL && umber_cpu_set_backdrop(ref, &nothing) &&
+           umber_cpu_set_backdrop(ush_layer_cpu_target_cpu(target), &nothing));
+    umber_cpu_target rt = {
+        .pixels = expected, .width = 240, .height = 200, .stride = 240U * 4U, .format = UMBER_CPU_FORMAT_ARGB8888};
+
+    umber_material rim = umber_default_material();
+    rim.transmission = 1.0f;
+    rim.refraction = 18.0f;
+    rim.rim_band = 9.0f;
+    umber_material_placement pl[3] = {umber_default_placement(0U), umber_default_placement(0U),
+                                      umber_default_placement(0U)};
+    pl[0].backdrop = 2U;
+    pl[1].backdrop = 4U;
+    pl[2].backdrop = UMBER_BACKDROP_SCREEN;
+    const int32_t clips[] = {80, 10, 150, 100, 10, 10, 70, 100};
+    const umber_command glass = {
+        .kind = UMBER_MATERIAL, .x = 10.0f, .y = 10.0f, .w = 220.0f, .h = 100.0f, .radii = {40, 40, 40, 40}};
+    umber_command cmds[7] = {
+        {.kind = UMBER_FILL, .w = 240.0f, .h = 200.0f, .colour = RGBA(20, 24, 40, 255)},
+        {.kind = UMBER_FILL, .x = 100.0f, .y = 8.0f, .w = 90.0f, .h = 9.0f, .colour = RGBA(240, 90, 60, 255)},
+        glass,
+        {.kind = UMBER_FILL, .h = 30.0f, .radii = {8, 8, 8, 8}, .colour = RGBA(255, 250, 230, 255)},
+        glass,
+        {.kind = UMBER_FILL, .x = 100.0f, .y = 60.0f, .h = 4.0f, .colour = RGBA(255, 255, 255, 255)},
+        {.kind = UMBER_MATERIAL, .x = 20.0f, .y = 150.0f, .w = 50.0f, .h = 40.0f, .plane = 1U, .ref = 2U},
+    };
+    cmds[2].clip = 1U;
+    cmds[4].clip = 2U;
+    cmds[4].ref = 1U;
+    umber_frame fr = {.commands = cmds,
+                      .count = 7U,
+                      .clips = clips,
+                      .clip_count = 2U,
+                      .materials = &rim,
+                      .material_count = 1U,
+                      .placements = pl,
+                      .placement_count = 3U};
+    for (int i = 0; i < 24; i++) {
+        cmds[3].x = (float)(12 + i % 5 * 3);
+        cmds[3].y = (float)(12 + i * 7 % 60);
+        cmds[3].w = (float)(20 + i * 5 % 30);
+        cmds[5].w = (float)(10 + i / 3 * 6);
+        assert(ush_layer_cpu_target_draw(target, &fr) == USH_OK);
+        assert(ush_layer_roundtrip(layer) == USH_OK);
+        assert(umber_cpu_draw_target(ref, &fr, &rt));
+        pthread_mutex_lock(&mc->mu);
+        assert(mc->last_pixels_size == 240U * 200U * 4U && memcmp(mc->last_pixels, expected, 240U * 200U * 4U) == 0);
+        pthread_mutex_unlock(&mc->mu);
+    }
+    ush_layer_cpu_stats st = {0};
+    ush_layer_cpu_target_stats(target, &st);
+    assert(st.full_redraws == 1U && st.partial_redraws == 23U);
+    assert(st.last_damage_pixels < (uint64_t)(240U * 200U) / 3U);
+
+    free(expected);
+    umber_cpu_close(ref);
+    ush_layer_cpu_target_close(target);
+    ush_layer_surface_close(surf);
+    ush_layer_close(layer);
+}
+
 static void test_shed_restore_and_measure(mock_compositor *mc) {
     ush_layer *layer = NULL;
     assert(ush_layer_open(mc->socket_name, &layer) == USH_OK);
@@ -1385,6 +1465,7 @@ int main(void) {
     test_buffer_reuse_release_and_scale(&mc);
     test_damage_and_buffer_age(&mc);
     test_command_insert_delete_partial_damage(&mc);
+    test_glass_partial_damage(&mc);
     test_shed_restore_and_measure(&mc);
     test_geometry_presents_in_one_commit(&mc);
     mock_stop(&mc);
